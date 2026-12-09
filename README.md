@@ -1,9 +1,9 @@
 # custom-openai: full-featured custom harness on the OpenAI API
 
 > Competition requirements and submission checklist: [COMPETITION_BRIEF.md](COMPETITION_BRIEF.md).
-> Local Ollama setup and run commands: [MODEL_SETUP.md](MODEL_SETUP.md).
+> Model setup for local, personal API, proxy, and competition models: [MODEL_SETUP.md](MODEL_SETUP.md).
 
-The most complete reference harness in this repository. It talks to the model via the OpenAI Chat Completions API (the Responses API for OpenAI's GPT-6 models) using `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`, so the exact same code runs against any `google-cloud/<id>` model (by default `google-cloud/gpt-oss-120b`) and, for local runs, against OpenAI or a model you serve ([`local-model`](../local-model/) uses `serve.py` unchanged). For a stripped-down version of the core loop in under 250 lines, see [`minimal`](../minimal/).
+This is the full-featured custom-openai reference harness. It sends OpenAI Chat Completions requests (and uses the Responses API for OpenAI GPT-6 models) with `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`. It runs with the PLE-sponsored `google-cloud/<id>` models and, for local experiments, OpenAI-compatible endpoints. See [MODEL_SETUP.md](MODEL_SETUP.md) for supported paths and setup commands. For Google's minimal sample harness, see [`minimal`](https://github.com/google-research/ple/tree/main/sample_submissions/minimal).
 
 | File | Purpose |
 |---|---|
@@ -34,8 +34,7 @@ the Responses API at `max` effort (and automatically falls back to the Responses
 API if any other model returns that `400`). The harness keeps its internal
 message history in Chat Completions format and converts it on each call, passing
 `store: false` and round-tripping output items (including encrypted reasoning
-items) across turns. All other models, including `local-model`, use Chat
-Completions.
+items) across turns. Other models use Chat Completions.
 
 ### Streaming and deadline handling
 Every model call is streamed. Tool calls execute and return results along with
@@ -77,7 +76,7 @@ environment variables. To switch models, set `model_api` to another
 `google-cloud/<id>` model. For a local run on your own OpenAI key, set
 `model_api: openai/<model>` and put `OPENAI_API_KEY` in your environment or
 `--env-file`; such an entry is not accepted for submission
-([`docs/models.md`](../../docs/models.md#your-own-model-local-runs-only)).
+([the PLE model guide](https://github.com/google-research/ple/blob/main/docs/models.md#your-own-model-local-runs-only)).
 
 Optional settings under `env:` in `submission.yaml`:
 
