@@ -28,8 +28,10 @@ Last verified: 2026-12-09. Active development branch: `working`.
 
 ## Evaluation status
 
-Only `wind-diaphragm-shear` has been run; the remaining 28 dev tasks have no
-artifacts yet. Three runs scored **0.000**: `custom-openai-20261209-210842`
+Only `wind-diaphragm-shear` has been run; the committed `artifacts/` has one
+task at **0.000**, and the remaining 28 dev tasks are missing. Its manifest
+references an earlier harness commit, so it is stale for the current branch.
+Three runs scored **0.000**: `custom-openai-20261209-210842`
 (397 seconds), `custom-openai-20261209-212503` (155 seconds), and
 `custom-openai-20261209-213143` (328 seconds). The evaluator's runs and
 trajectories are under `ple/runs/` using those run IDs.
