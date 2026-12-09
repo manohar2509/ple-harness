@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-08T16:41:12Z",
+  "harness": {
+    "name": "custom-openai",
+    "model_api": "openai-compatible/qwen2.5-coder:14b",
+    "tree": "8dc201376f0410ae63bf2537d2ab4c01c9759e40aa076e027606c34437c341d8",
+    "files": {
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "README.md": "100644 a4fad72e81ca01ccd7ca9e8064cc5944a858a1eb",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 a4dfcdfb4e0f7b521ca9e1b74787567102ce2bf6",
+      "submission.yaml": "100644 66b91b28c9eb22327c1a824e291b88f6e499194e",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
+    },
+    "commit": null,
+    "dirty": false
+  },
+  "tasks": {
+    "wind-diaphragm-shear": {
+      "run": "custom-openai-20261208-220935",
+      "trial": "wind-diaphragm-shear__ktZb4y3",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "8dc201376f0410ae63bf2537d2ab4c01c9759e40aa076e027606c34437c341d8",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "6ea7d6a24790469351c286a2195678f7f4535c95"
+      },
+      "final_message": "a39111417be355c1b3d793c2a6c82eb4ca755dd0",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
