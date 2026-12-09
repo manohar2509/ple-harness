@@ -29,24 +29,44 @@ Last verified: 2026-12-09. Active development branch: `working`.
 ## Evaluation status
 
 Only `wind-diaphragm-shear` has been run; the remaining 28 dev tasks have no
-artifacts yet. Two runs scored **0.000**: `custom-openai-20261209-210842`
-(397 seconds) and `custom-openai-20261209-212503` (155 seconds). The latest
-trajectory shows Qwen guessed template names instead of reading the requested
-`task.md`, created placeholder output files, and stopped. The evaluator's runs
-and trajectories are under `ple/runs/` using those run IDs.
+artifacts yet. Three runs scored **0.000**: `custom-openai-20261209-210842`
+(397 seconds), `custom-openai-20261209-212503` (155 seconds), and
+`custom-openai-20261209-213143` (328 seconds). The evaluator's runs and
+trajectories are under `ple/runs/` using those run IDs.
 
-The first trajectory showed Qwen copying template files without renaming them,
-then ending with a code plan; the second showed it guessing template filenames,
-then ending with another plan. The 8k context fixed the earlier 4k
-prompt-capacity bottleneck but did not by itself improve the score. `serve.py`
-now pre-reads and inventories the task folder when the task explicitly says to
-read `task.md` first, catches incomplete final plans, and rejects obvious
-placeholder and invalid binary writes. These changes still need a fresh task
-evaluation.
+The first trajectory showed Qwen copying template files without renaming them;
+the second showed it guessing template filenames. The third run verified the
+preflight: the harness read `task.md` and listed the actual files. Qwen then
+copied the templates, guessed nonexistent `scripts/generate_*.py` paths, and
+left the substantive calculations and required files unfinished while its
+final message claimed they were complete. The 8k context and preflight improved
+the setup and task discovery, but the Qwen run still produced no gradable
+engineering result. The current safeguards catch obvious placeholder and
+binary writes, incomplete final plans, and incorrect MCP tool-name outputs;
+none of these runs scored above zero.
+
+## Competition deadline and deliverables
+
+Checked on 2026-12-09: the Kaggle page showed the competition closing in about
+one month. Kaggle-derived listings give the final cutoff as 2027-01-05 23:59
+UTC (2027-01-06 05:29 in India Standard Time). Recheck the
+[live Kaggle page](https://www.kaggle.com/competitions/physical-engineerings-last-exam)
+before planning a final upload because Kaggle's displayed deadline is the
+authority.
+
+The final entry is a Kaggle Writeup (up to 2,000 words) and a public GitHub
+commit linked under Project Links. Include that commit's 40-character SHA at
+the top of the Writeup. The Writeup needs all five rubric areas, a cover image,
+and three figures: architecture, score versus cost, and dev-task failure
+breakdown. The repo needs the competition `google-cloud/<id>` model config,
+harness server, Apache-2.0 or MIT license, and unpacked dev artifacts. Keep
+score, judge/model, runtime, token/cost records and run IDs for the cross-model
+and scaling analysis.
 
 ## Before calling the entry submission-ready
 
-1. Commit the current `serve.py` safeguards and status note on `working`.
+1. Replace or augment the local Qwen setup with a stronger tool-using model for
+   development. The current Qwen 14B has scored 0 on three single-task trials.
 2. Re-run `wind-diaphragm-shear`; inspect the grade and trajectory, not just the
    harness check. Keep improving the harness until it creates substantive,
    valid deliverables.
