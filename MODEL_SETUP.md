@@ -16,7 +16,10 @@ and key for competition execution; do not commit a local API key.
 - Docker Desktop is running. For this benchmark, allocate at least 6 CPUs,
   16.25 GB memory, and enough disk space for task and world images.
 - `uv` is installed. In the PLE checkout, install the required Harbor version:
-  `uv tool install harbor==0.20.0 --with websockets`.
+  `uv tool install harbor==0.20.0 --with websockets`. Make sure uv's tool
+  executables are on `PATH` in the same shell before running `eval/run.py`:
+  `export PATH="$(uv tool dir --bin):$PATH"`. To persist this for zsh, add
+  that export line to `~/.zshrc`, then run `source ~/.zshrc`.
 - Ollama is installed for the local Qwen path below. Other paths need access to
   the corresponding provider or model server.
 - For gated task data, Hugging Face access is required; see the dataset section
