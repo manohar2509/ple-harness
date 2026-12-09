@@ -1,34 +1,38 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-08T16:41:12Z",
+  "created": "2026-12-09T15:58:10Z",
   "harness": {
     "name": "custom-openai",
     "model_api": "openai-compatible/qwen2.5-coder:14b",
-    "tree": "8dc201376f0410ae63bf2537d2ab4c01c9759e40aa076e027606c34437c341d8",
+    "tree": "963a217e3329a680c82c0f2e39d1301fc456475a7cacb265354baa7e1f412545",
     "files": {
-      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
-      "README.md": "100644 a4fad72e81ca01ccd7ca9e8064cc5944a858a1eb",
+      ".gitignore": "100644 a8893b024d185a4a0a5ee806b7f3de0b3eebefc8",
+      "COMPETITION_BRIEF.md": "100644 635bb184b033137a62a7ff58caae0364e8ff6741",
+      "DEV_STATUS.md": "100644 5cada900e83b19a349a71ba9ec2e8562e90959d5",
+      "LICENSE": "100644 1429e507c22ec2f4a71e177a954c50b712c06bbf",
+      "MODEL_SETUP.md": "100644 5d4492e2c295660e85e3fa7f2da151e576e07ec4",
+      "README.md": "100644 1208e43e7135c16defd4a9ccd0a1bc26d911484a",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
-      "serve.py": "100644 a4dfcdfb4e0f7b521ca9e1b74787567102ce2bf6",
-      "submission.yaml": "100644 66b91b28c9eb22327c1a824e291b88f6e499194e",
+      "serve.py": "100644 f9d5fb5c14a6077a4e8316febcda6abdff4f17fe",
+      "submission.yaml": "100644 36a926300e5ab6f5c460dc4123cbc81cdf074a8b",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
     },
-    "commit": null,
+    "commit": "207e3f977185873ed2d22bfb1b158524a7c3f712",
     "dirty": false
   },
   "tasks": {
     "wind-diaphragm-shear": {
-      "run": "custom-openai-20261208-220935",
-      "trial": "wind-diaphragm-shear__ktZb4y3",
+      "run": "custom-openai-20261209-212503",
+      "trial": "wind-diaphragm-shear__7rWuvBB",
       "ended": "ok",
       "reward": 0.0,
-      "tree": "8dc201376f0410ae63bf2537d2ab4c01c9759e40aa076e027606c34437c341d8",
+      "tree": "963a217e3329a680c82c0f2e39d1301fc456475a7cacb265354baa7e1f412545",
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
-        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "6ea7d6a24790469351c286a2195678f7f4535c95"
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "9f384ef109cc8a43c3c334cb00b4311cbe0b5b21"
       },
-      "final_message": "a39111417be355c1b3d793c2a6c82eb4ca755dd0",
+      "final_message": "c647fc256de1227dcf4e709043b150c32c2a387d",
       "deleted": [],
       "skipped": []
     }
