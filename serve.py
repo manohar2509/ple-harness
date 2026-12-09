@@ -93,6 +93,7 @@ EMPTY_BINARY_WRITE = re.compile(
     r"\.(?:xlsx|pdf|docx|pptx|zip)\b",
     re.I,
 )
+UNRESOLVED_PLACEHOLDER = re.compile(r"^\s*<[^<>\n]{1,80}>\s*$")
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
 # Gemini and xAI word them in such an error.
 WINDOW_RE = re.compile(
@@ -163,6 +164,8 @@ that only has the right name as a substitute for the requested work.
 container, so they are real files of that format.
 - Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
   presentation, or ZIP; generate and validate the actual format with code.
+- Never copy an angle-bracket placeholder literally into a deliverable; replace
+  it with the actual value found in the task files or tool results.
 - Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
   report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
   complete or the task deadline is reached.
@@ -1718,6 +1721,11 @@ class Agent:
       )
     if not content.strip():
       return "error: refusing to create an empty file; write substantive content"
+    if UNRESOLVED_PLACEHOLDER.fullmatch(content):
+      return (
+          "error: this is an unresolved placeholder; use the actual value from"
+          " the task files or tool results"
+      )
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
