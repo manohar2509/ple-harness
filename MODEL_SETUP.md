@@ -76,7 +76,10 @@ git switch working
 ```
 
 On `working`, `submission.yaml` selects
-`openai-compatible/qwen2.5-coder:14b`. Keep the competition-facing
+`openai-compatible/qwen2.5-coder:14b` and a placeholder
+`model_base_url: https://llm.example.org/v1` because the kit requires a public
+HTTPS URL in the config. The `--model-base-url` flag replaces that placeholder
+for local test commands. Keep the competition-facing
 `google-cloud/*` setting on `main` for official submissions.
 
 ## 4. Check the harness and run a task
@@ -160,9 +163,10 @@ model_api: openai-compatible/<provider-model-id>
 model_base_url: https://<provider-host>/v1
 ```
 
-For a local or private-network service, leave `model_base_url` out and supply
-`--model-base-url http://<host>:<port>/v1` on the kit command instead. A key
-for this provider type is passed as `MODEL_API_KEY`.
+For a local or private-network service, retain a valid public HTTPS placeholder
+in `model_base_url` and supply `--model-base-url http://<host>:<port>/v1` on
+the kit command; that flag overrides the placeholder for the run. A key for
+this provider type is passed as `MODEL_API_KEY`.
 
 The key is read from the environment (or an env file outside this repo), never
 from `submission.yaml`, `README.md`, or Git. Example for a personal OpenAI API
