@@ -81,6 +81,11 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
+INCOMPLETE_FINAL = re.compile(
+    r"\b(?:placeholder content|placeholder files?|TODOs?|next steps:|"
+    r"need(?:s)? to be replaced|must be completed|not yet complete)\b",
+    re.I,
+)
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
 # Gemini and xAI word them in such an error.
 WINDOW_RE = re.compile(
@@ -137,14 +142,19 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container. Y
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
+- Read the whole task. If it names an instruction file such as task.md, read it
+  before creating deliverables; then inventory and inspect the governing source
+  files and templates before choosing an approach.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
+- Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
+substantive first version early, then improve it. Never use placeholder bytes, empty templates, TODOs, or a file \
+that only has the right name as a substitute for the requested work.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
+- Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
+  report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
+  complete or the task deadline is reached.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
@@ -894,7 +904,7 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, incomplete_final_nudges = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
@@ -922,6 +932,23 @@ class Agent:
       if text:
         self.session.final_message = text
       if not reply.calls:
+        if (
+            reply.finish != "length"
+            and INCOMPLETE_FINAL.search(visible(reply.text))
+            and incomplete_final_nudges < 2
+        ):
+          incomplete_final_nudges += 1
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "Your final message says placeholder content, TODOs, or next"
+                  " steps remain. The task is not complete yet. Read the task's"
+                  " requirements, replace empty or placeholder deliverables"
+                  " with substantive work, validate the actual files, and keep"
+                  " using tools. Do not just describe the remaining work."
+              ),
+          })
+          continue
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
