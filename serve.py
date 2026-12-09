@@ -83,8 +83,14 @@ CONTEXT_FULL = re.compile(
 )
 INCOMPLETE_FINAL = re.compile(
     r"\b(?:placeholder content|placeholder files?|empty files?|empty workbook|"
-    r"empty deliverables|TODOs?|next steps|need(?:s)? to be replaced|"
+    r"empty deliverables|TODOs?|next steps|next,? I will|I will (?:now |then |proceed|start)|"
+    r"let's (?:begin|start)|will involve populating|need(?:s)? to be replaced|"
     r"must be completed|not yet complete)\b",
+    re.I,
+)
+EMPTY_BINARY_WRITE = re.compile(
+    r"(?:\btouch\b[^\n;|&]*|\b(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?)"
+    r"\.(?:xlsx|pdf|docx|pptx|zip)\b",
     re.I,
 )
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
@@ -143,9 +149,11 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container. Y
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task. If it names an instruction file such as task.md, read it
-  before creating deliverables; then inventory and inspect the governing source
-  files and templates before choosing an approach.
+- Follow the task's file-order instructions literally. If it names an instruction
+  file such as task.md, read it before creating deliverables; if it does not name
+  one, do not invent a path. Then inventory the project files and inspect the
+  governing sources and templates. Do not copy templates blindly: preserve
+  their names only when the task requires those exact names.
 - Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
@@ -153,6 +161,8 @@ substantive first version early, then improve it. Never use placeholder bytes, e
 that only has the right name as a substitute for the requested work.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
+- Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
+  presentation, or ZIP; generate and validate the actual format with code.
 - Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
   report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
   complete or the task deadline is reached.
@@ -938,17 +948,20 @@ class Agent:
         if (
             reply.finish != "length"
             and INCOMPLETE_FINAL.search(visible(reply.text))
-            and incomplete_final_nudges < 2
+            and incomplete_final_nudges < 3
         ):
           incomplete_final_nudges += 1
           self.messages.append({
               "role": "user",
               "content": (
                   "Your final message says placeholder content, TODOs, or next"
-                  " steps remain. The task is not complete yet. Read the task's"
-                  " requirements, replace empty or placeholder deliverables"
-                  " with substantive work, validate the actual files, and keep"
-                  " using tools. Do not just describe the remaining work."
+                  " steps remain. The task is not complete yet. Do not return"
+                  " a plan, code block, or promise. Use bash now to perform the"
+                  " work, create substantive deliverables in the exact required"
+                  " formats and paths, and validate them. Inspect the task"
+                  " requirements and correct any tool errors. Keep using tools"
+                  " until the work is complete; if time is short, finish the"
+                  " highest-value deliverables before summarizing."
               ),
           })
           continue
@@ -1649,6 +1662,11 @@ class Agent:
     Returns:
       Formatted exit code and command output string.
     """
+    if EMPTY_BINARY_WRITE.search(command):
+      return (
+          "error: refusing to create a binary deliverable with touch/echo/printf;"
+          " generate a valid file with an appropriate library or tool"
+      )
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
