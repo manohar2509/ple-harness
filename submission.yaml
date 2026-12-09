@@ -19,9 +19,9 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# gpt-oss 120B's context window is 131,072 tokens: compact the prompt at 90,000, which leaves room for the default
-# 32,000-token reply (raise it for a model with a larger window)
+# Ollama's Qwen 14B server is configured for an 8,192-token context; compact
+# below that limit and leave room for task tool calls and replies.
 env:
   REASONING_EFFORT: "off"
-  MAX_OUTPUT_TOKENS: "8192"
-  COMPACT_AT_TOKENS: "16000"
+  MAX_OUTPUT_TOKENS: "4096"
+  COMPACT_AT_TOKENS: "6000"

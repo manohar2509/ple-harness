@@ -5,3 +5,5 @@
 __pycache__/
 *.pyc
 runs/
+artifacts/*/trajectory.json
+artifacts/*/final_message.md

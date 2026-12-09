@@ -1,3 +1,14 @@
+<!-- Locally saved summary checked 2026-12-09. The PLE checkout used in this
+repo is pinned at 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2 (2026-11-23).
+Competition pages and kit requirements can change. Confirm deadline, rubric,
+supported model IDs, and submission rules against the live competition page,
+guide, Kaggle page, and exact kit commit used for final validation. The model
+list below is not more authoritative than `uv run python -m kit models`. -->
+
+Live references: [competition page](https://ple-bench.com/competition),
+[submission guide](https://ple-bench.com/competition/guide),
+[Kaggle competition](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
+
 Overview
 In this competition, you will build an open-source autonomous agent harness, pair it with one of 11 Google-sponsored foundation models, and tackle Physical-Engineering's Last Exam (PLE)—a benchmark of 85 expert-reviewed, long-horizon tasks across structural, civil, electrical, and mechanical engineering.
 

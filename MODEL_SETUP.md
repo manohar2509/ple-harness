@@ -44,14 +44,21 @@ For the Ollama macOS app, set the host and restart the app:
 
 ```bash
 launchctl setenv OLLAMA_HOST "0.0.0.0:11434"
+launchctl setenv OLLAMA_CONTEXT_LENGTH "8192"
+launchctl setenv OLLAMA_NUM_PARALLEL "1"
 ```
 
-Quit Ollama completely, then open it again. Alternatively, if you run Ollama
-from the terminal, quit the macOS app first and run this in a dedicated
+The default Ollama context on this Mac was 4,096 tokens, while the task prompt
+alone used about 3,569 tokens. That left too little room to inspect files or
+work through deliverables. The 8,192-token setting is a measured, moderate
+increase; keep parallel requests at one to limit memory use. Quit Ollama
+completely, then open it again to apply these settings. Confirm the loaded
+context with `ollama ps` while the model is running. Alternatively, if you run
+Ollama from the terminal, quit the macOS app first and run this in a dedicated
 terminal tab:
 
 ```bash
-OLLAMA_HOST=0.0.0.0:11434 ollama serve
+OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=8192 OLLAMA_NUM_PARALLEL=1 ollama serve
 ```
 
 Ollama does not provide built-in API authentication. Binding to `0.0.0.0`

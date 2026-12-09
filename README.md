@@ -5,6 +5,14 @@
 
 This is the full-featured custom-openai reference harness. It sends OpenAI Chat Completions requests (and uses the Responses API for OpenAI GPT-6 models) with `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`. It runs with the PLE-sponsored `google-cloud/<id>` models and, for local experiments, OpenAI-compatible endpoints. See [MODEL_SETUP.md](MODEL_SETUP.md) for supported paths and setup commands. For Google's minimal sample harness, see [`minimal`](https://github.com/google-research/ple/tree/main/sample_submissions/minimal).
 
+This repository is adapted from Google's `google-research/ple`
+[`sample_submissions/custom-openai`](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai)
+(PLE checkout commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`).
+`taskbridge.py` and `requirements.txt` match that sample; `serve.py` retains its
+agent loop, streaming, MCP discovery, context compaction, and protocol bridge,
+with local Qwen behavior and task-completion safeguards added here. See
+`git diff` against the upstream sample when rebasing onto a newer PLE commit.
+
 | File | Purpose |
 |---|---|
 | `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |

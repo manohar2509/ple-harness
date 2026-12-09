@@ -82,8 +82,9 @@ CONTEXT_FULL = re.compile(
     re.I,
 )
 INCOMPLETE_FINAL = re.compile(
-    r"\b(?:placeholder content|placeholder files?|TODOs?|next steps:|"
-    r"need(?:s)? to be replaced|must be completed|not yet complete)\b",
+    r"\b(?:placeholder content|placeholder files?|empty files?|empty workbook|"
+    r"empty deliverables|TODOs?|next steps|need(?:s)? to be replaced|"
+    r"must be completed|not yet complete)\b",
     re.I,
 )
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
@@ -155,6 +156,8 @@ container, so they are real files of that format.
 - Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
   report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
   complete or the task deadline is reached.
+- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
+  or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
@@ -1689,6 +1692,14 @@ class Agent:
     Returns:
       Confirmation string with the resulting file size in bytes.
     """
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix in {".xlsx", ".pdf", ".docx", ".zip", ".pptx"}:
+      return (
+          f"error: {suffix} is a binary package; create and validate it with"
+          " bash and an appropriate tool such as Python/openpyxl or zip"
+      )
+    if not content.strip():
+      return "error: refusing to create an empty file; write substantive content"
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
