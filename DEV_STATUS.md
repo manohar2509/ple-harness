@@ -29,18 +29,20 @@ Last verified: 2026-12-09. Active development branch: `working`.
 ## Evaluation status
 
 Only `wind-diaphragm-shear` has been run; the remaining 28 dev tasks have no
-artifacts yet. The latest run (`custom-openai-20261209-210842`) completed in
-397 seconds and scored **0.000**. The task artifact exists but is not usable as
-a successful result. The evaluator's own run and trajectory are under
-`ple/runs/custom-openai-20261209-210842/`.
+artifacts yet. Two runs scored **0.000**: `custom-openai-20261209-210842`
+(397 seconds) and `custom-openai-20261209-212503` (155 seconds). The latest
+trajectory shows Qwen guessed template names instead of reading the requested
+`task.md`, created placeholder output files, and stopped. The evaluator's runs
+and trajectories are under `ple/runs/` using those run IDs.
 
-The trajectory shows why: Qwen did not inspect the task instructions first,
-copied template files without renaming them to required deliverable names,
-tried to read the missing names, created placeholder PDF/DXF/text files, and
-ended with a code plan promising to populate the files later. The 8k context
-fixed the earlier 4k prompt-capacity bottleneck but did not by itself improve
-the score. `serve.py` now has stronger final-plan detection and guards against
-obvious placeholder writes; rerun the task to evaluate those changes.
+The first trajectory showed Qwen copying template files without renaming them,
+then ending with a code plan; the second showed it guessing template filenames,
+then ending with another plan. The 8k context fixed the earlier 4k
+prompt-capacity bottleneck but did not by itself improve the score. `serve.py`
+now pre-reads and inventories the task folder when the task explicitly says to
+read `task.md` first, catches incomplete final plans, and rejects obvious
+placeholder and invalid binary writes. These changes still need a fresh task
+evaluation.
 
 ## Before calling the entry submission-ready
 

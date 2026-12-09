@@ -33,6 +33,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import types
 from typing import Any
@@ -921,6 +922,7 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    await self.preflight_task_files()
     # head: the text of an answer cut off at the output limit
     nudges, head, incomplete_final_nudges = 0, "", 0
     while True:
@@ -1014,6 +1016,47 @@ class Agent:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def preflight_task_files(self) -> None:
+    """Reads explicitly named task instructions and inventories the folder.
+
+    Tasks that explicitly require reading `task.md` before work are handled
+    through the evaluator protocol before the model is asked to act.
+    """
+    instruction = self.session.instruction
+    hint = re.search(r"read\s+[`']?task\.md[`']?\s+there first", instruction, re.I)
+    if not hint:
+      return
+    candidates = re.findall(r"`(/[^`]+)`", instruction[:hint.start()])
+    task_dir = candidates[-1].rstrip("/") if candidates else self.session.workdir
+    try:
+      if posixpath.commonpath([self.session.workdir, task_dir]) != self.session.workdir:
+        return
+    except ValueError:
+      return
+    task_file = posixpath.join(task_dir, "task.md")
+    task_text = await self.read_file(task_file)
+    listing = await self.session.exec(
+        f"find {shlex.quote(task_dir)} -maxdepth 2 -type f | sort", 30
+    )
+    byte_header = re.match(r"^\d+ bytes\n", task_text)
+    body = task_text[byte_header.end():] if byte_header else task_text
+    if body.strip() and body.strip() in instruction:
+      task_note = f"Read {task_file} before model work; its text is already included above."
+    else:
+      task_note = f"Read {task_file} before model work. Contents:\n{body[:24_000]}"
+      if len(body) > 24_000:
+        task_note += "\n[task.md truncated in preflight]"
+    inventory = listing.get("output", "") if isinstance(listing, dict) else str(listing)
+    self.messages.append({
+        "role": "user",
+        "content": (
+            "Harness preflight completed before any model edits.\n"
+            f"{task_note}\n\nTask files (inspect governing sources before writing):\n"
+            f"{inventory[:12_000]}"
+        ),
+    })
+    await self.session.log(f"preflight read {task_file}; inventoried task files")
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
