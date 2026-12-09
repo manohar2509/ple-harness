@@ -166,6 +166,8 @@ container, so they are real files of that format.
   presentation, or ZIP; generate and validate the actual format with code.
 - Never copy an angle-bracket placeholder literally into a deliverable; replace
   it with the actual value found in the task files or tool results.
+- When a task asks you to use a tool's returned value, copy the value from the
+  tool result exactly; do not substitute the tool's name or description.
 - Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
   report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
   complete or the task deadline is reached.
@@ -1725,6 +1727,12 @@ class Agent:
       return (
           "error: this is an unresolved placeholder; use the actual value from"
           " the task files or tool results"
+      )
+    mcp_names = {tool.get("name", "").casefold() for _, tool in self.mcp.values()}
+    if content.strip().casefold() in mcp_names:
+      return (
+          "error: this is the MCP tool name, not its returned value; use the"
+          " exact value from the tool result"
       )
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
