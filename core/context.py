@@ -20,8 +20,8 @@ import asyncio
 import json
 import openai
 import taskbridge
-from config import COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS, MAX_IMAGES, MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
-from core.gateway import StreamBadRequest, StreamCut
+from config import SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS, MAX_IMAGES, MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
 
@@ -237,12 +237,14 @@ class Context:
     if cut < self.pinned + 8:  # too few turns to be worth a notes call
       return await give_up()
     try:
-      notes = await self.stream(
-          self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
+      notes = await self.complete(
           "none",
-          self.finish_margin,
+          messages=self.messages[:cut]
+          + [{"role": "user", "content": SUMMARY_PROMPT}],
+          effort=SIDE_EFFORT or None,
       )
     except (
+        OutOfTime,
         openai.APIError,
         StreamBadRequest,
         StreamCut,
@@ -252,7 +254,6 @@ class Context:
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
       return await give_up()
-    await self.report(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"

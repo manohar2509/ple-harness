@@ -266,6 +266,8 @@ class Gateway:
       tool_choice: str = "auto",
       reserve: float | None = None,
       head: str | None = None,
+      messages: list[dict[str, Any]] | None = None,
+      effort: str | None = None,
   ) -> Reply:
     """Streams one model completion with retries and context-limit recovery.
 
@@ -277,6 +279,11 @@ class Gateway:
       tool_choice: OpenAI `tool_choice` value (`"auto"` or `"none"`).
       reserve: Seconds before the task deadline at which to cut off the call.
       head: Prefix text from a prior length-truncated reply, if continuing.
+      messages: A side conversation to send instead of `self.messages` (the
+        compaction notes). Its usage is reported but does not set the size of
+        the main prompt, and a full context is not remedied by compacting.
+      effort: Reasoning effort for this call instead of the worker's, used only
+        where the worker sends an effort at all.
 
     Returns:
       The completed `Reply` object.
@@ -294,23 +301,36 @@ class Gateway:
     waits = iter(RETRY_WAITS)
     while True:
       try:
-        reply = await self.stream(self.messages, tool_choice, reserve, head)
+        reply = await self.stream(
+            self.messages if messages is None else messages,
+            tool_choice,
+            reserve,
+            head,
+            effort,
+        )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
-        await self.record(reply)
+        if messages is None:
+          await self.record(reply)
+        else:
+          await self.report(reply)
         return reply
       except openai.APIStatusError as exc:
         if exc.status_code in (400, 415, 422, 500, 501) and self.drop_images(
             str(exc)
         ):
           continue
-        if exc.status_code == 400 and await self.remedy(str(exc)):
+        if exc.status_code == 400 and await self.remedy(
+            str(exc), messages is not None
+        ):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure = exc
       except StreamBadRequest as exc:
-        if self.drop_images(str(exc)) or await self.remedy(str(exc)):
+        if self.drop_images(str(exc)) or await self.remedy(
+            str(exc), messages is not None
+        ):
           continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
@@ -334,16 +354,20 @@ class Gateway:
       )
       await asyncio.sleep(wait)
 
-  async def remedy(self, error: str) -> bool:
+  async def remedy(self, error: str, side: bool = False) -> bool:
     """Adjusts request parameters for the next call after a bad request.
 
     Args:
       error: The error message returned by a 400 response or stream failure.
+      side: Whether the call sends a side conversation; a full context is then
+        left to the caller, which compacts nothing for it.
 
     Returns:
       True if the request parameters were adjusted and the call can be retried.
     """
     if CONTEXT_FULL.search(error):
+      if side:
+        return False
       # The conversation does not fit. Try in this order:
       # 1. fewer output tokens, when the error shows that alone makes room
       #    (restored as the prompt shrinks);
@@ -475,6 +499,7 @@ class Gateway:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      effort: str | None = None,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -486,6 +511,7 @@ class Gateway:
       tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
+      effort: Reasoning effort for this call in place of the worker's, or `None`.
 
     Returns:
       The accumulated `Reply` instance.
@@ -496,6 +522,10 @@ class Gateway:
     """
     left = self.session.time_left()
     self.max_output = self.output_limit()
+    # an override only changes an effort the worker sends; none is added
+    self.sending_effort = (
+        {"reasoning_effort": effort} if effort and self.effort else self.effort
+    )
     reply = Reply()
 
     async def read():
@@ -509,7 +539,7 @@ class Gateway:
           tool_choice=tool_choice,
           stream=True,
           stream_options={"include_usage": True},
-          **self.effort,
+          **self.sending_effort,
           **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
@@ -576,7 +606,7 @@ class Gateway:
       StreamCut: If the stream reports a transient error.
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
-    effort = self.effort.get("reasoning_effort")
+    effort = self.sending_effort.get("reasoning_effort")
     stream = await client.responses.create(
         model=MODEL,
         input=response_input(messages),

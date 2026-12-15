@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import openai
 import taskbridge
-from config import DRAFT_AFTER_CALLS, DRAFT_NOTE
+from config import DRAFT_AFTER_CALLS, DRAFT_NOTE, SIDE_EFFORT
 from core.gateway import CutOff, OutOfTime
 from core.util import visible
 
@@ -84,7 +84,12 @@ class Budget:
     try:
       text = visible(
           (
-              await self.complete(tool_choice="none", reserve=reserve, head="")
+              await self.complete(
+                  tool_choice="none",
+                  reserve=reserve,
+                  head="",
+                  effort=SIDE_EFFORT or None,
+              )
           ).text
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
