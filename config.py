@@ -223,6 +223,9 @@ DRAFT_NOTE = (
     " it.]"
 )
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# honour a Retry-After header (up to 300 s) and spread each wait by +-20% (0: the
+# fixed waits)
+RETRY_SMOOTHING = os.environ.get("RETRY_SMOOTHING", "1") != "0"
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.

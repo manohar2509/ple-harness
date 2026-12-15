@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import email.utils
 import json
 import openai
+import random
 import re
 import time
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_SMOOTHING, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
 
 
@@ -229,6 +232,21 @@ BAD_REQUEST = frozenset({
 })
 
 
+def retry_after(error: Any) -> float | None:
+  """Returns the seconds a `Retry-After` header asks for, if the error has one."""
+  headers = getattr(getattr(error, "response", None), "headers", None)
+  value = headers.get("retry-after") if headers is not None else None
+  try:
+    return max(0.0, float(value))
+  except (TypeError, ValueError):
+    pass
+  try:
+    when = email.utils.parsedate_to_datetime(value)
+    return max(0.0, (when - datetime.datetime.now(when.tzinfo)).total_seconds())
+  except (TypeError, ValueError):
+    return None
+
+
 def stream_error(error: Any) -> openai.OpenAIError:
   """Classifies an in-stream error object as a bad request or a truncated stream.
 
@@ -346,6 +364,12 @@ class Gateway:
         if left is None:
           raise failure
         wait = RETRY_WAITS[-1]
+      if RETRY_SMOOTHING:
+        # the server's own request first, then spread the retries out
+        asked = retry_after(failure)
+        if asked is not None:
+          wait = min(max(wait, asked), 300)
+        wait = round(wait * random.uniform(0.8, 1.2), 2)
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
