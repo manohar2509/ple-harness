@@ -299,7 +299,11 @@ UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "3"))
 # reasoning effort for the closing summary and the compaction notes, which need
 # little thinking ("": the worker's own effort). Only changes an effort the
 # worker sends.
-SIDE_EFFORT = os.environ.get("SIDE_EFFORT", "low")
+# Claude keeps its own effort until measured: a changed effort may make its prompt
+# cache miss for the whole conversation, which would cost more than it saves.
+SIDE_EFFORT = os.environ.get(
+    "SIDE_EFFORT", "" if "claude" in MODEL.lower() else "low"
+)
 # how many times a reply that announces work still to do is sent back (0: never)
 ANNOUNCE_ROUNDS = int(os.environ.get("ANNOUNCE_ROUNDS", "2"))
 # whether to point out files the instruction names that do not exist (0: never)
