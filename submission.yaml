@@ -13,18 +13,15 @@
 # limitations under the License.
 
 name: custom-openai
-model_api: openai-compatible/qwen3.6-35b-a3b
-model_base_url: https://llm.example.org/v1
+model_api: google-cloud/gpt-oss-120b
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# Qwen3.6-35B on llama.cpp (CPU): a 32,768-token window, slow to read. Keep tool results small and compact late.
+# The model is a placeholder until the target is chosen: change model_api to the
+# google-cloud/<id> to submit. Everything else uses the harness defaults (32,000
+# output tokens, the model's own reasoning effort). Raise COMPACT_AT_TOKENS for a
+# window larger than gpt-oss's 131,072 tokens. Settings for the local Qwen
+# server are kept in local/submission.qwen.yaml.
 env:
-  REASONING_EFFORT: "off"
-  MAX_OUTPUT_TOKENS: "4096"
-  COMPACT_AT_TOKENS: "22000"
-  TOOL_RESULT_CHARS: "8000"
-  KEEP_RECENT_RESULTS: "4"
-  DRAFT_AFTER_CALLS: "15"
-  IMAGE_MAX_SIDE: "1280"
+  COMPACT_AT_TOKENS: "90000"
