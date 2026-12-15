@@ -22,7 +22,8 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_RICH, INTAKE
+from config import INTAKE_RICH, INTAKE, PREFLIGHT_NAMED
+from core.util import named_outputs
 
 
 class Intake:
@@ -75,6 +76,53 @@ class Intake:
       self.pinned = len(self.messages)
     await self.session.log(f"preflight read {task_file}; inventoried task files")
 
+  async def preflight_named(self) -> None:
+    """Reads the small text files the instruction names and shows them first.
+
+    Any file named in backticks that exists in the workspace is read, up to
+    three, except those the task asks to be written. The text also feeds the
+    scan, so its terms count when documents are ranked.
+    """
+    if not PREFLIGHT_NAMED:
+      return
+    instruction = self.session.instruction
+    writes = {posixpath.basename(p) for p in named_outputs(instruction)}
+    found, seen = [], set()
+    if re.search(r"read\s+[`']?task\.md[`']?\s+there first", instruction, re.I):
+      seen.add(posixpath.join(self.session.workdir, "task.md"))  # read already
+    for name in re.findall(r"`([\w./-]+\.(?:md|txt|json|csv|yaml|yml|toml|rst))`", instruction):
+      path = posixpath.normpath(
+          name if name.startswith("/") else posixpath.join(self.session.workdir, name)
+      )
+      if path in seen or posixpath.basename(path) in writes:
+        continue
+      seen.add(path)
+      try:
+        if posixpath.commonpath([self.session.workdir, path]) != self.session.workdir:
+          continue
+      except ValueError:
+        continue
+      try:
+        text = await self.read_file(path)
+      except taskbridge.TaskError:
+        continue
+      if text.startswith("error"):
+        continue
+      found.append((path, re.sub(r"^\d+ bytes\n", "", text)[:12_000]))
+      if len(found) == 3:
+        break
+    if not found:
+      return
+    self.named_text = "\n".join(t for _, t in found)
+    self.messages.append({
+        "role": "user",
+        "content": "Files the task names, read before you start:\n"
+        + "\n".join(f"\n### {p}\n{t}" for p, t in found),
+    })
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+      self.pinned = len(self.messages)
+    await self.session.log(f"preflight read {len(found)} named file(s)")
+
   async def scan_workspace(self) -> None:
     """Reads every document in code and tells the model what is there."""
     if not INTAKE:
@@ -82,7 +130,9 @@ class Intake:
     try:
       await self.session.exec(
           intake.command(
-              self.session.workdir, self.session.instruction, INTAKE_RICH
+              self.session.workdir,
+              self.session.instruction + "\n" + self.named_text,
+              INTAKE_RICH,
           ), 300
       )
       data = await self.session.read_file(intake.INDEX_PATH)

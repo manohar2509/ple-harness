@@ -401,6 +401,9 @@ STRICT_READS = os.environ.get("STRICT_READS", "1") != "0"
 # the requirement source check reads the scan's text copies and wants a clause and
 # its value on the same page of a PDF (0: the whole document)
 SOURCE_PAGES = os.environ.get("SOURCE_PAGES", "1") != "0"
+# read the small text files the instruction names in backticks before the model
+# starts, and rank documents by their terms too (0: only `task.md` when told to)
+PREFLIGHT_NAMED = os.environ.get("PREFLIGHT_NAMED", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

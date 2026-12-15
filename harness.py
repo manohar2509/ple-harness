@@ -81,6 +81,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.actions: dict[str, dict[str, Any]] = {}  # MCP calls by their key
     self.calls_made = 0  # model calls logged so far
     self.sending_effort: dict[str, str] = {}  # effort of the call in flight
+    self.named_text = ""  # text of the files the instruction names
     self.repairing = False  # a reviewer's findings are being repaired
     self.review_baseline: int | None = None  # faults when the review began
     self.review_answer = ""  # the worker's answer when the review began
@@ -131,6 +132,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       self.messages = await self.review_messages(left)
     else:
       await self.preflight_task_files()
+      await self.preflight_named()
       await self.scan_workspace()
     # head: the text of an answer cut off at the output limit
     nudges, head, announce_nudges = 0, "", 0
