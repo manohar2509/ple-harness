@@ -65,6 +65,8 @@ class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    # set once an endpoint refuses `cache_control`
+    self.cache_off = False
     self.saved_outputs = 0
     self.tool_calls_run = 0
     self.half_time_noted = False

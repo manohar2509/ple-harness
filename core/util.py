@@ -296,7 +296,9 @@ def drop_thinking(
   return message
 
 
-def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def marked(
+    messages: list[dict[str, Any]], mark: bool | None = None
+) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
   For Claude, this is a copy whose system prompt and newest message carry
@@ -304,13 +306,16 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
   conversation so far from the cache instead of paying for all of it again.
   The stored conversation stays as it is.
 
+  The mark goes on the last text part of a message, never on an image part.
+
   Args:
     messages: The conversation so far.
+    mark: Whether to mark; `None` marks for Claude only (`CACHE_MARK`).
 
   Returns:
     `messages` itself for other models, or the marked copy for Claude.
   """
-  if not CACHE_MARK:
+  if not (CACHE_MARK if mark is None else mark):
     return messages
   out = list(messages)
   for i in {0, len(out) - 1}:
@@ -325,8 +330,16 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           }],
       }
     elif isinstance(content, list) and content:
-      mark = {**content[-1], "cache_control": {"type": "ephemeral"}}
-      out[i] = {**m, "content": content[:-1] + [mark]}
+      last = max(
+          (j for j, p in enumerate(content) if p.get("type") == "text"),
+          default=None,
+      )
+      if last is not None:
+        marked_part = {**content[last], "cache_control": {"type": "ephemeral"}}
+        out[i] = {
+            **m,
+            "content": content[:last] + [marked_part] + content[last + 1:],
+        }
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out

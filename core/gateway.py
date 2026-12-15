@@ -21,7 +21,7 @@ import json
 import openai
 import re
 from typing import Any
-from config import CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
 
 
@@ -320,7 +320,7 @@ class Gateway:
             str(exc)
         ):
           continue
-        if exc.status_code == 400 and await self.remedy(
+        if exc.status_code in (400, 422) and await self.remedy(
             str(exc), messages is not None
         ):
           continue
@@ -389,6 +389,7 @@ class Gateway:
       )
     return (
         self.use_responses(error)
+        or self.stop_cache_marks(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
         or self.shrink_output(error)
@@ -406,6 +407,22 @@ class Gateway:
     if self.responses or not RESPONSES_ONLY.search(error):
       return False
     self.responses = True
+    return True
+
+  def stop_cache_marks(self, error: str) -> bool:
+    """Stops sending `cache_control` once an endpoint refuses it.
+
+    Args:
+      error: Error message string from a 400 or 422 response.
+
+    Returns:
+      `True` if marks were being sent and are now off.
+    """
+    if self.cache_off or not CACHE_MARK:
+      return False
+    if not re.search(r"cache[_ ]control|ephemeral", error, re.I):
+      return False
+    self.cache_off = True
     return True
 
   def use_max_tokens(self, error: str) -> bool:
@@ -534,7 +551,7 @@ class Gateway:
         return
       stream = await client.chat.completions.create(
           model=MODEL,
-          messages=marked(messages),
+          messages=marked(messages, False if self.cache_off else None),
           tools=self.tools,
           tool_choice=tool_choice,
           stream=True,

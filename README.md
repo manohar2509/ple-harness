@@ -178,5 +178,6 @@ Each stage has an environment switch for ablations (all default to on):
 `INTAKE=0`, `UNREAD_ROUNDS=0`, `LEDGER=0`, `ANNOUNCE_ROUNDS=0`, `OUTPUT_CHECK=0`,
 `CODE_CHECK_ROUNDS=0`, `CHECK_ROUNDS=0` (reviewer), `DRAFT_AFTER_CALLS=0`.
 `SIDE_EFFORT` (default `low`) sets the reasoning effort of the closing summary and the compaction notes; empty keeps the worker's effort. It only changes an effort the worker already sends.
+For Claude models the cache mark goes on the last text part of the system prompt and newest message, never on an image part. If an endpoint refuses `cache_control`, marking stops for the rest of the run.
 
 `local/submission.qwen.yaml` holds the settings for the 32k-window Qwen server used in development (copy it over `submission.yaml` for a Qwen run). `local/submission.bedrock.yaml` is the same for gpt-oss-120b on a Bedrock endpoint. `submission.yaml` itself is for the declared `google-cloud/<id>` model; a local run of it needs `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` pointing at your own server, because `--model-base-url` only works with openai-compatible models.
