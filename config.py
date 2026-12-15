@@ -163,33 +163,55 @@ def text_of(path):
         return f.read(20_000_000).decode("utf-8", "replace")
 def plain(s):
     return re.sub(r"\s+", " ", re.sub(r"(?<=\d),(?=\d{3})", "", s)).lower()
-texts, out = {}, []
+def has_clause(clause, numbers, text):
+    return not clause or clause in text or (bool(numbers) and all(n in text for n in numbers))
+def has_number(n, text):
+    return bool(re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text))
+workdir, pages_on, copies = sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+texts, errors, out = {}, [], []
 for item in json.load(open(sys.argv[1])):
     path, problems = item["source"], []
     if not os.path.isfile(path):
         out.append([item["id"], "there is no source file at that path"])
         continue
     if path not in texts:
+        copy = os.path.join(copies, os.path.relpath(path, workdir) + ".txt")
         try:
-            texts[path] = plain(text_of(path))
-        except Exception:
+            if pages_on and os.path.isfile(copy):
+                raw = open(copy, encoding="utf-8", errors="replace").read()
+            else:
+                raw = text_of(path)
+            texts[path] = raw
+        except Exception as exc:
+            errors.append(os.path.basename(path) + ": " + type(exc).__name__ + " " + str(exc)[:100])
             texts[path] = ""
-    text = texts[path]
+    raw = texts[path]
+    text = plain(raw)
     if not text.strip():
         continue  # a drawing or a scan: nothing to look up
     clause = plain(item.get("clause") or "")
     numbers = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
-    if clause and clause not in text and not all(n in text for n in numbers):
+    values = re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
+    pages = {}
+    if pages_on:
+        parts = re.split(r"\[page (\d+)\]", raw)
+        pages = {int(parts[i]): plain(parts[i + 1]) for i in range(1, len(parts) - 1, 2)}
+    if clause and not has_clause(clause, numbers, text):
         problems.append("clause not found in the source")
-    elif clause and not numbers and clause not in text:
-        problems.append("clause not found in the source")
-    missing = [n for n in re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
-               if not re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text)]
-    if missing:
-        problems.append("value not found in the source: " + ", ".join(missing))
+    elif len(pages) > 1 and clause and values:
+        on = [p for p, t in pages.items() if has_clause(clause, numbers, t)]
+        if on and not any(all(has_number(n, pages[p]) for n in values) for p in on):
+            anywhere = [p for p, t in pages.items() if all(has_number(n, t) for n in values)]
+            problems.append("the value is not on the page of the clause (page "
+                            + ", ".join(map(str, on[:3])) + ")"
+                            + (f"; it appears on page {anywhere[0]}" if anywhere else ""))
+    if not any(p.startswith("the value is not on") for p in problems):
+        missing = [n for n in values if not has_number(n, text)]
+        if missing:
+            problems.append("value not found in the source: " + ", ".join(missing))
     if problems:
         out.append([item["id"], "; ".join(problems)])
-print(json.dumps(out))
+print(json.dumps({"problems": out, "errors": errors}))
 """
 # where the full text of a clipped tool result is kept, in the task container
 OUTPUT_DIR = "/tmp/ple_out"
@@ -376,6 +398,9 @@ INTAKE_RICH = os.environ.get("INTAKE_RICH", "1") != "0"
 # a document counts as opened only after a successful read of it (0: any tool
 # call that names the file)
 STRICT_READS = os.environ.get("STRICT_READS", "1") != "0"
+# the requirement source check reads the scan's text copies and wants a clause and
+# its value on the same page of a PDF (0: the whole document)
+SOURCE_PAGES = os.environ.get("SOURCE_PAGES", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

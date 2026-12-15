@@ -20,7 +20,8 @@ import json
 import shlex
 import taskbridge
 from typing import Any
-from config import LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_CHECK
+from config import LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_CHECK, SOURCE_PAGES
+from intake import TEXT_DIR
 from core.tools import tool
 from core.util import clip
 
@@ -128,11 +129,18 @@ class Ledger:
     try:
       await self.session.write_file(asked, json.dumps(items))
       result = await self.session.exec(
-          f"cd /tmp && python3 -c {shlex.quote(SOURCE_CHECK)} {asked}", 120
+          f"cd /tmp && python3 -c {shlex.quote(SOURCE_CHECK)} {asked}"
+          f" {shlex.quote(self.session.workdir)} {'1' if SOURCE_PAGES else '0'}"
+          f" {shlex.quote(TEXT_DIR)}",
+          120,
       )
-      found = json.loads(result["output"].strip().splitlines()[-1])
-    except (taskbridge.TaskError, ValueError, IndexError):
+      data = json.loads(result["output"].strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError, KeyError) as exc:
+      await self.session.log(f"source check failed: {str(exc)[:200]}")
       return ""
+    for error in data.get("errors", [])[:5]:
+      await self.session.log(f"source check could not read {error}")
+    found = data.get("problems", [])
     if not found:
       return ""
     return "\nCheck these against the source and correct them:\n" + "\n".join(
