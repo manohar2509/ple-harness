@@ -26,6 +26,7 @@ from core.budget import Budget
 from core.context import Context
 from core.gateway import CutOff, Gateway, OutOfTime, recover_text_tool_call
 from core.tools import MCPServer, TOOLS, Tools, VIEW_TOOL
+from core.telemetry import Telemetry
 from core.util import parse_arguments, visible
 from stages.intake import Intake
 from stages.ledger import LEDGER_TOOL, Ledger
@@ -33,7 +34,7 @@ from stages.quality import Quality
 from stages.review import Review
 
 
-class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
+class Agent(Gateway, Context, Tools, Budget, Telemetry, Intake, Ledger, Quality, Review):
   """Manages the conversation, tool execution, and context compaction loop."""
 
   def __init__(self, session: taskbridge.Session):
@@ -76,6 +77,8 @@ class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
     self.unread_rounds = 0
     self.code_check_rounds = 0
     self.outputs_checked = False
+    self.calls_made = 0  # model calls logged so far
+    self.sending_effort: dict[str, str] = {}  # effort of the call in flight
     self.repairing = False  # a reviewer's findings are being repaired
     self.review_baseline: int | None = None  # faults when the review began
     self.review_answer = ""  # the worker's answer when the review began
@@ -310,7 +313,7 @@ class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
         if self.intake:
           self.intake.saw(call["arguments"])
         result = (
-            await self.run_tool(call["name"], args)
+            await self.timed_tool(call["name"], args)
             if isinstance(args, dict)
             else args
         )

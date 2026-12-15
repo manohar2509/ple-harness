@@ -20,6 +20,7 @@ import asyncio
 import json
 import openai
 import re
+import time
 from typing import Any
 from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
@@ -300,6 +301,7 @@ class Gateway:
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
     while True:
+      started = time.monotonic()
       try:
         reply = await self.stream(
             self.messages if messages is None else messages,
@@ -314,6 +316,7 @@ class Gateway:
           await self.record(reply)
         else:
           await self.report(reply)
+        await self.log_call(reply, time.monotonic() - started, messages is not None)
         return reply
       except openai.APIStatusError as exc:
         if exc.status_code in (400, 415, 422, 500, 501) and self.drop_images(

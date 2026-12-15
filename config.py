@@ -347,6 +347,8 @@ checking."""
 
 # a spreadsheet library writes a formula without its result, and the programs that
 # read the file cannot calculate (0: leave this out of the prompt)
+# one log line per model call and per tool call (0: none)
+TURN_LOG = os.environ.get("TURN_LOG", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
