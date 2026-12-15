@@ -370,6 +370,9 @@ TOOL_ERRORS_CLASSED = """- A tool error starts with `error`. `error[permanent]`:
 # went through (or may have) is held back once (0: every call runs)
 ACTION_LOG = os.environ.get("ACTION_LOG", "1") != "0"
 ACTION_LOG_PATH = "/tmp/ple_work/actions.jsonl"
+# the scan also reads docx headers, footers, footnotes and comments, real sheet
+# names, IFC and DXF summaries, and lists scanned PDFs (0: the earlier scan)
+INTAKE_RICH = os.environ.get("INTAKE_RICH", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

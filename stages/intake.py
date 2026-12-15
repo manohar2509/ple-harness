@@ -22,7 +22,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE
+from config import INTAKE_RICH, INTAKE
 
 
 class Intake:
@@ -81,7 +81,9 @@ class Intake:
       return
     try:
       await self.session.exec(
-          intake.command(self.session.workdir, self.session.instruction), 300
+          intake.command(
+              self.session.workdir, self.session.instruction, INTAKE_RICH
+          ), 300
       )
       data = await self.session.read_file(intake.INDEX_PATH)
       self.intake = intake.Intake(data.decode("utf-8", "replace"))

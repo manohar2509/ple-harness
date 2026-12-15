@@ -23,6 +23,7 @@ import email, hashlib, html, json, math, os, re, subprocess, sys, zipfile
 from email import policy
 
 root, out, terms = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+RICH = len(sys.argv) > 4 and sys.argv[4] == "1"
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 PLAIN = {".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".html", ".log", ".ics"}
 LIMIT = 400_000
@@ -41,11 +42,39 @@ def pdf(path):
         return subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
                               text=True, timeout=60, check=True).stdout
 
+def sheet_names(z):
+    """Maps each worksheet part to the name the workbook gives it."""
+    try:
+        book = z.read("xl/workbook.xml").decode("utf-8", "replace")
+        rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
+        target = {}
+        for tag in re.findall(r"<Relationship\b[^>]*>", rels):
+            rid, to = re.search(r'Id="([^"]+)"', tag), re.search(r'Target="([^"]+)"', tag)
+            if rid and to:
+                target[rid.group(1)] = "xl/" + to.group(1).lstrip("/").removeprefix("xl/")
+        names = {}
+        for tag in re.findall(r"<sheet\b[^>]*>", book):
+            name, rid = re.search(r'name="([^"]*)"', tag), re.search(r'r:id="([^"]+)"', tag)
+            if name and rid and rid.group(1) in target:
+                names[target[rid.group(1)]] = html.unescape(name.group(1))
+        return names
+    except Exception:
+        return {}
+
 def office(path, ext):
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
         if ext == ".docx":
-            return unxml(z.read("word/document.xml").decode("utf-8", "replace"))
+            body = unxml(z.read("word/document.xml").decode("utf-8", "replace"))
+            if RICH:
+                for kind, pattern in (("header", r"word/header\d*\.xml"), ("footer", r"word/footer\d*\.xml"),
+                                      ("footnotes", r"word/footnotes\.xml"), ("endnotes", r"word/endnotes\.xml"),
+                                      ("comments", r"word/comments\.xml")):
+                    for n in sorted(n for n in names if re.fullmatch(pattern, n)):
+                        extra = unxml(z.read(n).decode("utf-8", "replace")).strip()
+                        if extra:
+                            body += f"\n[{kind}]\n{extra}"
+            return body
         if ext == ".pptx":
             slides = sorted(n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n))
             return "\n".join(unxml(z.read(n).decode("utf-8", "replace")) for n in slides)
@@ -53,22 +82,66 @@ def office(path, ext):
         if "xl/sharedStrings.xml" in names:
             xml = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
             shared = [unxml(s) for s in re.findall(r"<si>(.*?)</si>", xml, re.S)]
+        called = sheet_names(z) if RICH else {}
         lines = []
         for n in sorted(n for n in names if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
-            xml = z.read(n).decode("utf-8", "replace")
-            lines.append(f"[{os.path.basename(n)[:-4]}]")
-            for row in re.findall(r"<row[^>]*>(.*?)</row>", xml, re.S):
-                cells = []
-                for attrs, body in re.findall(r"<c ([^>]*?)(?:/>|>(.*?)</c>)", row, re.S):
-                    value = re.search(r"<v>(.*?)</v>", body or "", re.S)
-                    if 't="s"' in attrs and value:
-                        cells.append(shared[int(value.group(1))].strip())
-                    elif value:
-                        cells.append(html.unescape(value.group(1)))
-                    elif body:
-                        cells.append(unxml(body).strip())
-                lines.append(" | ".join(cells))
+            try:
+                xml = z.read(n).decode("utf-8", "replace")
+                lines.append(f"[{called.get(n) or os.path.basename(n)[:-4]}]")
+                for row in re.findall(r"<row[^>]*>(.*?)</row>", xml, re.S):
+                    cells = []
+                    for attrs, body in re.findall(r"<c ([^>]*?)(?:/>|>(.*?)</c>)", row, re.S):
+                        value = re.search(r"<v>(.*?)</v>", body or "", re.S)
+                        try:
+                            if 't="s"' in attrs and value:
+                                cells.append(shared[int(value.group(1))].strip())
+                            elif value:
+                                cells.append(html.unescape(value.group(1)))
+                            elif body:
+                                cells.append(unxml(body).strip())
+                        except (IndexError, ValueError):
+                            cells.append("?")
+                    lines.append(" | ".join(cells))
+            except Exception:
+                lines.append("[this sheet could not be read]")
         return "\n".join(lines)
+
+def ifc_summary(path):
+    """What an IFC file holds: entity counts, names and descriptions, no library needed."""
+    counts, names = {}, []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            m = re.match(r"#\d+\s*=\s*(IFC[A-Z0-9]+)\s*\((.*)", line)
+            if not m:
+                continue
+            counts[m.group(1)] = counts.get(m.group(1), 0) + 1
+            if len(names) < 60 and m.group(1) in ("IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCSPACE"):
+                names.append(m.group(1) + " " + " ".join(m.group(2).split())[:120])
+    top = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:25])
+    return "IFC model summary\nEntity counts: " + top + "\n" + "\n".join(names)
+
+def dxf_summary(path):
+    """What an ASCII DXF drawing holds: layers, entity counts and the text on it."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        raw = f.read(40_000_000).splitlines()
+    pairs = [(raw[i].strip(), raw[i + 1].strip()) for i in range(0, len(raw) - 1, 2)]
+    layers, counts, texts, section, kind = [], {}, [], "", ""
+    for code, val in pairs:
+        if code == "0":
+            kind = val
+            if val == "ENDSEC":
+                section = ""
+            if section == "ENTITIES" and val not in ("SECTION", "ENDSEC"):
+                counts[val] = counts.get(val, 0) + 1
+        elif code == "2" and kind == "SECTION":
+            section = val
+        elif code == "2" and kind == "LAYER" and val not in layers:
+            layers.append(val)
+        elif code in ("1", "3") and section == "ENTITIES" and kind in ("TEXT", "MTEXT", "ATTRIB") and len(texts) < 200:
+            texts.append(val[:160])
+    top = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:20])
+    return ("DXF drawing summary\nLayers: " + ", ".join(layers[:60]) + "\nEntities: " + top
+            + "\nText on the drawing:\n" + "\n".join(texts))
 
 def text_of(path):
     ext = os.path.splitext(path)[1].lower()
@@ -76,6 +149,10 @@ def text_of(path):
         return pdf(path)
     if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
         return office(path, ext)
+    if RICH and ext == ".ifc":
+        return ifc_summary(path)
+    if RICH and ext == ".dxf":
+        return dxf_summary(path)
     if ext == ".eml":
         with open(path, "rb") as f:
             msg = email.message_from_binary_file(f, policy=policy.default)
@@ -87,7 +164,7 @@ def text_of(path):
             return f.read(LIMIT)
     return None
 
-docs, other, seen = [], [], {}
+docs, other, scanned, seen = [], [], [], {}
 for folder, dirs, files in os.walk(root):
     dirs[:] = sorted(d for d in dirs if d not in SKIP)
     for name in sorted(files):
@@ -99,6 +176,10 @@ for folder, dirs, files in os.walk(root):
             text = text_of(path)
         except Exception:
             text = None
+        if RICH and path.lower().endswith(".pdf") and text is not None:
+            pages = len(re.findall(r"\[page \d+\]", text)) or text.count("\f") or 1
+            if len(re.sub(r"\[page \d+\]|\s", "", text)) < 40 * pages:
+                scanned.append(rel)
         if text is None or not text.strip():
             other.append(rel)
             continue
@@ -143,7 +224,7 @@ for d in docs:
                 size += len(d["lines"][j][:300])
     d["passage"] = "\n".join("  " + d["lines"][j][:300] for j in sorted(keep))
     del d["lines"]
-print(json.dumps({"docs": docs, "other": other[:100]}))
+print(json.dumps({"docs": docs, "other": other[:100], "scanned": scanned[:50]}))
 '''
 
 _STOP = set(
@@ -177,11 +258,11 @@ def terms_of(instruction: str, limit: int = 24) -> list[str]:
   return out[:limit]
 
 
-def command(workdir: str, instruction: str) -> str:
+def command(workdir: str, instruction: str, rich: bool = True) -> str:
   """Returns the shell command that runs the scan in the task container."""
   args = " ".join(
       shlex.quote(a)
-      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction)))
+      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction)), "1" if rich else "0")
   )
   return (
       f"mkdir -p {TEXT_DIR} && python3 - {args} > {INDEX_PATH}"
@@ -196,6 +277,7 @@ class Intake:
     data = json.loads(output.strip().splitlines()[-1])
     self.docs = data["docs"]
     self.other = data["other"]
+    self.scanned = data.get("scanned", [])
     ranked = sorted(self.docs, key=lambda d: -d["score"])
     self.key = [d for d in ranked if d["score"] > 0][:key_docs]
     self.opened: set[str] = set()
@@ -213,7 +295,15 @@ class Intake:
         f"- ({copies} further files are identical copies of these)"
     ] * bool(copies) + [
         f"- {d['path']}: {d['title']}" for d in self.docs if d["path"] not in seen
-    ] + [f"- {p} (no text: look at it if it matters)" for p in self.other]
+    ] + [
+        f"- {p} (no text: look at it if it matters)"
+        for p in self.other
+        if p not in self.scanned
+    ] + [
+        f"- {p} (a scan: little or no text, so the figures are in the images;"
+        " look at the pages with view_image)"
+        for p in self.scanned
+    ]
     note = (
         f"A scan of the workspace read {len(self.docs)} documents. A text copy of"
         f" each is at {TEXT_DIR}/<path>.txt; search them all with grep -rni before"
