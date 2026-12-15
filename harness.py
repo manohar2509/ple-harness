@@ -21,7 +21,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import LENGTH_EFFORT, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions
 from core.budget import Budget
 from core.context import Context
@@ -81,6 +81,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.actions: dict[str, dict[str, Any]] = {}  # MCP calls by their key
     self.calls_made = 0  # model calls logged so far
     self.sending_effort: dict[str, str] = {}  # effort of the call in flight
+    self.effort_once: str | None = None  # effort for the next call only
     self.named_text = ""  # text of the files the instruction names
     self.repairing = False  # a reviewer's findings are being repaired
     self.review_baseline: int | None = None  # faults when the review began
@@ -141,7 +142,10 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
       try:
-        reply = await self.complete(head=None if reviewing else head)
+        reply = await self.complete(
+            head=None if reviewing else head, effort=self.effort_once
+        )
+        self.effort_once = None
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -307,6 +311,18 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             text = await self.check_repair(text)
           return text or ("" if reviewing else self.session.final_message)
         nudges += 1  # only consecutive empty turns end the run
+        if reply.finish == "length" and LENGTH_EFFORT and self.effort:
+          # its output went to hidden reasoning: think less on the next call
+          self.effort_once = LENGTH_EFFORT
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "Your reply ran out of its output limit while thinking,"
+                  " before it wrote anything. Think briefly, then act: call"
+                  " a tool, or answer with your summary of the deliverables."
+              ),
+          })
+          continue
         self.messages.append({
             "role": "user",
             "content": (

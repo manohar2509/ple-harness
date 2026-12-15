@@ -404,6 +404,9 @@ SOURCE_PAGES = os.environ.get("SOURCE_PAGES", "1") != "0"
 # read the small text files the instruction names in backticks before the model
 # starts, and rank documents by their terms too (0: only `task.md` when told to)
 PREFLIGHT_NAMED = os.environ.get("PREFLIGHT_NAMED", "1") != "0"
+# an empty reply cut off at the output limit (all of it went to thinking) is
+# followed by a call at this lower effort ("": the same effort again)
+LENGTH_EFFORT = os.environ.get("LENGTH_EFFORT", "low")
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
