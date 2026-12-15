@@ -127,6 +127,9 @@ CHECK_MIN_SEC = int(os.environ.get("CHECK_MIN_SEC", "900"))
 REVIEW_TOOLS = ("bash", "read_file", "write_file", "view_image")
 START_MARK = "/tmp/ple_work/start"
 SNAPSHOT = "/tmp/ple_work/before_review.tar"
+# up to this many MB of the workspace are saved before a review, so that a
+# change the reviewer makes to any file can be undone (0: only the changed files)
+REVIEW_BACKUP_MB = int(os.environ.get("REVIEW_BACKUP_MB", "500"))
 VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
 # looks up clauses and values in the source files, in the task container
 SOURCE_CHECK = r"""

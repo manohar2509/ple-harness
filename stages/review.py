@@ -19,8 +19,9 @@ from __future__ import annotations
 import openai
 import shlex
 import taskbridge
+from stages import snapshot
 from typing import Any
-from config import CHECK_MIN_SEC, CHECK_ROUNDS, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import CHECK_MIN_SEC, CHECK_ROUNDS, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -68,6 +69,24 @@ class Review:
         {"role": "user", "content": self.session.instruction + self.extra_task},
     ]
 
+  async def put_back(self) -> None:
+    """Restores the workspace to what `review` saved, and logs any damage."""
+    try:
+      back = snapshot.parse(await self.session.exec(
+          snapshot.restore_command(self.session.workdir, SNAPSHOT), 300))
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"checker: could not restore the files ({str(exc)[:200]})")
+      return
+    if back.get("rc") != 0:
+      await self.session.log(
+          f"checker: restoring the files failed ({back.get('error', '')[:200]})"
+      )
+    if back.get("damaged"):
+      await self.session.log(
+          f"checker: {back['damaged_count']} file(s) differ from before the review:"
+          f" {', '.join(back['damaged'][:5])}"
+      )
+
   async def review(self) -> str:
     """Has a fresh reviewer check the work, without letting it change any.
 
@@ -77,16 +96,26 @@ class Review:
     """
     self.reviews += 1
     worker_said = self.session.final_message
-    root = shlex.quote(self.session.workdir)
-    listing = "/tmp/ple_work/files_before"
+    workdir = self.session.workdir
     try:
       changed = await self.changed_files()
-      # keep the deliverables as they are now, to restore after the review
-      await self.session.exec(
-          f"find {root} -type f | sort > {listing}; find {root} -type f -newer"
-          f" {START_MARK} -print0 | tar --null -T - -cPf {SNAPSHOT}",
-          300,
+      # keep the files as they are now, to put back after the review
+      saved = snapshot.parse(await self.session.exec(
+          snapshot.save_command(workdir, START_MARK, SNAPSHOT, REVIEW_BACKUP_MB), 300))
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"checker: failed ({str(exc)[:300]})")
+      return ""
+    if saved.get("rc") != 0:
+      # without a copy the reviewer's changes could not be undone
+      await self.session.log(
+          f"checker: skipped, the files could not be saved ({saved.get('error', '')[:200]})"
       )
+      return ""
+    await self.session.log(
+        f"checker: saved {saved['saved']} of {saved['files']} files"
+        + ("" if saved["whole"] else " (the changed ones only: the workspace is large)")
+    )
+    try:
       reviewer = type(self)(self.session)
       reviewer.saved_outputs = 1000  # leave the worker's saved outputs alone
       left = self.session.time_left()
@@ -103,15 +132,12 @@ class Review:
       )
       await self.session.log("checker: started")
       report = await reviewer.run()
-      # undo anything it changed, and remove what it added
-      await self.session.exec(
-          f"tar -xPf {SNAPSHOT}; find {root} -type f | sort | comm -13"
-          f" {listing} - | while IFS= read -r f; do rm -f -- \"$f\"; done",
-          300,
-      )
     except (openai.OpenAIError, taskbridge.TaskError) as exc:
       await self.session.log(f"checker: failed ({str(exc)[:300]})")
       return ""
+    finally:
+      # undo anything it changed, and remove what it added
+      await self.put_back()
     verdicts = VERDICT.findall(report)
     await self.session.log(
         f"checker: {verdicts[-1].upper() if verdicts else 'no verdict'}"
