@@ -314,7 +314,7 @@ How to work:
   one, do not invent a path. Then inventory the project files and inspect the
   governing sources and templates. Do not copy templates blindly: preserve
   their names only when the task requires those exact names.
-{vision}{ledger}- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+{vision}{ledger}{sheets}- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
 - Keep your own scripts, notes and intermediate files in /tmp/ple_work. The grader reads every file you create \
 or change in the workspace as part of your answer, so leave only deliverables there.
 - For file-heavy tasks, limit initial discovery to the required instruction file, a file inventory, the templates, and the governing sources needed for the first calculation. Then start writing the requested deliverables; do not wait until every source has been explored.
@@ -344,6 +344,13 @@ When the work is done, answer without calling a tool. That answer is graded toge
 for the person who asked: first the direct answer to each question they asked, then the key figures with the document \
 each comes from, then the files you delivered. State only what you confirmed in a source, and do not narrate your own \
 checking."""
+
+# a spreadsheet library writes a formula without its result, and the programs that
+# read the file cannot calculate (0: leave this out of the prompt)
+SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
+SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
+the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
+"""
 
 VISION_HINT = """- Drawings, scanned pages and figures carry information that text extraction misses: look at them with \
 view_image, and zoom with region to read small text.

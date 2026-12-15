@@ -22,7 +22,7 @@ since = os.path.getmtime(mark)
 PLACEHOLDER = re.compile(
     r"\bTODO\b|\bTBD\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
     r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
-SHEET_ERROR = re.compile(r"#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!)")
+CELL = re.compile(r"<c\b([^>]*?)(?<!/)>(.*?)</c>", re.S)
 TEXT = {".txt", ".md", ".csv", ".json", ".html", ".yaml", ".yml"}
 OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
 problems = []
@@ -50,9 +50,20 @@ def check(path, data, name=""):
         xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist()
                       if re.match(r"(word/(document|header\d*|footer\d*)|xl/(sharedStrings|worksheets/[^/]+)|ppt/slides/[^/]+)\.xml$", n))
         if ext == ".xlsx":
-            errors = sorted(set(SHEET_ERROR.findall(xml)))
+            errors, no_value = set(), 0
+            for n in z.namelist():
+                if re.match(r"xl/worksheets/[^/]+\.xml$", n):
+                    for attrs, inner in CELL.findall(z.read(n).decode("utf-8", "replace")):
+                        if re.search(r'\bt="e"', attrs):
+                            errors.update(re.findall(r"<v>([^<]*)</v>", inner))
+                        elif "<f" in inner and not re.search(r"<v>[^<]+</v>", inner):
+                            no_value += 1
             if errors:
-                report(path, label + f"spreadsheet error values: {', '.join(errors)}")
+                report(path, label + f"spreadsheet error values: {', '.join(sorted(errors)[:5])}")
+            if no_value:
+                report(path, label + f"{no_value} formula cell(s) have no stored value, so a program that reads"
+                       " the file without calculating sees them empty; write the computed values unless the"
+                       " task needs live formulas")
         check_text(label, path, re.sub(r"<[^>]+>", "", re.sub(r"</(w:p|a:p|si|c)>", "\n", xml)))
     elif ext == ".pdf":
         if not data.startswith(b"%PDF") or b"%%EOF" not in data[-2048:]:
@@ -86,7 +97,8 @@ for rel in named:
 by_name = {}
 for path in changed:
     by_name.setdefault(os.path.basename(path), []).append(path)
-for path in sorted(changed)[:100]:
+named_first = lambda p: (0 if any(p.endswith("/" + n) or os.path.basename(p) == os.path.basename(n) for n in named) else 1, p)
+for path in sorted(changed, key=named_first)[:100]:
     if os.path.getsize(path) > 50_000_000:
         continue
     with open(path, "rb") as f:
