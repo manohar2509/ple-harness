@@ -15,8 +15,8 @@
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
-works in the task container through four built-in tools (`bash`, `read_file`,
-`write_file`, `edit_file`) plus the task's own MCP tools, and finishes when it
+works in the task container through five built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`, `view_image`) plus the task's own MCP tools, and finishes when it
 provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
@@ -29,6 +29,8 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import posixpath
@@ -39,7 +41,14 @@ import types
 from typing import Any
 
 import openai
+import checks
+import intake
 import taskbridge
+
+try:
+  from PIL import Image
+except ImportError:  # without Pillow the harness runs, but cannot view images
+  Image = None
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -64,13 +73,135 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = 30_000
+TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "30000"))
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
-# functions one request may offer (OpenAI's limit), the built-in four included
+# functions one request may offer (OpenAI's limit), the built-in ones included
 MAX_TOOLS = 128
-KEEP_RECENT_RESULTS = 12
+KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
+# Compaction goes down to this share of its threshold, so that history is
+# rewritten (and the prompt cache lost) rarely rather than every turn.
+COMPACT_LOW_SHARE = 0.6
 FINISH_MARGIN_SEC = 180
+# view_image (VIEW_IMAGES=0 turns it off): the longest side sent to the model
+# (IMAGE_MAX_SIDE), the tokens one image is counted as, and how many images the
+# conversation holds before all but the newest few are dropped
+VIEW_IMAGES = os.environ.get("VIEW_IMAGES", "1") != "0" and Image is not None
+IMAGE_MAX_SIDE = int(os.environ.get("IMAGE_MAX_SIDE", "2000"))
+IMAGE_TOKENS = 1600
+MAX_IMAGES = 8
+KEEP_IMAGES = 3
+MAX_VIEW_BYTES = 60_000_000
+IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
+# an endpoint's error that says it cannot take the images
+IMAGE_ERROR = re.compile(r"image|vision|multimodal|mmproj", re.I)
+if Image is not None:
+  Image.MAX_IMAGE_PIXELS = 250_000_000  # large drawing scans
+# renders part of a PDF page, in the task container, with what it has
+PDF_RENDER = """
+import subprocess, sys
+path, page, out, side = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+left, top, right, bottom = map(float, sys.argv[5:9])
+try:
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+except ImportError:
+    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-r", "200",
+                    "-png", "-singlefile", path, out[:-4]], check=True)
+    print("WHOLE")
+    sys.exit()
+doc = pymupdf.open(path)
+if not 1 <= page <= len(doc):
+    sys.exit(f"the PDF has {len(doc)} page(s)")
+sheet = doc[page - 1]
+area = sheet.rect
+clip = pymupdf.Rect(area.x0 + left * area.width, area.y0 + top * area.height,
+                    area.x0 + right * area.width, area.y0 + bottom * area.height)
+zoom = side / max(clip.width, clip.height)
+sheet.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False).save(out)
+print("PAGES", len(doc))
+"""
+# the requirement list (LEDGER=0 turns it off), saved in the task container
+LEDGER = os.environ.get("LEDGER", "1") != "0"
+LEDGER_PATH = "/tmp/ple_work/requirements.json"
+LEDGER_FIELDS = (
+    "source", "clause", "requirement", "value", "kind", "applies_to", "status"
+)
+# characters of the list that are repeated after older turns are summarized
+LEDGER_NOTE_CHARS = 12_000
+# after the first final answer a reviewer with a fresh context checks the work,
+# and what it finds goes back to be fixed (CHECK_ROUNDS=0: never); not with less
+# than CHECK_MIN_SEC of the task left
+CHECK_ROUNDS = int(os.environ.get("CHECK_ROUNDS", "1"))
+CHECK_MIN_SEC = int(os.environ.get("CHECK_MIN_SEC", "900"))
+REVIEW_TOOLS = ("bash", "read_file", "write_file", "view_image")
+START_MARK = "/tmp/ple_work/start"
+SNAPSHOT = "/tmp/ple_work/before_review.tar"
+VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
+# looks up clauses and values in the source files, in the task container
+SOURCE_CHECK = r"""
+import html, json, os, re, subprocess, sys, zipfile
+def text_of(path):
+    low = path.lower()
+    if low.endswith((".docx", ".xlsx", ".pptx")):
+        with zipfile.ZipFile(path) as z:
+            parts = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                     if n.endswith(".xml")]
+        joined = " ".join(re.sub(r"</(w:p|a:p|row|si)>", " ", p) for p in parts)
+        return html.unescape(re.sub(r"<[^>]+>", "", joined))
+    if low.endswith(".pdf"):
+        try:
+            try:
+                import pymupdf
+            except ImportError:
+                import fitz as pymupdf
+            return " ".join(p.get_text() for p in pymupdf.open(path))
+        except ImportError:
+            return subprocess.run(["pdftotext", path, "-"], capture_output=True,
+                                  check=True).stdout.decode("utf-8", "replace")
+    with open(path, "rb") as f:
+        return f.read(20_000_000).decode("utf-8", "replace")
+def plain(s):
+    return re.sub(r"\s+", " ", re.sub(r"(?<=\d),(?=\d{3})", "", s)).lower()
+texts, out = {}, []
+for item in json.load(open(sys.argv[1])):
+    path, problems = item["source"], []
+    if not os.path.isfile(path):
+        out.append([item["id"], "there is no source file at that path"])
+        continue
+    if path not in texts:
+        try:
+            texts[path] = plain(text_of(path))
+        except Exception:
+            texts[path] = ""
+    text = texts[path]
+    if not text.strip():
+        continue  # a drawing or a scan: nothing to look up
+    clause = plain(item.get("clause") or "")
+    numbers = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
+    if clause and clause not in text and not all(n in text for n in numbers):
+        problems.append("clause not found in the source")
+    elif clause and not numbers and clause not in text:
+        problems.append("clause not found in the source")
+    missing = [n for n in re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
+               if not re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text)]
+    if missing:
+        problems.append("value not found in the source: " + ", ".join(missing))
+    if problems:
+        out.append([item["id"], "; ".join(problems)])
+print(json.dumps(out))
+"""
+# where the full text of a clipped tool result is kept, in the task container
+OUTPUT_DIR = "/tmp/ple_out"
+# turns with tool calls after which the model is told to have a first draft on disk (0: never)
+DRAFT_AFTER_CALLS = int(os.environ.get("DRAFT_AFTER_CALLS", "25"))
+DRAFT_NOTE = (
+    "\n[Checkpoint: unless a complete first version of every deliverable the task"
+    " asks for is already on disk, write it now with what you know, then improve"
+    " it.]"
+)
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
@@ -82,11 +213,22 @@ CONTEXT_FULL = re.compile(
     r"|exceed[^.]{0,40}(token|context)",
     re.I,
 )
-INCOMPLETE_FINAL = re.compile(
-    r"\b(?:placeholder content|placeholder files?|empty files?|empty workbook|"
-    r"empty deliverables|TODOs?|next steps|next,? I will|I will (?:now |then |proceed|start)|"
-    r"let's (?:begin|start)|will involve populating|need(?:s)? to be replaced|"
-    r"must be completed|not yet complete)\b",
+# A reply that announces work instead of reporting it
+ANNOUNCES_WORK = re.compile(
+    r"\b(?:next,? I(?:['\u2019]ll| will)\b"
+    r"|I(?:['\u2019]ll| will) (?:now|next|then|proceed|start|begin)\b"
+    r"|let me (?:now|start|begin|proceed)\b"
+    r"|let(?:['\u2019]s| us) (?:begin|start)\b)",
+    re.I,
+)
+# Files an instruction asks for: under output/ or submission/, or named after
+# "save ... as/to" or "named".
+FILE_NAME = (
+    r"[\w./-]*[\w-]\.(?:docx|xlsx|pptx|pdf|zip|csv|json|md|py|ifc|dxf)\b"
+)
+NAMED_OUTPUT = re.compile(
+    rf"(?<![\w./-])((?:[\w./-]*/)?(?:output|submission)/{FILE_NAME})"
+    rf"|(?:\bsaved?\b[^.`\n]{{0,80}}?\b(?:as|to)|\bnamed)\s+`?({FILE_NAME})",
     re.I,
 )
 EMPTY_BINARY_WRITE = re.compile(
@@ -101,12 +243,14 @@ WINDOW_RE = re.compile(
     r"maximum context length (?:is |of )?(\d+)"
     r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
     r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
-    r"|maximum prompt length is (\d+)",
+    r"|maximum prompt length is (\d+)"
+    r"|available context size \((\d+)",
     re.I,
 )
 PROMPT_RE = re.compile(
     r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
-    r"|input token count \((\d+)\)|request contains (\d+) tokens",
+    r"|input token count \((\d+)\)|request contains (\d+) tokens"
+    r"|request \((\d+) tokens\) exceeds",
     re.I,
 )
 MIN_OUTPUT = 1024  # the fewest output tokens to ask for
@@ -147,6 +291,15 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
+# read every document in the workspace before the first model call
+INTAKE = os.environ.get("INTAKE", "1") != "0"
+# how often faults found by the code checks go back to the model (0: off)
+CODE_CHECK_ROUNDS = int(os.environ.get("CODE_CHECK_ROUNDS", "2"))
+# how often an answer is held back while documents that mention the task's terms
+# are unopened; each time the next one is put in front of the model
+UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "3"))
+UNREAD_CHARS = int(os.environ.get("UNREAD_CHARS", "5000"))
+
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
 
@@ -156,7 +309,13 @@ How to work:
   one, do not invent a path. Then inventory the project files and inspect the
   governing sources and templates. Do not copy templates blindly: preserve
   their names only when the task requires those exact names.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+{vision}{ledger}- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- Keep your own scripts, notes and intermediate files in /tmp/ple_work. The grader reads every file you create \
+or change in the workspace as part of your answer, so leave only deliverables there.
+- For file-heavy tasks, limit initial discovery to the required instruction file, a file inventory, the templates, and the governing sources needed for the first calculation. Then start writing the requested deliverables; do not wait until every source has been explored.
+- If the task sets an early-submission milestone, create a valid initial package by the stated step limit. Prioritize the required files and a real, supportable first pass over optional inspection. Improve that package as you learn more.
+- Do not repeat a failed command or API experiment with minor variations more than twice. After a second failure, switch to documented usage, inspect the relevant source or help, or record the limitation and continue with other deliverables.
+- After each useful source read, capture its governing values and decision in the work product or concise notes. Do not reread the task instructions unless you need a specific requirement.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
 substantive first version early, then improve it. Never use placeholder bytes, empty templates, TODOs, or a file \
@@ -176,8 +335,21 @@ container, so they are real files of that format.
   or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+When the work is done, answer without calling a tool. That answer is graded together with your files, so write it \
+for the person who asked: first the direct answer to each question they asked, then the key figures with the document \
+each comes from, then the files you delivered. State only what you confirmed in a source, and do not narrate your own \
+checking."""
+
+VISION_HINT = """- Drawings, scanned pages and figures carry information that text extraction misses: look at them with \
+view_image, and zoom with region to read small text.
+"""
+
+LEDGER_HINT = """- As you read the governing documents and the task, record every requirement with record_requirements: the file, \
+clause and value as written there. Sweep each governing document for requirements rather than recording only the ones \
+you happen to use. Design and check against the list, and mark each met once you have checked it in the deliverable. \
+It is saved in /tmp/ple_work/requirements.json: if the task asks for a register or compliance matrix, generate it from \
+that file with code, following the task's own rules for which rows belong in it.
+"""
 
 MCP_DIRECT = """
 
@@ -189,9 +361,25 @@ The task also offers its own tools, listed below by server. Call mcp_find to see
 to run it.
 {catalog}"""
 
+REVIEW_SYSTEM = """You are an independent engineering checker reviewing work another engineer delivered for the task \
+below. Your tools act in the task container: bash (it starts in {workdir}), read_file, write_file (under /tmp only)\
+{vision}. Do not change, create or delete anything in the workspace: put your own scripts under /tmp/ple_check.
+
+Check the work against the task and its source documents, not against the worker's own claims or code:
+- Read the task's requirements and the governing documents yourself, and note which document governs where they differ.
+- Search all the documents for each item the task names. A governing document the worker never used is the most serious kind of problem.
+- Open every deliverable. Check that it exists at the path asked for, in the format and layout asked for, and that a \
+packaged file (zip) holds the current versions.
+- Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.
+- Look for placeholders, missing rows, unit errors, and values taken from superseded or wrong documents.
+{verify}Report only problems you have confirmed, each with the evidence, the source and what would fix it, most serious \
+first; no remarks on style. You have about {minutes} minutes. End your answer, given without a tool call, with \
+"VERDICT: PASS" if nothing needs fixing, or "VERDICT: FIX" if something does."""
+
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+continue without them: what the task requires, what you found in the files, every requirement so far with the \
+document and clause it comes from and its exact value, which sources you have already read, every file you created or \
+changed (with its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
 
 
 def tool(
@@ -269,6 +457,61 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+VIEW_TOOL = tool(
+    "view_image",
+    "Look at an image file (PNG, JPG, TIFF, ...) or one page of a PDF, such as a"
+    " drawing sheet or a scanned page. Give region to see part of it in more"
+    " detail.",
+    ["path"],
+    path={"type": "string"},
+    page={
+        "type": "integer",
+        "description": "Page of a PDF or multi-page TIFF, from 1 (default 1).",
+    },
+    region={
+        "type": "array",
+        "items": {"type": "number"},
+        "description": (
+            "[left, top, right, bottom] as fractions of the width and height,"
+            " each from 0 to 1."
+        ),
+    },
+)
+LEDGER_TOOL = tool(
+    "record_requirements",
+    "Add to, or update, the list of requirements the work has to meet. Each is"
+    " checked against its source file, and the list is kept when older turns"
+    " are removed.",
+    ["items"],
+    items={
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Give it to update an entry already listed.",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Path of the file that states it.",
+                },
+                "clause": {
+                    "type": "string",
+                    "description": "Section, table or paragraph number as written.",
+                },
+                "requirement": {"type": "string"},
+                "value": {"type": "string", "description": "Value and unit."},
+                "kind": {"type": "string", "description": "hard or soft"},
+                "applies_to": {"type": "string"},
+                "status": {
+                    "type": "string",
+                    "description": "open, met (checked in the deliverable) or n/a",
+                },
+            },
+        },
+    },
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -307,6 +550,79 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
       f"{text[:head]}\n[... {len(text) - limit} characters cut"
       f" ...]\n{text[-(limit - head):]}"
   )
+
+
+def named_outputs(instruction: str) -> list[str]:
+  """Returns the paths of the files `instruction` asks to be written."""
+  found: dict[str, str] = {}  # by file name: a long and a short path are one
+  for match in NAMED_OUTPUT.finditer(instruction):
+    path = match.group(1) or match.group(2)
+    if not re.search(r"(^|/)(input|templates?)/", path):
+      found.setdefault(posixpath.basename(path), path)
+  return list(found.values())
+
+
+def parse_region(region: Any) -> list[float]:
+  """Returns a `[left, top, right, bottom]` region in fractions, or raises."""
+  if not region:
+    return [0.0, 0.0, 1.0, 1.0]
+  if isinstance(region, str):
+    region = json.loads(region)
+  box = [float(v) for v in region]
+  if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+    raise ValueError(
+        "region must be [left, top, right, bottom] fractions from 0 to 1"
+    )
+  return box
+
+
+def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
+  """Crops and shrinks an image into a data URL.
+
+  Args:
+    data: The image file's bytes.
+    page: Frame of a multi-page image, from 1.
+    box: Region to keep, as fractions of the width and height.
+
+  Returns:
+    The data URL, and a note of the original and shown pixel sizes.
+  """
+  image = Image.open(io.BytesIO(data))
+  frames = getattr(image, "n_frames", 1)
+  if not 1 <= page <= frames:
+    raise ValueError(f"the image has {frames} page(s)")
+  image.seek(page - 1)
+  width, height = image.size
+  if box != [0.0, 0.0, 1.0, 1.0]:
+    image = image.crop((
+        int(box[0] * width),
+        int(box[1] * height),
+        max(int(box[2] * width), int(box[0] * width) + 1),
+        max(int(box[3] * height), int(box[1] * height) + 1),
+    ))
+  if image.mode in ("RGBA", "LA", "PA", "P"):  # transparent areas show white
+    image = image.convert("RGBA")
+    white = Image.new("RGBA", image.size, "white")
+    white.alpha_composite(image)
+    image = white
+  image = image.convert("RGB")
+  image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS)
+  out, kind = io.BytesIO(), "png"
+  image.save(out, "PNG", optimize=True)
+  if out.tell() > 3_500_000:  # some endpoints refuse larger images
+    out, kind = io.BytesIO(), "jpeg"
+    image.save(out, "JPEG", quality=85)
+  encoded = base64.b64encode(out.getvalue()).decode()
+  note = f"{width}x{height} px, shown as {image.width}x{image.height}"
+  return f"data:image/{kind};base64,{encoded}", note
+
+
+def image_parts(message: dict[str, Any]) -> list[int]:
+  """Returns the positions of the images in a message's content."""
+  content = message.get("content")
+  if not isinstance(content, list):
+    return []
+  return [n for n, p in enumerate(content) if p.get("type") == "image_url"]
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -515,6 +831,9 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      mark = {**content[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": content[:-1] + [mark]}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -543,7 +862,15 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        content = [
+            {"type": "input_image", "image_url": p["image_url"]["url"]}
+            if p["type"] == "image_url"
+            else {"type": "input_text", "text": p["text"]}
+            for p in content
+        ]
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -878,7 +1205,17 @@ class Agent:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
-    self.tools = list(TOOLS)
+    self.tools = list(TOOLS) + ([VIEW_TOOL] if VIEW_IMAGES else [])
+    if LEDGER:
+      self.tools.append(LEDGER_TOOL)
+    self.ledger: dict[str, dict[str, str]] = {}
+    self.ledger_checked = False
+    self.reviews = 0
+    # seconds a reviewer must leave for the repair (None: this is the worker)
+    self.reserve: float | None = None
+    self.extra_task = ""
+    # images view_image has opened, to follow this turn's tool results
+    self.pending_images: list[tuple[str, str]] = []
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -895,6 +1232,181 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.saved_outputs = 0
+    self.tool_calls_run = 0
+    self.half_time_noted = False
+    # messages at the head of the conversation that compaction never removes
+    self.pinned = 2
+    self.intake = None  # what the workspace scan found
+    self.unread_rounds = 0
+    self.code_check_rounds = 0
+    self.outputs_checked = False
+
+  async def guard(self, text: str) -> str:
+    """Clips `text`, first saving the whole of a long one in the task container.
+
+    Args:
+      text: Tool result.
+
+    Returns:
+      `text` if short, else its clipped form with the path of the full copy.
+    """
+    if len(text) <= TOOL_RESULT_CHARS:
+      return text
+    self.saved_outputs += 1
+    path = f"{OUTPUT_DIR}/{self.saved_outputs:04d}.txt"
+    try:
+      await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
+      await self.session.write_file(path, text.encode("utf-8", "replace"))
+    except taskbridge.TaskError:
+      return clip(text)
+    return (
+        f"{clip(text)}\n[full output saved to {path}; search it with grep or"
+        " sed -n instead of running the command again]"
+    )
+
+  def draft_note(self, started_with: float | None) -> str:
+    """Returns the first-draft reminder when it is due, else an empty string.
+
+    It is due once after `DRAFT_AFTER_CALLS` turns with tool calls, and once when half of
+    the task's time has gone.
+
+    Args:
+      started_with: Seconds left when the task started, or `None`.
+    """
+    self.tool_calls_run += 1
+    left = self.session.time_left()
+    if not DRAFT_AFTER_CALLS:
+      return ""
+    if self.tool_calls_run == DRAFT_AFTER_CALLS:
+      return DRAFT_NOTE
+    if started_with and left is not None and not self.half_time_noted:
+      if left < started_with / 2:
+        self.half_time_noted = True
+        return DRAFT_NOTE
+    return ""
+
+  async def missing_outputs(self) -> list[str]:
+    """Returns the files the instruction asks for that exist nowhere."""
+    paths = named_outputs(self.session.instruction)
+    if not paths:
+      return []
+    root = shlex.quote(self.session.workdir)
+    checks = "; ".join(
+        f"[ -e {shlex.quote(p)} ] || [ -n \"$(find {root} -type f -name"
+        f" {shlex.quote(posixpath.basename(p))} -print -quit 2>/dev/null)\" ]"
+        f" || echo {shlex.quote(p)}"
+        for p in paths
+    )
+    try:
+      result = await self.session.exec(checks, 60)
+    except taskbridge.TaskError:
+      return []
+    if result.get("timed_out"):
+      return []
+    lines = set(result.get("output", "").splitlines())
+    return [p for p in paths if p in lines]
+
+  def review_due(self) -> bool:
+    """Whether a review should follow this final answer."""
+    left = self.session.time_left()
+    return (
+        self.reviews < CHECK_ROUNDS
+        and self.tool_calls_run > 0
+        and (left is None or left >= CHECK_MIN_SEC)
+    )
+
+  async def changed_files(self) -> list[str]:
+    """Returns the workspace files created or changed during the task."""
+    result = await self.session.exec(
+        f"find {shlex.quote(self.session.workdir)} -type f -newer {START_MARK}"
+        " 2>/dev/null | head -200",
+        120,
+    )
+    return result.get("output", "").splitlines()
+
+  async def review_messages(self, left: float | None) -> list[dict[str, Any]]:
+    """Returns the opening messages of a reviewer."""
+    minutes = (
+        "unlimited"
+        if left is None
+        else int((left - self.finish_margin) / 60)
+    )
+    system = REVIEW_SYSTEM.format(
+        workdir=self.session.workdir,
+        vision=", view_image" if VIEW_IMAGES else "",
+        verify=(
+            "- The task's application tools are not available to you: do not"
+            " report what only they could show.\n"
+            if self.session.mcp_servers
+            else ""
+        ),
+        minutes=minutes,
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": self.session.instruction + self.extra_task},
+    ]
+
+  async def review(self) -> str:
+    """Has a fresh reviewer check the work, without letting it change any.
+
+    Returns:
+      The message that sends its findings back to the worker, or an empty string
+      if it found nothing or could not run.
+    """
+    self.reviews += 1
+    worker_said = self.session.final_message
+    root = shlex.quote(self.session.workdir)
+    listing = "/tmp/ple_work/files_before"
+    try:
+      changed = await self.changed_files()
+      # keep the deliverables as they are now, to restore after the review
+      await self.session.exec(
+          f"find {root} -type f | sort > {listing}; find {root} -type f -newer"
+          f" {START_MARK} -print0 | tar --null -T - -cPf {SNAPSHOT}",
+          300,
+      )
+      reviewer = Agent(self.session)
+      reviewer.saved_outputs = 1000  # leave the worker's saved outputs alone
+      left = self.session.time_left()
+      reviewer.reserve = 0 if left is None else left / 2
+      reviewer.tools = [
+          t for t in reviewer.tools if t["function"]["name"] in REVIEW_TOOLS
+      ]
+      reviewer.extra_task = (
+          "\n\nFiles the worker created or changed:\n"
+          + ("\n".join(changed) or "(none)")
+          + "\n\nThe worker's final answer (graded with the files):\n"
+          + clip(worker_said, 8000)
+          + (f"\n\n{self.intake.note()}" if self.intake else "")
+      )
+      await self.session.log("checker: started")
+      report = await reviewer.run()
+      # undo anything it changed, and remove what it added
+      await self.session.exec(
+          f"tar -xPf {SNAPSHOT}; find {root} -type f | sort | comm -13"
+          f" {listing} - | while IFS= read -r f; do rm -f -- \"$f\"; done",
+          300,
+      )
+    except (openai.OpenAIError, taskbridge.TaskError) as exc:
+      await self.session.log(f"checker: failed ({str(exc)[:300]})")
+      return ""
+    verdicts = VERDICT.findall(report)
+    await self.session.log(
+        f"checker: {verdicts[-1].upper() if verdicts else 'no verdict'}"
+    )
+    if not report or (verdicts and verdicts[-1].upper() == "PASS"):
+      return ""
+    return (
+        "An independent checker reviewed the work and reported the following."
+        " Confirm each point against the sources before changing anything, since"
+        " the checker can be wrong, and fix those that hold without breaking"
+        f" what already works (the files as they were are in {SNAPSHOT}, to"
+        " unpack with tar -xPf if a change makes things worse). Then answer"
+        " with your final summary of the deliverables, complete in itself.\n\n"
+        + clip(report, TOOL_RESULT_CHARS)
+    )
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -902,8 +1414,16 @@ class Agent:
     Returns:
       The final summary message produced by the agent.
     """
-    mcp = await self.connect_mcp()
-    left = self.session.time_left()
+    reviewing = self.reserve is not None
+    mcp = "" if reviewing else await self.connect_mcp()
+    if not reviewing and (CHECK_ROUNDS or CODE_CHECK_ROUNDS):
+      try:
+        await self.session.exec(
+            f"mkdir -p /tmp/ple_work && touch {START_MARK}", 30
+        )
+      except taskbridge.TaskError:
+        pass
+    budget = left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -911,26 +1431,34 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    if reviewing:
+      self.finish_margin = max(self.finish_margin, self.reserve)
     self.messages = [
         {
             "role": "system",
             "content": SYSTEM.format(
                 workdir=self.session.workdir,
                 mcp=mcp,
+                vision=VISION_HINT if VIEW_IMAGES else "",
+                ledger=LEDGER_HINT if LEDGER else "",
                 minutes=int(left / 60) if left else "unlimited",
             ),
         },
         {"role": "user", "content": self.session.instruction},
     ]
-    await self.preflight_task_files()
+    if reviewing:
+      self.messages = await self.review_messages(left)
+    else:
+      await self.preflight_task_files()
+      await self.scan_workspace()
     # head: the text of an answer cut off at the output limit
-    nudges, head, incomplete_final_nudges = 0, "", 0
+    nudges, head, announce_nudges = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
       try:
-        reply = await self.complete(head=head)
+        reply = await self.complete(head=None if reviewing else head)
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -938,8 +1466,14 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      except openai.OpenAIError as exc:
+        # Before the first reply, fail: the evaluator then runs the task again.
+        if not any(m["role"] == "assistant" for m in self.messages):
+          raise
+        await self.session.log(f"model call failed for good: {str(exc)[:300]}")
+        return "" if reviewing else self.session.final_message
       if not reply.calls:
-        allowed = {tool["function"]["name"] for tool in TOOLS}
+        allowed = {tool["function"]["name"] for tool in self.tools}
         allowed.update(self.mcp)
         recover_text_tool_call(reply, allowed)
       arguments = [parse_arguments(call) for call in reply.calls.values()]
@@ -949,29 +1483,97 @@ class Agent:
         # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if text:
+      if text and not reviewing:
         self.session.final_message = text
       if not reply.calls:
         if (
             reply.finish != "length"
-            and INCOMPLETE_FINAL.search(visible(reply.text))
-            and incomplete_final_nudges < 3
+            and ANNOUNCES_WORK.search(visible(reply.text))
+            and announce_nudges < 2
         ):
-          incomplete_final_nudges += 1
+          announce_nudges += 1
           self.messages.append({
               "role": "user",
               "content": (
-                  "Your final message says placeholder content, TODOs, or next"
-                  " steps remain. The task is not complete yet. Do not return"
-                  " a plan, code block, or promise. Use bash now to perform the"
-                  " work, create substantive deliverables in the exact required"
-                  " formats and paths, and validate them. Inspect the task"
-                  " requirements and correct any tool errors. Keep using tools"
-                  " until the work is complete; if time is short, finish the"
-                  " highest-value deliverables before summarizing."
+                  "Your reply announces work that is still to be done. Do it"
+                  " now with your tools, and answer without a tool call only"
+                  " when the task is complete."
               ),
           })
           continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and self.intake
+            and self.unread_rounds < UNREAD_ROUNDS
+            and self.intake.unread()
+        ):
+          self.unread_rounds += 1
+          unread = self.intake.unread()
+          first = ""
+          try:
+            data = await self.session.read_file(self.intake.text_path(unread[0]))
+            first = data.decode("utf-8", "replace")[:UNREAD_CHARS]
+          except taskbridge.TaskError:
+            pass
+          await self.session.log(
+              f"unread documents: {len(unread)}, round {self.unread_rounds}"
+          )
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "You have not opened these documents, which mention the task's"
+                  " terms:\n"
+                  + "\n".join(f"- {d['path']}" for d in unread)
+                  + f"\n\nThe start of {unread[0]['path']}:\n{first}\n\n"
+                  "Read the documents that could bear on the work (text copies"
+                  f" under {intake.TEXT_DIR}), correct your deliverables where"
+                  " they change anything, then answer again with a summary that"
+                  " is complete in itself. Do not answer until you have."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and not self.ledger_checked
+            and self.open_requirements()
+        ):
+          self.ledger_checked = True
+          open_ids = self.open_requirements()
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"{len(open_ids)} recorded requirements are not marked met:"
+                  f" {', '.join(open_ids[:60])}. See {LEDGER_PATH}. Check each"
+                  " against the deliverables by opening them, fix what fails,"
+                  " and update their status. Then, if the task asks for a"
+                  " register, regenerate it from the list, and answer with your"
+                  " summary."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and not self.outputs_checked
+        ):
+          self.outputs_checked = True
+          missing = await self.missing_outputs()
+          if missing:
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "These files named in the task do not exist:"
+                    f" {', '.join(missing)}. If the task requires them, create"
+                    " and check them now. If they are optional or delivered"
+                    " another way, answer again with your summary."
+                ),
+            })
+            continue
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
@@ -985,8 +1587,38 @@ class Agent:
               ),
           })
           continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and self.code_check_rounds < CODE_CHECK_ROUNDS
+        ):
+          faults = await self.code_faults()
+          if faults:
+            self.code_check_rounds += 1
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "Automatic checks of the files found these faults:\n"
+                    + "\n".join(f"- {f}" for f in faults)
+                    + "\nFix each in the deliverables. If one is intended or"
+                    " not required, leave it. Then answer again with a summary"
+                    " that is complete in itself."
+                ),
+            })
+            continue
+        if (
+            visible(reply.text)
+            and not reviewing
+            and self.review_due()
+        ):
+          findings = await self.review()
+          if findings:
+            nudges, head = 0, ""
+            self.messages.append({"role": "user", "content": findings})
+            continue
         if visible(reply.text) or nudges >= 2:
-          return text or self.session.final_message
+          return text or ("" if reviewing else self.session.final_message)
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
             "role": "user",
@@ -998,6 +1630,8 @@ class Agent:
         continue
       nudges, head = 0, ""
       for call, args in zip(reply.calls.values(), arguments):
+        if self.intake:
+          self.intake.saw(call["arguments"])
         result = (
             await self.run_tool(call["name"], args)
             if isinstance(args, dict)
@@ -1011,9 +1645,15 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      self.messages[-1]["content"] += (
+          "" if reviewing else self.draft_note(budget)
+      )
       left = self.session.time_left()
       if left is not None:
+        if reviewing:  # its own share, not the task's
+          left = max(left - self.finish_margin, 0)
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      self.attach_images()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1035,10 +1675,14 @@ class Agent:
     except ValueError:
       return
     task_file = posixpath.join(task_dir, "task.md")
-    task_text = await self.read_file(task_file)
-    listing = await self.session.exec(
-        f"find {shlex.quote(task_dir)} -maxdepth 2 -type f | sort", 30
-    )
+    try:
+      task_text = await self.read_file(task_file)
+      listing = await self.session.exec(
+          f"find {shlex.quote(task_dir)} -maxdepth 2 -type f | sort", 30
+      )
+    except taskbridge.TaskError as exc:
+      await self.session.log(f"preflight skipped: {exc}")
+      return
     byte_header = re.match(r"^\d+ bytes\n", task_text)
     body = task_text[byte_header.end():] if byte_header else task_text
     if body.strip() and body.strip() in instruction:
@@ -1056,7 +1700,51 @@ class Agent:
             f"{inventory[:12_000]}"
         ),
     })
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+      self.pinned = len(self.messages)
     await self.session.log(f"preflight read {task_file}; inventoried task files")
+
+  async def scan_workspace(self) -> None:
+    """Reads every document in code and tells the model what is there."""
+    if not INTAKE:
+      return
+    try:
+      await self.session.exec(
+          intake.command(self.session.workdir, self.session.instruction), 300
+      )
+      data = await self.session.read_file(intake.INDEX_PATH)
+      self.intake = intake.Intake(data.decode("utf-8", "replace"))
+    except (taskbridge.TaskError, ValueError, KeyError, IndexError) as exc:
+      await self.session.log(f"workspace scan skipped: {str(exc)[:300]}")
+      return
+    self.messages.append({"role": "user", "content": self.intake.note()})
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+      self.pinned = len(self.messages)
+    await self.session.log(
+        f"workspace scan: {len(self.intake.docs)} documents,"
+        f" {len(self.intake.key)} mention the task's terms"
+    )
+
+  async def code_faults(self) -> list[str]:
+    """Returns the faults the code checks find in the created files."""
+    # a task done through its application tools may rightly write no file
+    if self.tool_calls_run == 0 or self.session.mcp_servers:
+      return []
+    try:
+      await self.session.exec(
+          checks.command(
+              self.session.workdir, START_MARK, self.session.instruction
+          ), 300
+      )
+      faults = checks.parse(await self.session.read_file(checks.REPORT_PATH))
+    except (taskbridge.TaskError, ValueError) as exc:
+      await self.session.log(f"code checks skipped: {str(exc)[:300]}")
+      return []
+    # writing no file is a fault only where the task names a folder for them
+    if not re.search(r"\boutput/", self.session.instruction):
+      faults = [f for f in faults if f != checks.NO_FILES]
+    await self.session.log(f"code checks: {len(faults)} fault(s)")
+    return faults
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1075,6 +1763,18 @@ class Agent:
         ),
     })
     left = self.session.time_left()
+    if self.reserve is not None:
+      # the reviewer's verdict, within what it may use
+      try:
+        return visible(
+            (await self.complete(
+                tool_choice="none",
+                reserve=max(self.reserve - 120, 0),
+                head=None,
+            )).text
+        )
+      except (CutOff, openai.OpenAIError, OutOfTime):
+        return ""
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
     # least 5
     reserve = (
@@ -1215,10 +1915,10 @@ class Agent:
       OutOfTime: If a transient error occurs and there is not enough time left
         to wait and retry.
       CutOff: If the response is still streaming when `reserve` is reached.
-      openai.APIError: If a non-retryable API error occurs or retries are
-        exhausted.
-      StreamCut: If every stream, retries included, ends without a finish
-        reason.
+      openai.APIError: If a non-retryable API error occurs, or retries are
+        exhausted and the task has no deadline.
+      StreamCut: If every stream ends without a finish reason and the task has
+        no deadline.
     """
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
@@ -1230,22 +1930,29 @@ class Agent:
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
+        if exc.status_code in (400, 415, 422, 500, 501) and self.drop_images(
+            str(exc)
+        ):
+          continue
         if exc.status_code == 400 and await self.remedy(str(exc)):
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure = exc
       except StreamBadRequest as exc:
-        if await self.remedy(str(exc)):
+        if self.drop_images(str(exc)) or await self.remedy(str(exc)):
           continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
       wait = next(waits, None)
-      if wait is None:
-        raise failure
       left = self.session.time_left()
+      if wait is None:
+        # with a deadline, keep trying at the longest wait while time remains
+        if left is None:
+          raise failure
+        wait = RETRY_WAITS[-1]
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
@@ -1438,18 +2145,23 @@ class Agent:
     """Estimates prompt token count at four JSON characters per token.
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
-    plus encrypted reasoning whose length does not track its token count.
+    plus encrypted reasoning whose length does not track its token count, and
+    counts each image as `IMAGE_TOKENS`.
 
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
-        )
-        // 4
-    )
+    characters = images = 0
+    for m in self.messages:
+      kept = {k: v for k, v in m.items() if k != "output_items"}
+      found = image_parts(m)
+      if found:
+        images += len(found)
+        kept["content"] = [
+            p for n, p in enumerate(m["content"]) if n not in found
+        ]
+      characters += len(json.dumps(kept))
+    return characters // 4 + images * IMAGE_TOKENS
 
   async def stream(
       self,
@@ -1659,17 +2371,25 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        return await self.guard(await server.call(t["name"], args))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
+      if self.reserve is not None:
+        if name not in REVIEW_TOOLS:
+          return f"error: {name} is not available to the checker"
+        target = posixpath.normpath(self.path(str(args.get("path", ""))))
+        if name == "write_file" and not target.startswith("/tmp/"):
+          return "error: the checker writes under /tmp only"
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "view_image": self.view_image,
+          "record_requirements": self.record_requirements,
       }.get(name)
       return (
-          clip(await handler(**args))
+          await self.guard(await handler(**args))
           if handler
           else f"error: there is no tool named {name}"
       )
@@ -1738,12 +2458,235 @@ class Agent:
       Decoded file contents, or a notice if the file is binary or empty.
     """
     data = await self.session.read_file(self.path(path))
+    if VIEW_IMAGES and re.search(
+        r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I
+    ):
+      return f"{path} is an image ({len(data)} bytes); look at it with view_image"
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def read_bytes(self, path: str) -> bytes:
+    """Reads a file of up to `MAX_VIEW_BYTES`, in parts past the 10 MB limit."""
+    result = await self.session.read_result(path)
+    if not result.get("ok"):
+      raise taskbridge.TaskError(result.get("error"))
+    if not result.get("truncated"):
+      return base64.b64decode(result["content_b64"])
+    size = int(result.get("size") or 0)
+    if not 0 < size <= MAX_VIEW_BYTES:
+      raise taskbridge.TaskError(f"{path} is too large to view ({size} bytes)")
+    part, step, data = f"{OUTPUT_DIR}/part", 9_000_000, b""
+    for start in range(0, size, step):
+      await self.session.exec(
+          f"mkdir -p {OUTPUT_DIR} && tail -c +{start + 1} {shlex.quote(path)}"
+          f" | head -c {step} > {part}",
+          60,
+      )
+      data += await self.session.read_file(part)
+    return data
+
+  async def view_image(
+      self, path: str, page: int = 1, region: Any = None
+  ) -> str:
+    """Opens an image or a PDF page for the model to see.
+
+    The picture follows this turn's tool results in a user message, since a
+    tool result carries text only.
+
+    Args:
+      path: Image or PDF file in the task container.
+      page: Page of a PDF or multi-page image, from 1.
+      region: `[left, top, right, bottom]` fractions to zoom into.
+
+    Returns:
+      A line saying what will be shown, or an error message.
+    """
+    if VIEW_TOOL not in self.tools:
+      return "error: images cannot be viewed here"
+    if len(self.pending_images) >= MAX_IMAGES:
+      return f"error: view at most {MAX_IMAGES} images at a time"
+    full, page = self.path(path), int(page or 1)
+    box = parse_region(region)
+    label = f"{path}, page {page}" if page > 1 else path
+    if full.lower().endswith(".pdf"):
+      label = f"{path}, page {page}"
+      out = f"{OUTPUT_DIR}/view.png"
+      result = await self.session.exec(
+          f"mkdir -p {OUTPUT_DIR} && rm -f {out} && cd /tmp && python3 -c"
+          f" {shlex.quote(PDF_RENDER)} {shlex.quote(full)} {page} {out}"
+          f" {IMAGE_MAX_SIDE} {' '.join(str(v) for v in box)}",
+          120,
+      )
+      said = (result.get("output") or "").strip()
+      if result.get("exit_code") != 0:
+        return f"error: could not render the page: {said[-600:]}"
+      data, page = await self.read_bytes(out), 1
+      if "WHOLE" not in said:  # already cut to the region
+        box = [0.0, 0.0, 1.0, 1.0]
+    else:
+      data = await self.read_bytes(full)
+    try:
+      url, note = await asyncio.to_thread(encode_image, data, page, box)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      return f"error: cannot view {path}: {str(exc)[:300]}"
+    if region:
+      label += f", region {parse_region(region)}"
+    self.pending_images.append((f"{label} ({note})", url))
+    return f"{label}: the image follows these tool results ({note})"
+
+  def attach_images(self) -> None:
+    """Appends the images opened this turn, dropping old ones past the limit."""
+    if not self.pending_images:
+      return
+    held = sum(len(image_parts(m)) for m in self.messages)
+    if held + len(self.pending_images) > MAX_IMAGES:
+      self.drop_old_images(KEEP_IMAGES)
+    content = [{"type": "text", "text": "Images from view_image:"}]
+    for label, url in self.pending_images:
+      content.append({"type": "text", "text": label})
+      content.append({"type": "image_url", "image_url": {"url": url}})
+    self.messages.append({"role": "user", "content": content})
+    self.pending_images = []
+
+  def drop_old_images(self, keep: int, end: int | None = None) -> int:
+    """Replaces all but the newest `keep` images (before `end`) with a note."""
+    held = [(m, n) for m in self.messages[:end] for n in image_parts(m)]
+    old = held[: max(0, len(held) - keep)]
+    for m, n in old:
+      m["content"][n] = {"type": "text", "text": IMAGE_GONE}
+    return len(old)
+
+  def drop_images(self, error: str) -> bool:
+    """Gives up on images when the endpoint's error says it cannot take them.
+
+    Args:
+      error: The error message of a failed call.
+
+    Returns:
+      `True` if images were removed, so the call can be retried.
+    """
+    if (
+        CONTEXT_FULL.search(error)
+        or not IMAGE_ERROR.search(error)
+        or not self.drop_old_images(0)
+    ):
+      return False
+    self.tools = [t for t in self.tools if t is not VIEW_TOOL]
+    self.messages.append({
+        "role": "user",
+        "content": (
+            "The model endpoint does not accept images, so view_image is no"
+            " longer available. Get what you need from text and data instead,"
+            " and say in your summary what you could not check."
+        ),
+    })
+    return True
+
+  async def record_requirements(self, items: Any) -> str:
+    """Adds or updates requirements, and looks them up in their sources.
+
+    Args:
+      items: List of entries with the fields in `LEDGER_FIELDS`, and `id` to
+        update one.
+
+    Returns:
+      The ids recorded, and what could not be found in the sources.
+    """
+    if isinstance(items, str):
+      items = json.loads(items)
+    if not isinstance(items, list):
+      raise ValueError("items must be a list")
+    ids, changed, rejected = [], [], 0
+    for item in items:
+      if not isinstance(item, dict):
+        rejected += 1
+        continue
+      key = str(item.get("id") or "")
+      fields = {
+          f: str(item[f]).strip() for f in LEDGER_FIELDS if item.get(f) is not None
+      }
+      if key not in self.ledger:
+        if not fields.get("requirement"):
+          rejected += 1
+          continue
+        # the same requirement recorded again updates its entry
+        same = [
+            k
+            for k, v in self.ledger.items()
+            if all(v.get(f) == fields.get(f) for f in ("source", "clause", "requirement"))
+        ]
+        key = same[0] if same else f"R{len(self.ledger) + 1:03d}"
+      entry = self.ledger.setdefault(key, {"status": "open"})
+      entry.update(fields)
+      ids.append(key)
+      if {"source", "clause", "value"} & fields.keys():
+        changed.append(key)
+    if not ids:
+      return "error: nothing recorded; give each entry a requirement, or the id to update"
+    await self.session.write_file(
+        LEDGER_PATH,
+        json.dumps([{"id": k, **v} for k, v in self.ledger.items()], indent=1),
+    )
+    said = f"recorded {', '.join(ids[:40])}; {len(self.ledger)} in the list"
+    if rejected:
+      said += f"; {rejected} entries without a requirement were skipped"
+    return said + await self.check_sources(changed)
+
+  async def check_sources(self, ids: list[str]) -> str:
+    """Returns what of these entries their source files do not show."""
+    items = [
+        {"id": k, **self.ledger[k], "source": self.path(self.ledger[k]["source"])}
+        for k in ids
+        if self.ledger[k].get("source")
+    ]
+    if not items:
+      return ""
+    asked = "/tmp/ple_work/check.json"
+    try:
+      await self.session.write_file(asked, json.dumps(items))
+      result = await self.session.exec(
+          f"cd /tmp && python3 -c {shlex.quote(SOURCE_CHECK)} {asked}", 120
+      )
+      found = json.loads(result["output"].strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError):
+      return ""
+    if not found:
+      return ""
+    return "\nCheck these against the source and correct them:\n" + "\n".join(
+        f"{key}: {problem}" for key, problem in found[:30]
+    )
+
+  def ledger_note(self) -> str:
+    """Returns the requirement list as lines, to follow the notes."""
+    if not self.ledger:
+      return ""
+    lines = [
+        " | ".join(
+            [k]
+            + [
+                v.get(f, "")[:160]
+                for f in ("status", "kind", "source", "clause", "requirement", "value")
+            ]
+        )
+        for k, v in self.ledger.items()
+    ]
+    room = min(LEDGER_NOTE_CHARS, self.compact_at())
+    return (
+        f"\n\nRequirements recorded so far (all of them are in {LEDGER_PATH}):\n"
+        + clip("\n".join(lines), room)
+    )
+
+  def open_requirements(self) -> list[str]:
+    """Returns the ids of requirements not yet marked met or not applicable."""
+    return [
+        k
+        for k, v in self.ledger.items()
+        if v.get("status", "").lower() not in ("met", "n/a", "na")
+    ]
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -1827,11 +2770,13 @@ class Agent:
   async def compact(self, force: bool = False) -> bool:
     """Compacts conversation history without modifying unread tool results.
 
-    First truncates older read tool outputs (keeping `KEEP_RECENT_RESULTS`
-    unless `force` is `True`). If that is insufficient, summarizes older turns
-    via a model call. Claude's thinking blocks stay on the kept turns: a block's
-    signature does not depend on the turns before it, and Claude refuses a tool
-    loop whose newest turn lost its block.
+    Aims for `COMPACT_LOW_SHARE` of the threshold, so that the next turns leave
+    the history alone. Truncates older read tool outputs (keeping
+    `KEEP_RECENT_RESULTS` unless `force` is `True`) if that gets there, and
+    otherwise summarizes older turns via a model call, from the outputs as they
+    were unless the history no longer fits (`force`). Claude's thinking blocks
+    stay on the kept turns: a block's signature does not depend on the turns
+    before it, and Claude refuses a tool loop whose newest turn lost its block.
 
     Args:
       force: Whether compaction was triggered by a context-full error.
@@ -1840,79 +2785,107 @@ class Agent:
       `True` if any tool results were truncated or turns were summarized.
     """
     unread = {id(m) for m in self.unread()}
-    results = [
-        (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
-    ]
-    # with `force`, the endpoint's own count of the prompt wins when it is
-    # larger: the estimate can run low
-    cuts, size = [], max(
-        self.estimate_prompt_tokens(), self.prompt_tokens if force else 0
+    # images after the newest reply have not been seen yet
+    seen = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=0,
     )
-    for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
-      if force and self.context_window and size <= self.compact_at():
-        break
-      if len(m["content"]) > 600 and id(m) not in unread:
-        size -= (len(m["content"]) - 400) // 4
+    dropped = self.drop_old_images(KEEP_IMAGES, seen)
+    results = [m for m in self.messages if m["role"] == "tool"]
+    old = [
+        m
+        for m in (results if force else results[:-KEEP_RECENT_RESULTS])
+        if len(m["content"]) > 600 and id(m) not in unread
+    ]
+    # the endpoint's own count wins when it is larger: the estimate can run low
+    size = max(self.estimate_prompt_tokens(), self.prompt_tokens)
+
+    async def cut_old(stop_at: int | None = None) -> int:
+      left, count = size, 0
+      for m in old:
+        if stop_at and left <= stop_at:
+          break
+        left -= (len(m["content"]) - 400) // 4
         m["content"] = (
             m["content"][:400]
             + "\n[... removed to save context; run the tool again if needed"
             " ...]"
         )
-        cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
-      self.prompt_tokens = self.estimate_prompt_tokens()
-      if (
-          not force
-          or not self.context_window
-          or self.prompt_tokens <= self.compact_at()
+        count += 1
+      if count:
+        old[:count] = []
+        await self.session.log(f"context: cut {count} old tool results")
+        self.prompt_tokens = self.estimate_prompt_tokens()
+      return count
+
+    low = int(self.compact_at() * COMPACT_LOW_SHARE)
+    cut_any = bool(dropped)
+    if force:
+      cut_any = bool(await cut_old(low if self.context_window else None)) or cut_any
+      if cut_any and (
+          not self.context_window or self.prompt_tokens <= self.compact_at()
       ):
         return True
+    elif size - sum((len(m["content"]) - 400) // 4 for m in old) <= low:
+      return bool(await cut_old()) or cut_any
+
+    async def give_up() -> bool:
+      return bool(await cut_old()) or cut_any
+
     cut = len(self.messages) - 6
     # the kept turns must not start with tool results whose call was replaced by
     # the notes
-    while cut > 3 and self.messages[cut]["role"] == "tool":
+    while cut > self.pinned + 1 and self.messages[cut]["role"] == "tool":
       cut -= 1
-    if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
+    if cut < self.pinned + 8:  # too few turns to be worth a notes call
+      return await give_up()
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (
+        openai.APIError,
+        StreamBadRequest,
+        StreamCut,
+        asyncio.TimeoutError,
+    ) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return await give_up()
     await self.report(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
       )
-      return bool(cuts)
+      return await give_up()
     text = visible(notes.text)
     if not text:
       await self.session.log(
           "context: the notes came back empty, so the turns are kept"
       )
-      return bool(cuts)
+      return await give_up()
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
+    await cut_old()
     self.messages = (
-        self.messages[:2]
+        self.messages[: self.pinned]
         + [{
             "role": "user",
             "content": (
                 "Your notes on the work so far (earlier "
                 "turns were removed to save context):\n"
                 + text
+                + self.ledger_note()
             ),
         }]
         + self.messages[cut:]
     )
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    await self.session.log(
+        f"context: replaced {cut - self.pinned} messages with notes"
+    )
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 
@@ -1928,7 +2901,7 @@ class Agent:
     """
     unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
     if not unread:
-      return False
+      return bool(self.drop_old_images(1))
     share = None
     if self.context_window:
       rest = (

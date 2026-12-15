@@ -1,0 +1,137 @@
+"""Checks deliverables in code before the work is accepted.
+
+A script in the task container opens every file the task created or changed and
+reports faults that need no judgement: unreadable or empty files, leftover
+placeholders, spreadsheet error values and out-of-date copies inside a zip.
+"""
+
+import json
+import re
+import shlex
+
+REPORT_PATH = "/tmp/ple_work/checks.json"
+NO_FILES = "no file was created or changed in the workspace"
+
+# argv: the workspace, the marker file whose time the task started at, then the
+# files the instruction names (an empty one is a fault even if never touched)
+SCRIPT = r'''
+import csv, hashlib, io, json, os, re, sys, zipfile
+
+root, mark, named = sys.argv[1], sys.argv[2], sys.argv[3:]
+since = os.path.getmtime(mark)
+PLACEHOLDER = re.compile(
+    r"\bTODO\b|\bTBD\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
+    r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
+SHEET_ERROR = re.compile(r"#(?:REF!|DIV/0!|VALUE!|NAME\?|N/A|NUM!|NULL!)")
+TEXT = {".txt", ".md", ".csv", ".json", ".html", ".yaml", ".yml"}
+OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
+problems = []
+
+def report(path, what):
+    problems.append(f"{os.path.relpath(path, root)}: {what}")
+
+def check_text(name, path, text):
+    found = sorted({m.group(0) for m in PLACEHOLDER.finditer(text)})
+    if found:
+        report(path, f"{name}leftover placeholder text: {', '.join(found[:5])}")
+
+def check(path, data, name=""):
+    ext = os.path.splitext(name or path)[1].lower()
+    label = f"{os.path.basename(name)} inside it: " if name else ""
+    if not data.strip():
+        report(path, label + "the file is empty")
+    elif ext in OFFICE:
+        try:
+            z = zipfile.ZipFile(io.BytesIO(data))
+            z.getinfo(OFFICE[ext])
+        except (zipfile.BadZipFile, KeyError):
+            report(path, label + f"not a real {ext} file")
+            return
+        xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                      if re.match(r"(word/(document|header\d*|footer\d*)|xl/(sharedStrings|worksheets/[^/]+)|ppt/slides/[^/]+)\.xml$", n))
+        if ext == ".xlsx":
+            errors = sorted(set(SHEET_ERROR.findall(xml)))
+            if errors:
+                report(path, label + f"spreadsheet error values: {', '.join(errors)}")
+        check_text(label, path, re.sub(r"<[^>]+>", "", re.sub(r"</(w:p|a:p|si|c)>", "\n", xml)))
+    elif ext == ".pdf":
+        if not data.startswith(b"%PDF") or b"%%EOF" not in data[-2048:]:
+            report(path, label + "not a complete PDF file")
+    elif ext in TEXT:
+        text = data.decode("utf-8", "replace")
+        if ext == ".json":
+            try:
+                json.loads(text)
+            except ValueError as exc:
+                report(path, label + f"invalid JSON: {exc}")
+        check_text(label, path, text)
+
+changed = []
+for folder, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv"}]
+    for f in files:
+        path = os.path.join(folder, f)
+        if os.path.islink(path):
+            if os.lstat(path).st_mtime > since:
+                report(path, "is a link, not a regular file")
+        elif os.path.getmtime(path) > since:
+            changed.append(path)
+
+for rel in named:
+    path = os.path.join(root, rel)
+    if os.path.isfile(path) and not os.path.islink(path) and path not in changed \
+            and os.path.getsize(path) == 0:
+        report(path, "the file is empty; the task names it as a deliverable")
+
+by_name = {}
+for path in changed:
+    by_name.setdefault(os.path.basename(path), []).append(path)
+for path in sorted(changed)[:100]:
+    if os.path.getsize(path) > 50_000_000:
+        continue
+    with open(path, "rb") as f:
+        data = f.read()
+    if not path.lower().endswith(".zip"):
+        check(path, data)
+        continue
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        members = [i for i in z.infolist() if not i.is_dir()][:200]
+        for info in members:
+            inside = z.read(info)
+            base = os.path.basename(info.filename)
+            loose = by_name.get(base, [])
+            if loose and all(open(p, "rb").read() != inside for p in loose):
+                report(path, f"its copy of {base} differs from the current file; rebuild the zip")
+            elif not loose:
+                check(path, inside, info.filename)
+        if not members:
+            report(path, "the zip is empty")
+    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        report(path, f"not a readable zip: {exc}")
+
+if not changed:
+    problems.append("no file was created or changed in the workspace")
+print(json.dumps(problems[:40]))
+'''
+
+
+NAMED = re.compile(r"(?<![\w/.-])((?:output|outputs|submission)/[\w./-]*\w\.\w{1,5})(?![\w/-])")
+
+
+def named_files(instruction: str) -> list[str]:
+  """Returns the files under an output folder that the instruction names."""
+  return sorted(set(NAMED.findall(instruction)))[:30]
+
+
+def command(workdir: str, mark: str, instruction: str = "") -> str:
+  """Returns the shell command that runs the checks in the task container."""
+  args = " ".join(
+      shlex.quote(a) for a in [workdir, mark, *named_files(instruction)]
+  )
+  return f"python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
+
+
+def parse(data: bytes) -> list[str]:
+  """Returns the problems in the report the script wrote."""
+  return [str(p) for p in json.loads(data.decode("utf-8", "replace"))]

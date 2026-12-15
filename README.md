@@ -17,15 +17,21 @@ with local Qwen behavior and task-completion safeguards added here. See
 |---|---|
 | `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |
 | `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
+| `requirements.txt` | Pinned `openai`, `websockets` and `pillow` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |
 
 ## How it works
 
 ### Tools and MCP discovery
-The model gets four core tools that execute inside the task container: `bash`,
-`read_file`, `write_file` (with `append` support for large files), and
-`edit_file` (exact string replacement).
+The model gets six core tools that work on the task container: `bash`,
+`read_file`, `write_file` (with `append` support for large files),
+`edit_file` (exact string replacement), `view_image` and
+`record_requirements`.
+
+`view_image` shows the model an image file or a PDF page, optionally zoomed to a
+region. PDF pages are rendered in the task container with PyMuPDF or `pdftoppm`,
+whichever it has. Images past a limit are dropped from history, and if the
+endpoint refuses images the tool is removed and the task continues.
 
 When a task provides MCP servers (documents, spreadsheets, email, CAD, etc.),
 small catalogs (up to 128 total tools and under 40,000 characters of schema
@@ -60,18 +66,40 @@ Assistant messages preserve provider-specific fields (such as Gemini thought
 signatures and Claude signed thinking blocks), and Claude calls mark the system
 prompt and newest message with `cache_control` for prompt caching. Timeouts,
 `429` rate limits, `5xx` errors, dropped connections, mid-stream errors, and
-streams that end without a finish reason are retried up to five times with
-backoff (`RETRY_WAITS`, 5 seconds to 2 minutes, stopping before the wrap-up
+streams that end without a finish reason are retried with backoff
+(`RETRY_WAITS`, 5 seconds to 2 minutes, then every 2 minutes until the wrap-up
 window) without adding failed partial responses to the conversation. If an
 endpoint rejects `max_completion_tokens`, the harness falls back to `max_tokens`
 or lowers the requested limit automatically.
 
 To keep long runs within the context window, large tool outputs are head/tail
 truncated immediately. Once the prompt exceeds `COMPACT_AT_TOKENS` (or if the
-endpoint returns a context-length error), the harness first trims older tool
-outputs that the model has already seen. If the conversation is still too large,
-it asks the model to summarize older turns into concise notes while preserving
-Claude's signed thinking blocks on the recent turns kept in history.
+endpoint returns a context-length error), the harness compacts well below that
+threshold, so history is rewritten rarely. It trims older tool outputs that the
+model has already seen; if that is not enough, it asks the model to summarize
+older turns into concise notes while preserving Claude's signed thinking blocks
+on the recent turns kept in history.
+
+### Requirement list
+`record_requirements` keeps each requirement with its source file, clause, value
+and status in `/tmp/ple_work/requirements.json`. Clauses and values are looked up
+in the source (text, DOCX, XLSX, PDF with a text layer), and mismatches are
+reported back. The list is repeated after history is summarized, the model
+generates a task's register from it, and open entries are sent back once before
+the first final answer is taken.
+
+### Independent check
+After the first final answer a second agent with a fresh context checks the
+deliverables against the task and its sources. It has no application tools,
+writes only under `/tmp`, and any change it makes to workspace files is undone.
+If it finds problems, they go back to the worker to confirm and fix. It may use
+half of the remaining time, and is skipped when little is left.
+
+### Finishing
+A reply that announces further work is sent back. So is a first final answer
+when a file the instruction asks for (under `output/` or `submission/`, or named
+after "save as" or "named") does not exist. The system prompt tells the model to
+keep scratch files in `/tmp`, because graders read workspace files.
 
 ## Configuring the model
 
@@ -93,6 +121,14 @@ Optional settings under `env:` in `submission.yaml`:
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call (lowered automatically if the endpoint enforces a smaller cap). For GPT 6 Astra in a local run, whose reasoning counts toward it, set its maximum, `128000` |
 | `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold that triggers context compaction (this sample sets `90000` for gpt-oss's 131,072-token window; raise it when you switch to a model with a larger one) |
 | `REASONING_EFFORT` | the model's highest | Reasoning level sent with each call: `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for the others |
+| `TOOL_RESULT_CHARS` | `30000` | Longest tool result kept in history; the full text of a longer one is saved under `/tmp/ple_out` |
+| `KEEP_RECENT_RESULTS` | `12` | Tool results compaction leaves whole |
+| `DRAFT_AFTER_CALLS` | `25` | Turns with tool calls after which the model is reminded to have a draft on disk (`0`: never) |
+| `VIEW_IMAGES` | `1` | `0` removes `view_image` |
+| `LEDGER` | `1` | `0` removes `record_requirements` |
+| `CHECK_ROUNDS` | `1` | Reviews of the work by a fresh checker (`0`: none) |
+| `CHECK_MIN_SEC` | `900` | No review with less than this left of the task |
+| `IMAGE_MAX_SIDE` | `2000` | Longest side, in pixels, of an image sent to the model |
 
 ## Debugging on your host
 
@@ -109,3 +145,11 @@ Then connect `eval/run.py` to it from the competition repository:
 ```bash
 uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks data-center-site-model
 ```
+
+## Workspace scan
+
+Before the first model call `intake.py` writes a text copy of every document under `/tmp/ple_work/text`, ranks the documents by the task's own terms, and reminds the model once about ranked documents it never opened. The reviewer gets the same list. `INTAKE=0` turns it off.
+
+## Deliverable checks
+
+Before the work is accepted `checks.py` opens every file the task created or changed and reports unreadable or empty files, leftover placeholders, spreadsheet error values and out-of-date copies inside a zip. Faults go back to the model up to `CODE_CHECK_ROUNDS` times (default 2; 0 turns it off). Skipped for tasks with application (MCP) servers. No unit or CAD checks yet.
