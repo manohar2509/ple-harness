@@ -270,6 +270,13 @@ def command(workdir: str, instruction: str, rich: bool = True) -> str:
   )
 
 
+# a command that shows what a file holds, and one that only lists or measures files
+READ_COMMAND = re.compile(
+    r"\b(cat|head|tail|sed|awk|grep|rg|less|more|nl|cut|strings|xxd|od|pdftotext|pandoc|unzip|python3?|csvlook|jq)\b"
+)
+LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
+
+
 class Intake:
   """What the scan found, and which of those documents the model has opened."""
 
@@ -315,8 +322,25 @@ class Intake:
     )
     return note if len(note) <= limit else note[:limit] + "\n[list truncated]"
 
-  def saw(self, arguments: str) -> None:
-    """Marks the documents a tool call names."""
+  def saw(self, arguments: str, name: str = "", result: str = "", strict: bool = False) -> None:
+    """Marks the documents a tool call names.
+
+    Args:
+      arguments: The call's arguments as the model sent them.
+      name: The tool's name.
+      result: What the tool returned.
+      strict: Count a document only if the call read it and succeeded: a failed
+        call, a listing or a write does not.
+    """
+    if strict:
+      if name in ("read_file", "view_image"):
+        ok = not result.startswith("error")
+      elif name == "bash":
+        ok = result.startswith("exit code 0") and bool(READ_COMMAND.search(arguments)) and not LIST_ONLY.search(arguments)
+      else:
+        ok = False
+      if not ok:
+        return
     for doc in self.docs:
       if posixpath.basename(doc["path"]) in arguments:
         self.opened.add(doc["path"])
