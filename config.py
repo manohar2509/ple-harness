@@ -129,6 +129,9 @@ START_MARK = "/tmp/ple_work/start"
 SNAPSHOT = "/tmp/ple_work/before_review.tar"
 # up to this many MB of the workspace are saved before a review, so that a
 # change the reviewer makes to any file can be undone (0: only the changed files)
+# whether the files from before a review are put back if the worker's repair leaves
+# more faults than there were (0: keep the repair)
+REPAIR_GUARD = os.environ.get("REPAIR_GUARD", "1") != "0"
 REVIEW_BACKUP_MB = int(os.environ.get("REVIEW_BACKUP_MB", "500"))
 VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
 # looks up clauses and values in the source files, in the task container

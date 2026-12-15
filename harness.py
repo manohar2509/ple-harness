@@ -76,6 +76,9 @@ class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
     self.unread_rounds = 0
     self.code_check_rounds = 0
     self.outputs_checked = False
+    self.repairing = False  # a reviewer's findings are being repaired
+    self.review_baseline: int | None = None  # faults when the review began
+    self.review_answer = ""  # the worker's answer when the review began
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -284,10 +287,13 @@ class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
         ):
           findings = await self.review()
           if findings:
+            self.repairing = True
             nudges, head = 0, ""
             self.messages.append({"role": "user", "content": findings})
             continue
         if visible(reply.text) or nudges >= 2:
+          if self.repairing and not reviewing:
+            text = await self.check_repair(text)
           return text or ("" if reviewing else self.session.final_message)
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({

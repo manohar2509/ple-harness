@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import CHECK_MIN_SEC, CHECK_ROUNDS, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -69,6 +69,35 @@ class Review:
         {"role": "user", "content": self.session.instruction + self.extra_task},
     ]
 
+  async def fault_count(self) -> int:
+    """Returns how many faults the code checks and missing outputs find now."""
+    try:
+      return len(await self.code_faults()) + len(await self.missing_outputs())
+    except (taskbridge.TaskError, ValueError):
+      return 0
+
+  async def check_repair(self, answer: str) -> str:
+    """Undoes a repair that left the files with more faults than before it.
+
+    Args:
+      answer: The worker's final answer after the repair.
+
+    Returns:
+      `answer`, or the answer from before the review if the files were put back.
+    """
+    self.repairing = False
+    before = self.review_baseline
+    if before is None:
+      return answer
+    after = await self.fault_count()
+    await self.session.log(f"checker: faults before the repair {before}, after {after}")
+    if after <= before:
+      return answer
+    await self.session.log("checker: the repair made things worse; the files are put back")
+    await self.put_back()
+    self.session.final_message = self.review_answer
+    return self.review_answer
+
   async def put_back(self) -> None:
     """Restores the workspace to what `review` saved, and logs any damage."""
     try:
@@ -111,6 +140,9 @@ class Review:
           f"checker: skipped, the files could not be saved ({saved.get('error', '')[:200]})"
       )
       return ""
+    # the faults the work has now, to compare with after the worker's repair
+    self.review_answer = worker_said
+    self.review_baseline = await self.fault_count() if REPAIR_GUARD else None
     await self.session.log(
         f"checker: saved {saved['saved']} of {saved['files']} files"
         + ("" if saved["whole"] else " (the changed ones only: the workspace is large)")
