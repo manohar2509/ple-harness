@@ -20,7 +20,7 @@ import asyncio
 import json
 import openai
 import taskbridge
-from config import SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS, MAX_IMAGES, MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -121,7 +121,7 @@ class Context:
     if not self.pending_images:
       return
     held = sum(len(image_parts(m)) for m in self.messages)
-    if held + len(self.pending_images) > MAX_IMAGES:
+    if held + len(self.pending_images) > IMAGE_HOLD:
       self.drop_old_images(KEEP_IMAGES)
     content = [{"type": "text", "text": "Images from view_image:"}]
     for label, url in self.pending_images:

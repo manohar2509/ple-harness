@@ -79,6 +79,10 @@ IMAGE_MAX_SIDE = int(os.environ.get("IMAGE_MAX_SIDE", "2000"))
 IMAGE_TOKENS = 1600
 MAX_IMAGES = 8
 KEEP_IMAGES = 3
+# images the conversation holds before the old ones are replaced by a note. That
+# rewrites an old message, so the prompt cache misses from there on: keep it high.
+# A small window needs a low one (8 was the earlier value).
+IMAGE_HOLD = int(os.environ.get("IMAGE_HOLD", "24"))
 MAX_VIEW_BYTES = 60_000_000
 IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
 # an endpoint's error that says it cannot take the images
