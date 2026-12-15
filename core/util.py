@@ -1,0 +1,416 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Pure helpers for messages, images and tool arguments."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import posixpath
+import re
+import types
+from typing import Any
+from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OUTPUT, TOOL_RESULT_CHARS
+
+
+def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+  """Truncates `text` in the middle if it exceeds `limit` characters.
+
+  Args:
+    text: String to clip.
+    limit: Maximum character length before truncation.
+
+  Returns:
+    The original string if within `limit`, or a middle-truncated string.
+  """
+  if len(text) <= limit:
+    return text
+  head = limit * 2 // 3
+  return (
+      f"{text[:head]}\n[... {len(text) - limit} characters cut"
+      f" ...]\n{text[-(limit - head):]}"
+  )
+
+
+def named_outputs(instruction: str) -> list[str]:
+  """Returns the paths of the files `instruction` asks to be written."""
+  found: dict[str, str] = {}  # by file name: a long and a short path are one
+  for match in NAMED_OUTPUT.finditer(instruction):
+    path = match.group(1) or match.group(2)
+    if not re.search(r"(^|/)(input|templates?)/", path):
+      found.setdefault(posixpath.basename(path), path)
+  return list(found.values())
+
+
+def parse_region(region: Any) -> list[float]:
+  """Returns a `[left, top, right, bottom]` region in fractions, or raises."""
+  if not region:
+    return [0.0, 0.0, 1.0, 1.0]
+  if isinstance(region, str):
+    region = json.loads(region)
+  box = [float(v) for v in region]
+  if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+    raise ValueError(
+        "region must be [left, top, right, bottom] fractions from 0 to 1"
+    )
+  return box
+
+
+def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
+  """Crops and shrinks an image into a data URL.
+
+  Args:
+    data: The image file's bytes.
+    page: Frame of a multi-page image, from 1.
+    box: Region to keep, as fractions of the width and height.
+
+  Returns:
+    The data URL, and a note of the original and shown pixel sizes.
+  """
+  image = Image.open(io.BytesIO(data))
+  frames = getattr(image, "n_frames", 1)
+  if not 1 <= page <= frames:
+    raise ValueError(f"the image has {frames} page(s)")
+  image.seek(page - 1)
+  width, height = image.size
+  if box != [0.0, 0.0, 1.0, 1.0]:
+    image = image.crop((
+        int(box[0] * width),
+        int(box[1] * height),
+        max(int(box[2] * width), int(box[0] * width) + 1),
+        max(int(box[3] * height), int(box[1] * height) + 1),
+    ))
+  if image.mode in ("RGBA", "LA", "PA", "P"):  # transparent areas show white
+    image = image.convert("RGBA")
+    white = Image.new("RGBA", image.size, "white")
+    white.alpha_composite(image)
+    image = white
+  image = image.convert("RGB")
+  image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS)
+  out, kind = io.BytesIO(), "png"
+  image.save(out, "PNG", optimize=True)
+  if out.tell() > 3_500_000:  # some endpoints refuse larger images
+    out, kind = io.BytesIO(), "jpeg"
+    image.save(out, "JPEG", quality=85)
+  encoded = base64.b64encode(out.getvalue()).decode()
+  note = f"{width}x{height} px, shown as {image.width}x{image.height}"
+  return f"data:image/{kind};base64,{encoded}", note
+
+
+def image_parts(message: dict[str, Any]) -> list[int]:
+  """Returns the positions of the images in a message's content."""
+  content = message.get("content")
+  if not isinstance(content, list):
+    return []
+  return [n for n, p in enumerate(content) if p.get("type") == "image_url"]
+
+
+def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
+  """Parses a tool call's arguments into a dict or returns an error string.
+
+  Rewrites `call["arguments"]` as canonical JSON (`"{}"` when invalid) because
+  endpoints reject conversations containing malformed tool-call arguments.
+
+  Args:
+    call: Tool-call dictionary with an `arguments` JSON string field.
+
+  Returns:
+    The parsed arguments dictionary, or an error string for the model.
+  """
+
+  def reject(constant):
+    raise ValueError(f"{constant} is not valid JSON")
+
+  try:
+    args = json.loads(call["arguments"] or "{}", parse_constant=reject)
+    if not isinstance(args, dict):
+      raise ValueError("the arguments must be a JSON object")
+    call["arguments"] = (
+        json.dumps(args, ensure_ascii=False)
+        .encode("utf-8", "replace")
+        .decode("utf-8")
+    )
+    return args
+  except ValueError as exc:
+    call["arguments"] = "{}"
+    return (
+        f"error: the arguments are not a valid JSON object ({exc}); send the"
+        " call again"
+    )
+
+
+def unique_name(name: str, taken: Any) -> str:
+  """Truncates `name` to 64 chars and appends `_2`, `_3`, ... if in `taken`.
+
+  Args:
+    name: Desired function name.
+    taken: Collection or mapping of already-used function names.
+
+  Returns:
+    A unique function name of at most 64 characters.
+  """
+  candidate, n = name[:64], 1
+  while candidate in taken:
+    n += 1
+    candidate = f"{name[:63 - len(str(n))]}_{n}"
+  return candidate
+
+
+def visible(text: str) -> str:
+  """Strips `<think>...</think>` reasoning blocks from `text`.
+
+  Args:
+    text: Assistant response content string.
+
+  Returns:
+    The trimmed response text with inline `<think>` blocks removed.
+  """
+  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
+  """Extracts non-null extra fields from a streamed SDK object `part`.
+
+  The OpenAI SDK stores undeclared provider fields in `part.model_extra`.
+
+  Args:
+    part: Streamed Pydantic model object (delta, tool call, or function).
+    known: Set of standard field names to exclude.
+
+  Returns:
+    Dictionary of extra fields not in `known` whose values are not `None`.
+  """
+  fields = getattr(part, "model_extra", None) or {}
+  return {k: v for k, v in fields.items() if k not in known and v is not None}
+
+
+def merged(old: Any, new: Any, key: str = "") -> Any:
+  """Merges a single delta's extra field value `new` into `old`.
+
+  Merges dictionaries key-by-key, concatenates lists, and replaces scalars.
+  Delegates `thinking_blocks` lists to `thinking_blocks()`.
+
+  Args:
+    old: Accumulated field value so far.
+    new: Incoming delta field value.
+    key: Field name being merged.
+
+  Returns:
+    The merged field value.
+  """
+  if key == "thinking_blocks" and isinstance(new, list):
+    return thinking_blocks(old if isinstance(old, list) else [], new)
+  if isinstance(old, dict) and isinstance(new, dict):
+    return {**old, **{k: merged(old.get(k), v, k) for k, v in new.items()}}
+  if isinstance(old, list) and isinstance(new, list):
+    return old + new
+  return new
+
+
+def thinking_blocks(
+    blocks: list[dict[str, Any]], new: list[Any]
+) -> list[dict[str, Any]]:
+  """Accumulates streamed Claude `thinking_blocks` deltas.
+
+  Joins consecutive deltas into the current block until a `signature` closes it;
+  redacted blocks (containing `data`) arrive whole and are kept separate.
+
+  Args:
+    blocks: Existing list of accumulated thinking blocks.
+    new: New list of thinking block deltas from the stream chunk.
+
+  Returns:
+    Updated list of thinking block dictionaries.
+  """
+  out = [dict(b) for b in blocks]
+  for b in new:
+    if not isinstance(b, dict):
+      continue
+    last = out[-1] if out else None
+    if (
+        last is None
+        or last.get("signature")
+        or last.get("data")
+        or b.get("data")
+        or last.get("type") != b.get("type")
+    ):
+      out.append(dict(b))
+      continue
+    last["thinking"] = (last.get("thinking") or "") + (b.get("thinking") or "")
+    if b.get("signature"):
+      last["signature"] = b["signature"]
+  return out
+
+
+def signed(block: Any) -> bool:
+  """Returns whether `block` has a `signature` or redacted `data` field.
+
+  Args:
+    block: Candidate thinking block dictionary.
+
+  Returns:
+    `True` if Claude will accept `block` in a subsequent turn, else `False`.
+  """
+  return isinstance(block, dict) and bool(
+      block.get("signature") or block.get("data")
+  )
+
+
+def drop_thinking(
+    message: dict[str, Any], unless: Any = lambda block: False
+) -> dict[str, Any]:
+  """Filters `thinking_blocks` in `message`, keeping blocks matching `unless`.
+
+  Args:
+    message: Assistant message dictionary to modify in place.
+    unless: Predicate `unless(block)` returning `True` for blocks to keep.
+
+  Returns:
+    The modified `message` dictionary.
+  """
+  if isinstance(message.get("thinking_blocks"), list):
+    message["thinking_blocks"] = [
+        b for b in message["thinking_blocks"] if unless(b)
+    ]
+  fields = message.get("provider_specific_fields")
+  if isinstance(fields, dict) and isinstance(
+      fields.get("thinking_blocks"), list
+  ):
+    message["provider_specific_fields"] = {
+        **fields,
+        "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
+    }
+  return message
+
+
+def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Returns the messages a Chat Completions call sends.
+
+  For Claude, this is a copy whose system prompt and newest message carry
+  `cache_control` (2 of Claude's 4 cache breakpoints), so every turn reads the
+  conversation so far from the cache instead of paying for all of it again.
+  The stored conversation stays as it is.
+
+  Args:
+    messages: The conversation so far.
+
+  Returns:
+    `messages` itself for other models, or the marked copy for Claude.
+  """
+  if not CACHE_MARK:
+    return messages
+  out = list(messages)
+  for i in {0, len(out) - 1}:
+    m, content = out[i], out[i].get("content")
+    if isinstance(content, str) and content:
+      out[i] = {
+          **m,
+          "content": [{
+              "type": "text",
+              "text": content,
+              "cache_control": {"type": "ephemeral"},
+          }],
+      }
+    elif isinstance(content, list) and content:
+      mark = {**content[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": content[:-1] + [mark]}
+    else:
+      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+  return out
+
+
+def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Converts Chat Completions messages into Responses API input items.
+
+  Assistant turns produced by the Responses API are replayed using their saved
+  output items (including encrypted reasoning). Each function call takes its id
+  and name from the turn's stored tool call, and its arguments as
+  `parse_arguments` rewrote them.
+
+  Args:
+    messages: Conversation messages in Chat Completions format.
+
+  Returns:
+    The `input` list for a Responses API call.
+  """
+  items = []
+  for m in messages:
+    if m["role"] == "tool":
+      items.append({
+          "type": "function_call_output",
+          "call_id": m["tool_call_id"],
+          "output": m["content"],
+      })
+    elif m["role"] != "assistant":
+      content = m["content"]
+      if isinstance(content, list):
+        content = [
+            {"type": "input_image", "image_url": p["image_url"]["url"]}
+            if p["type"] == "image_url"
+            else {"type": "input_text", "text": p["text"]}
+            for p in content
+        ]
+      items.append({"role": m["role"], "content": content})
+    elif "output_items" in m:
+      calls = iter(m.get("tool_calls") or [])
+      for item in m["output_items"]:
+        call = None
+        if item.get("type") == "function_call":
+          call = next(calls, None)
+        if call:
+          item = {
+              **item,
+              "call_id": call["id"],
+              "name": call["function"]["name"],
+              "arguments": call["function"]["arguments"],
+          }
+        items.append(item)
+    else:
+      if m.get("content"):
+        items.append({"role": "assistant", "content": m["content"]})
+      items += [
+          {
+              "type": "function_call",
+              "call_id": c["id"],
+              "name": c["function"]["name"],
+              "arguments": c["function"]["arguments"],
+          }
+          for c in m.get("tool_calls") or []
+      ]
+  return items
+
+
+def chat_usage(usage: Any) -> Any:
+  """Returns Responses API `usage` in the shape `record` and `report` read.
+
+  Args:
+    usage: A Responses API usage object, or None.
+
+  Returns:
+    An object with `prompt_tokens`, `completion_tokens` and
+    `prompt_tokens_details.cached_tokens`, as Chat Completions reports them, or
+    None.
+  """
+  if usage is None:
+    return None
+  details = getattr(usage, "input_tokens_details", None)
+  return types.SimpleNamespace(
+      prompt_tokens=usage.input_tokens or 0,
+      completion_tokens=usage.output_tokens or 0,
+      prompt_tokens_details=types.SimpleNamespace(
+          cached_tokens=getattr(details, "cached_tokens", 0) or 0
+      ),
+  )

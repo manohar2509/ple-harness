@@ -1,0 +1,326 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The phase runner: one `Agent` made of the core and stage mixins."""
+
+from __future__ import annotations
+
+import intake
+import openai
+import os
+import taskbridge
+from typing import Any
+from config import ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from core.budget import Budget
+from core.context import Context
+from core.gateway import CutOff, Gateway, OutOfTime, recover_text_tool_call
+from core.tools import MCPServer, TOOLS, Tools, VIEW_TOOL
+from core.util import parse_arguments, visible
+from stages.intake import Intake
+from stages.ledger import LEDGER_TOOL, Ledger
+from stages.quality import Quality
+from stages.review import Review
+
+
+class Agent(Gateway, Context, Tools, Budget, Intake, Ledger, Quality, Review):
+  """Manages the conversation, tool execution, and context compaction loop."""
+
+  def __init__(self, session: taskbridge.Session):
+    self.session = session
+    self.tools = list(TOOLS) + ([VIEW_TOOL] if VIEW_IMAGES else [])
+    if LEDGER:
+      self.tools.append(LEDGER_TOOL)
+    self.ledger: dict[str, dict[str, str]] = {}
+    self.ledger_checked = False
+    self.reviews = 0
+    # seconds a reviewer must leave for the repair (None: this is the worker)
+    self.reserve: float | None = None
+    self.extra_task = ""
+    # images view_image has opened, to follow this turn's tool results
+    self.pending_images: list[tuple[str, str]] = []
+    self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
+    self.messages: list[dict[str, Any]] = []
+    self.prompt_tokens = 0
+    # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
+    # lowered by shrink_output when the endpoint refuses that many), or less
+    # when the context window has less room beside the prompt.
+    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.context_window: int | None = None  # learned from a context-full error
+    self.max_output = self.output_ceiling  # the limit the last call asked for
+    # max_tokens once an endpoint refuses this one
+    self.token_limit = "max_completion_tokens"
+    # empty once an endpoint refuses it
+    self.effort = {"reasoning_effort": EFFORT} if EFFORT else {}
+    # whether calls go to the Responses API rather than Chat Completions
+    self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
+    self.finish_margin = FINISH_MARGIN_SEC
+    self.saved_outputs = 0
+    self.tool_calls_run = 0
+    self.half_time_noted = False
+    # messages at the head of the conversation that compaction never removes
+    self.pinned = 2
+    self.intake = None  # what the workspace scan found
+    self.unread_rounds = 0
+    self.code_check_rounds = 0
+    self.outputs_checked = False
+
+  async def run(self) -> str:
+    """Runs the agent tool-calling loop until the task is complete.
+
+    Returns:
+      The final summary message produced by the agent.
+    """
+    reviewing = self.reserve is not None
+    mcp = "" if reviewing else await self.connect_mcp()
+    if not reviewing and (CHECK_ROUNDS or CODE_CHECK_ROUNDS):
+      try:
+        await self.session.exec(
+            f"mkdir -p /tmp/ple_work && touch {START_MARK}", 30
+        )
+      except taskbridge.TaskError:
+        pass
+    budget = left = self.session.time_left()
+    # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
+    # short task's time
+    self.finish_margin = (
+        FINISH_MARGIN_SEC
+        if left is None
+        else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
+    )
+    if reviewing:
+      self.finish_margin = max(self.finish_margin, self.reserve)
+    self.messages = [
+        {
+            "role": "system",
+            "content": SYSTEM.format(
+                workdir=self.session.workdir,
+                mcp=mcp,
+                vision=VISION_HINT if VIEW_IMAGES else "",
+                ledger=LEDGER_HINT if LEDGER else "",
+                minutes=int(left / 60) if left else "unlimited",
+            ),
+        },
+        {"role": "user", "content": self.session.instruction},
+    ]
+    if reviewing:
+      self.messages = await self.review_messages(left)
+    else:
+      await self.preflight_task_files()
+      await self.scan_workspace()
+    # head: the text of an answer cut off at the output limit
+    nudges, head, announce_nudges = 0, "", 0
+    while True:
+      left = self.session.time_left()
+      if left is not None and left < self.finish_margin:
+        return await self.finish("Time is almost up.")
+      try:
+        reply = await self.complete(head=None if reviewing else head)
+      except OutOfTime:
+        return await self.finish(
+            "Time is almost up, and the model is not answering."
+        )
+      # what it streamed is the answer if the summary call fails too
+      except CutOff:
+        return await self.finish("Time is almost up.")
+      except openai.OpenAIError as exc:
+        # Before the first reply, fail: the evaluator then runs the task again.
+        if not any(m["role"] == "assistant" for m in self.messages):
+          raise
+        await self.session.log(f"model call failed for good: {str(exc)[:300]}")
+        return "" if reviewing else self.session.final_message
+      if not reply.calls:
+        allowed = {tool["function"]["name"] for tool in self.tools}
+        allowed.update(self.mcp)
+        recover_text_tool_call(reply, allowed)
+      arguments = [parse_arguments(call) for call in reply.calls.values()]
+      if reply.text or reply.calls:
+        # A turn with neither (its output went to hidden reasoning, or a content
+        # filter stopped it) is not sent back: endpoints refuse an assistant
+        # message with null content and no tool calls.
+        self.messages.append(reply.message())
+      text = visible(head + reply.text)
+      if text and not reviewing:
+        self.session.final_message = text
+      if not reply.calls:
+        if (
+            reply.finish != "length"
+            and ANNOUNCES_WORK.search(visible(reply.text))
+            and announce_nudges < ANNOUNCE_ROUNDS
+        ):
+          announce_nudges += 1
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "Your reply announces work that is still to be done. Do it"
+                  " now with your tools, and answer without a tool call only"
+                  " when the task is complete."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and self.intake
+            and self.unread_rounds < UNREAD_ROUNDS
+            and self.intake.unread()
+        ):
+          self.unread_rounds += 1
+          unread = self.intake.unread()
+          first = ""
+          try:
+            data = await self.session.read_file(self.intake.text_path(unread[0]))
+            first = data.decode("utf-8", "replace")[:UNREAD_CHARS]
+          except taskbridge.TaskError:
+            pass
+          await self.session.log(
+              f"unread documents: {len(unread)}, round {self.unread_rounds}"
+          )
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "You have not opened these documents, which mention the task's"
+                  " terms:\n"
+                  + "\n".join(f"- {d['path']}" for d in unread)
+                  + f"\n\nThe start of {unread[0]['path']}:\n{first}\n\n"
+                  "Read the documents that could bear on the work (text copies"
+                  f" under {intake.TEXT_DIR}), correct your deliverables where"
+                  " they change anything, then answer again with a summary that"
+                  " is complete in itself. Do not answer until you have."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and not self.ledger_checked
+            and self.open_requirements()
+        ):
+          self.ledger_checked = True
+          open_ids = self.open_requirements()
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"{len(open_ids)} recorded requirements are not marked met:"
+                  f" {', '.join(open_ids[:60])}. See {LEDGER_PATH}. Check each"
+                  " against the deliverables by opening them, fix what fails,"
+                  " and update their status. Then, if the task asks for a"
+                  " register, regenerate it from the list, and answer with your"
+                  " summary."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and OUTPUT_CHECK
+            and not self.outputs_checked
+        ):
+          self.outputs_checked = True
+          missing = await self.missing_outputs()
+          if missing:
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "These files named in the task do not exist:"
+                    f" {', '.join(missing)}. If the task requires them, create"
+                    " and check them now. If they are optional or delivered"
+                    " another way, answer again with your summary."
+                ),
+            })
+            continue
+        if visible(reply.text) and reply.finish == "length":
+          # cut off at the output limit: ask for the rest, and reset the
+          # empty-turn count
+          nudges, head = 0, head + reply.text
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  f"Your reply was cut off at the {self.max_output}-token"
+                  " output limit. Continue where it stopped, and put long"
+                  " content in files with write_file rather than in a reply."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and self.code_check_rounds < CODE_CHECK_ROUNDS
+        ):
+          faults = await self.code_faults()
+          if faults:
+            self.code_check_rounds += 1
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "Automatic checks of the files found these faults:\n"
+                    + "\n".join(f"- {f}" for f in faults)
+                    + "\nFix each in the deliverables. If one is intended or"
+                    " not required, leave it. Then answer again with a summary"
+                    " that is complete in itself."
+                ),
+            })
+            continue
+        if (
+            visible(reply.text)
+            and not reviewing
+            and self.review_due()
+        ):
+          findings = await self.review()
+          if findings:
+            nudges, head = 0, ""
+            self.messages.append({"role": "user", "content": findings})
+            continue
+        if visible(reply.text) or nudges >= 2:
+          return text or ("" if reviewing else self.session.final_message)
+        nudges += 1  # only consecutive empty turns end the run
+        self.messages.append({
+            "role": "user",
+            "content": (
+                "Continue the task; when it is done, answer with "
+                "your summary of the deliverables."
+            ),
+        })
+        continue
+      nudges, head = 0, ""
+      for call, args in zip(reply.calls.values(), arguments):
+        if self.intake:
+          self.intake.saw(call["arguments"])
+        result = (
+            await self.run_tool(call["name"], args)
+            if isinstance(args, dict)
+            else args
+        )
+        if reply.finish == "length" and isinstance(args, str):
+          result += (
+              f" Your reply hit the {self.max_output}-token output limit; write"
+              " large files in parts."
+          )
+        self.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+      self.messages[-1]["content"] += (
+          "" if reviewing else self.draft_note(budget)
+      )
+      left = self.session.time_left()
+      if left is not None:
+        if reviewing:  # its own share, not the task's
+          left = max(left - self.finish_margin, 0)
+        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      self.attach_images()
+      if self.prompt_tokens > self.compact_at():
+        await self.compact()

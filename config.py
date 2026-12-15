@@ -1,0 +1,374 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Settings read from the environment, regular expressions and prompts."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import posixpath
+import re
+import shlex
+import sys
+import types
+from typing import Any
+
+import openai
+import checks
+import intake
+import taskbridge
+
+try:
+  from PIL import Image
+except ImportError:  # without Pillow the harness runs, but cannot view images
+  Image = None
+
+MODEL = os.environ.get("MODEL_NAME", "")
+# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
+# overrides it.
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT_SETTING = os.environ.get("REASONING_EFFORT")
+EFFORT = (
+    None
+    if EFFORT_SETTING == "off"
+    else EFFORT_SETTING
+    or ("max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high")
+)
+# OpenAI's GPT-6 models only support function tools combined with
+# reasoning_effort on the Responses API. Other models also switch to
+# /v1/responses if /v1/chat/completions returns a 400 directing them there.
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(
+    r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
+)
+# Claude reuses a cached prompt prefix only where a request marks one
+# (marked()); other models cache on their own.
+CACHE_MARK = "claude" in MODEL.lower()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "30000"))
+# MCP tools are offered as functions up to this many characters of JSON in all
+DIRECT_MCP_CHARS = 40_000
+# functions one request may offer (OpenAI's limit), the built-in ones included
+MAX_TOOLS = 128
+KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
+# Compaction goes down to this share of its threshold, so that history is
+# rewritten (and the prompt cache lost) rarely rather than every turn.
+COMPACT_LOW_SHARE = 0.6
+FINISH_MARGIN_SEC = 180
+# view_image (VIEW_IMAGES=0 turns it off): the longest side sent to the model
+# (IMAGE_MAX_SIDE), the tokens one image is counted as, and how many images the
+# conversation holds before all but the newest few are dropped
+VIEW_IMAGES = os.environ.get("VIEW_IMAGES", "1") != "0" and Image is not None
+IMAGE_MAX_SIDE = int(os.environ.get("IMAGE_MAX_SIDE", "2000"))
+IMAGE_TOKENS = 1600
+MAX_IMAGES = 8
+KEEP_IMAGES = 3
+MAX_VIEW_BYTES = 60_000_000
+IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
+# an endpoint's error that says it cannot take the images
+IMAGE_ERROR = re.compile(r"image|vision|multimodal|mmproj", re.I)
+if Image is not None:
+  Image.MAX_IMAGE_PIXELS = 250_000_000  # large drawing scans
+# renders part of a PDF page, in the task container, with what it has
+PDF_RENDER = """
+import subprocess, sys
+path, page, out, side = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+left, top, right, bottom = map(float, sys.argv[5:9])
+try:
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+except ImportError:
+    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-r", "200",
+                    "-png", "-singlefile", path, out[:-4]], check=True)
+    print("WHOLE")
+    sys.exit()
+doc = pymupdf.open(path)
+if not 1 <= page <= len(doc):
+    sys.exit(f"the PDF has {len(doc)} page(s)")
+sheet = doc[page - 1]
+area = sheet.rect
+clip = pymupdf.Rect(area.x0 + left * area.width, area.y0 + top * area.height,
+                    area.x0 + right * area.width, area.y0 + bottom * area.height)
+zoom = side / max(clip.width, clip.height)
+sheet.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False).save(out)
+print("PAGES", len(doc))
+"""
+# the requirement list (LEDGER=0 turns it off), saved in the task container
+LEDGER = os.environ.get("LEDGER", "1") != "0"
+LEDGER_PATH = "/tmp/ple_work/requirements.json"
+LEDGER_FIELDS = (
+    "source", "clause", "requirement", "value", "kind", "applies_to", "status"
+)
+# characters of the list that are repeated after older turns are summarized
+LEDGER_NOTE_CHARS = 12_000
+# after the first final answer a reviewer with a fresh context checks the work,
+# and what it finds goes back to be fixed (CHECK_ROUNDS=0: never); not with less
+# than CHECK_MIN_SEC of the task left
+CHECK_ROUNDS = int(os.environ.get("CHECK_ROUNDS", "1"))
+CHECK_MIN_SEC = int(os.environ.get("CHECK_MIN_SEC", "900"))
+REVIEW_TOOLS = ("bash", "read_file", "write_file", "view_image")
+START_MARK = "/tmp/ple_work/start"
+SNAPSHOT = "/tmp/ple_work/before_review.tar"
+VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
+# looks up clauses and values in the source files, in the task container
+SOURCE_CHECK = r"""
+import html, json, os, re, subprocess, sys, zipfile
+def text_of(path):
+    low = path.lower()
+    if low.endswith((".docx", ".xlsx", ".pptx")):
+        with zipfile.ZipFile(path) as z:
+            parts = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                     if n.endswith(".xml")]
+        joined = " ".join(re.sub(r"</(w:p|a:p|row|si)>", " ", p) for p in parts)
+        return html.unescape(re.sub(r"<[^>]+>", "", joined))
+    if low.endswith(".pdf"):
+        try:
+            try:
+                import pymupdf
+            except ImportError:
+                import fitz as pymupdf
+            return " ".join(p.get_text() for p in pymupdf.open(path))
+        except ImportError:
+            return subprocess.run(["pdftotext", path, "-"], capture_output=True,
+                                  check=True).stdout.decode("utf-8", "replace")
+    with open(path, "rb") as f:
+        return f.read(20_000_000).decode("utf-8", "replace")
+def plain(s):
+    return re.sub(r"\s+", " ", re.sub(r"(?<=\d),(?=\d{3})", "", s)).lower()
+texts, out = {}, []
+for item in json.load(open(sys.argv[1])):
+    path, problems = item["source"], []
+    if not os.path.isfile(path):
+        out.append([item["id"], "there is no source file at that path"])
+        continue
+    if path not in texts:
+        try:
+            texts[path] = plain(text_of(path))
+        except Exception:
+            texts[path] = ""
+    text = texts[path]
+    if not text.strip():
+        continue  # a drawing or a scan: nothing to look up
+    clause = plain(item.get("clause") or "")
+    numbers = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
+    if clause and clause not in text and not all(n in text for n in numbers):
+        problems.append("clause not found in the source")
+    elif clause and not numbers and clause not in text:
+        problems.append("clause not found in the source")
+    missing = [n for n in re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
+               if not re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text)]
+    if missing:
+        problems.append("value not found in the source: " + ", ".join(missing))
+    if problems:
+        out.append([item["id"], "; ".join(problems)])
+print(json.dumps(out))
+"""
+# where the full text of a clipped tool result is kept, in the task container
+OUTPUT_DIR = "/tmp/ple_out"
+# turns with tool calls after which the model is told to have a first draft on disk (0: never)
+DRAFT_AFTER_CALLS = int(os.environ.get("DRAFT_AFTER_CALLS", "25"))
+DRAFT_NOTE = (
+    "\n[Checkpoint: unless a complete first version of every deliverable the task"
+    " asks for is already on disk, write it now with what you know, then improve"
+    " it.]"
+)
+RETRY_WAITS = (5, 15, 30, 60, 120)
+# How endpoints word an error saying the conversation no longer fits (xAI's:
+# "maximum prompt length is N but the request contains M tokens"). OpenAI's
+# error for too many tools ("'tools': array too long") does not match.
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many"
+    r" tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
+    r"|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+# A reply that announces work instead of reporting it
+ANNOUNCES_WORK = re.compile(
+    r"\b(?:next,? I(?:['\u2019]ll| will)\b"
+    r"|I(?:['\u2019]ll| will) (?:now|next|then|proceed|start|begin)\b"
+    r"|let me (?:now|start|begin|proceed)\b"
+    r"|let(?:['\u2019]s| us) (?:begin|start)\b)",
+    re.I,
+)
+# Files an instruction asks for: under output/ or submission/, or named after
+# "save ... as/to" or "named".
+FILE_NAME = (
+    r"[\w./-]*[\w-]\.(?:docx|xlsx|pptx|pdf|zip|csv|json|md|py|ifc|dxf)\b"
+)
+NAMED_OUTPUT = re.compile(
+    rf"(?<![\w./-])((?:[\w./-]*/)?(?:output|submission)/{FILE_NAME})"
+    rf"|(?:\bsaved?\b[^.`\n]{{0,80}}?\b(?:as|to)|\bnamed)\s+`?({FILE_NAME})",
+    re.I,
+)
+EMPTY_BINARY_WRITE = re.compile(
+    r"(?:\btouch\b[^\n;|&]*|\b(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?)"
+    r"\.(?:xlsx|pdf|docx|pptx|zip)\b",
+    re.I,
+)
+UNRESOLVED_PLACEHOLDER = re.compile(r"^\s*<[^<>\n]{1,80}>\s*$")
+# The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
+# Gemini and xAI word them in such an error.
+WINDOW_RE = re.compile(
+    r"maximum context length (?:is |of )?(\d+)"
+    r"|context (?:window|length|size)(?: limit)?(?: is| of)? (\d+)"
+    r"|tokens? > (\d+) maximum|maximum number of tokens allowed \((\d+)\)"
+    r"|maximum prompt length is (\d+)"
+    r"|available context size \((\d+)",
+    re.I,
+)
+PROMPT_RE = re.compile(
+    r"(\d+) input tokens|(\d+) in the messages|prompt is too long: (\d+)"
+    r"|input token count \((\d+)\)|request contains (\d+) tokens"
+    r"|request \((\d+) tokens\) exceeds",
+    re.I,
+)
+MIN_OUTPUT = 1024  # the fewest output tokens to ask for
+# characters an unread tool result keeps, however full the context
+UNREAD_KEEP = 600
+# tokens left free in the window, since tokenizers count a little differently
+CONTEXT_MARGIN = 1024
+# How endpoints word an error refusing a parameter or value outright, unlike one
+# that names a smaller maximum.
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not"
+    r" (allowed|permitted)"
+    r"|extra (inputs|fields)|unexpected",
+    re.I,
+)
+# The standard fields of a streamed tool call, of its function, and of a reply's
+# delta. Any other field an endpoint sends goes back with the message: Gemini
+# refuses a tool call without its thought signature, which comes in the call's
+# extra_content.
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "annotations",
+    "reasoning_content",
+    "reasoning",
+}
+
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=900,
+)
+
+# read every document in the workspace before the first model call
+INTAKE = os.environ.get("INTAKE", "1") != "0"
+# how often faults found by the code checks go back to the model (0: off)
+CODE_CHECK_ROUNDS = int(os.environ.get("CODE_CHECK_ROUNDS", "2"))
+# how often an answer is held back while documents that mention the task's terms
+# are unopened; each time the next one is put in front of the model
+UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "3"))
+# how many times a reply that announces work still to do is sent back (0: never)
+ANNOUNCE_ROUNDS = int(os.environ.get("ANNOUNCE_ROUNDS", "2"))
+# whether to point out files the instruction names that do not exist (0: never)
+OUTPUT_CHECK = os.environ.get("OUTPUT_CHECK", "1") != "0"
+UNREAD_CHARS = int(os.environ.get("UNREAD_CHARS", "5000"))
+
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
+starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+
+How to work:
+- Follow the task's file-order instructions literally. If it names an instruction
+  file such as task.md, read it before creating deliverables; if it does not name
+  one, do not invent a path. Then inventory the project files and inspect the
+  governing sources and templates. Do not copy templates blindly: preserve
+  their names only when the task requires those exact names.
+{vision}{ledger}- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
+- Keep your own scripts, notes and intermediate files in /tmp/ple_work. The grader reads every file you create \
+or change in the workspace as part of your answer, so leave only deliverables there.
+- For file-heavy tasks, limit initial discovery to the required instruction file, a file inventory, the templates, and the governing sources needed for the first calculation. Then start writing the requested deliverables; do not wait until every source has been explored.
+- If the task sets an early-submission milestone, create a valid initial package by the stated step limit. Prioritize the required files and a real, supportable first pass over optional inspection. Improve that package as you learn more.
+- Do not repeat a failed command or API experiment with minor variations more than twice. After a second failure, switch to documented usage, inspect the relevant source or help, or record the limitation and continue with other deliverables.
+- After each useful source read, capture its governing values and decision in the work product or concise notes. Do not reread the task instructions unless you need a specific requirement.
+- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
+substantive first version early, then improve it. Never use placeholder bytes, empty templates, TODOs, or a file \
+that only has the right name as a substitute for the requested work.
+- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
+container, so they are real files of that format.
+- Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
+  presentation, or ZIP; generate and validate the actual format with code.
+- Never copy an angle-bracket placeholder literally into a deliverable; replace
+  it with the actual value found in the task files or tool results.
+- When a task asks you to use a tool's returned value, copy the value from the
+  tool result exactly; do not substitute the tool's name or description.
+- Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
+  report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
+  complete or the task deadline is reached.
+- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
+  or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
+- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+
+When the work is done, answer without calling a tool. That answer is graded together with your files, so write it \
+for the person who asked: first the direct answer to each question they asked, then the key figures with the document \
+each comes from, then the files you delivered. State only what you confirmed in a source, and do not narrate your own \
+checking."""
+
+VISION_HINT = """- Drawings, scanned pages and figures carry information that text extraction misses: look at them with \
+view_image, and zoom with region to read small text.
+"""
+
+LEDGER_HINT = """- As you read the governing documents and the task, record every requirement with record_requirements: the file, \
+clause and value as written there. Sweep each governing document for requirements rather than recording only the ones \
+you happen to use. Design and check against the list, and mark each met once you have checked it in the deliverable. \
+It is saved in /tmp/ple_work/requirements.json: if the task asks for a register or compliance matrix, generate it from \
+that file with code, following the task's own rules for which rows belong in it.
+"""
+
+MCP_DIRECT = """
+
+The task also offers its own tools (the functions named <server>__<tool>)."""
+
+MCP_CATALOG = """
+
+The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
+to run it.
+{catalog}"""
+
+REVIEW_SYSTEM = """You are an independent engineering checker reviewing work another engineer delivered for the task \
+below. Your tools act in the task container: bash (it starts in {workdir}), read_file, write_file (under /tmp only)\
+{vision}. Do not change, create or delete anything in the workspace: put your own scripts under /tmp/ple_check.
+
+Check the work against the task and its source documents, not against the worker's own claims or code:
+- Read the task's requirements and the governing documents yourself, and note which document governs where they differ.
+- Search all the documents for each item the task names. A governing document the worker never used is the most serious kind of problem.
+- Open every deliverable. Check that it exists at the path asked for, in the format and layout asked for, and that a \
+packaged file (zip) holds the current versions.
+- Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.
+- Look for placeholders, missing rows, unit errors, and values taken from superseded or wrong documents.
+{verify}Report only problems you have confirmed, each with the evidence, the source and what would fix it, most serious \
+first; no remarks on style. You have about {minutes} minutes. End your answer, given without a tool call, with \
+"VERDICT: PASS" if nothing needs fixing, or "VERDICT: FIX" if something does."""
+
+SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
+continue without them: what the task requires, what you found in the files, every requirement so far with the \
+document and clause it comes from and its exact value, which sources you have already read, every file you created or \
+changed (with its path and state), the numbers and decisions so far, and what remains to do. Be specific."""

@@ -1,0 +1,551 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The tools the model calls, and the task's MCP servers."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import posixpath
+import re
+import shlex
+import taskbridge
+from typing import Any
+from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, REVIEW_TOOLS, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from core.util import encode_image, parse_region, unique_name
+
+
+def tool(
+    name: str, description: str, required: list[str], **properties: Any
+) -> dict[str, Any]:
+  """Builds an OpenAI function-tool definition dictionary.
+
+  Args:
+    name: Tool function name.
+    description: Human-readable tool description.
+    required: List of required parameter names.
+    **properties: Parameter JSON Schema definitions keyed by parameter name.
+
+  Returns:
+    An OpenAI function-tool specification dictionary.
+  """
+  return {
+      "type": "function",
+      "function": {
+          "name": name,
+          "description": description,
+          "parameters": {
+              "type": "object",
+              "properties": properties,
+              "required": required,
+          },
+      },
+  }
+
+
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and"
+        " output. Each call starts a new shell in the working directory: only"
+        " files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={
+            "type": "integer",
+            "description": (
+                "Stop the command after this many seconds (default 120)."
+            ),
+        },
+    ),
+    tool(
+        "read_file",
+        "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories"
+        " are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={
+            "type": "boolean",
+            "description": (
+                "Add to the end of the file instead (write a large file in"
+                " parts)."
+            ),
+        },
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless"
+        " replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+]
+
+
+VIEW_TOOL = tool(
+    "view_image",
+    "Look at an image file (PNG, JPG, TIFF, ...) or one page of a PDF, such as a"
+    " drawing sheet or a scanned page. Give region to see part of it in more"
+    " detail.",
+    ["path"],
+    path={"type": "string"},
+    page={
+        "type": "integer",
+        "description": "Page of a PDF or multi-page TIFF, from 1 (default 1).",
+    },
+    region={
+        "type": "array",
+        "items": {"type": "number"},
+        "description": (
+            "[left, top, right, bottom] as fractions of the width and height,"
+            " each from 0 to 1."
+        ),
+    },
+)
+
+
+MCP_TOOLS = [
+    tool(
+        "mcp_find",
+        "Show the description and parameters of the task's own tools that match"
+        " a query.",
+        ["query"],
+        query={
+            "type": "string",
+            "description": "A tool name, or words describing what you need.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]
+
+
+class MCPServer(taskbridge.MCPClient):
+  """Client wrapper for a single task MCP server and its discovered tools."""
+
+  def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+    super().__init__(session, spec["url"], client="custom-harness")
+    self.name = spec["name"]
+    self.tools: list[dict[str, Any]] = []
+
+  async def start(self) -> None:
+    """Initializes the MCP session and fetches the server's tool list."""
+    await self.initialize()
+    self.tools = await self.list_tools()
+
+  async def call(self, name: str, arguments: dict[str, Any]) -> str:
+    """Calls tool `name` on the MCP server and formats the result as text.
+
+    Args:
+      name: Unprefixed MCP tool name on this server.
+      arguments: Tool input arguments dictionary.
+
+    Returns:
+      Formatted text output (prefixed with `error: ` if `isError` is set).
+    """
+    result = await self.call_tool(name, arguments)
+    parts = []
+    content = (
+        result.get("content") if isinstance(result.get("content"), list) else []
+    )
+    for item in content:
+      kind = item.get("type") if isinstance(item, dict) else None
+      if kind == "text":
+        parts.append(str(item.get("text", "")))
+      elif kind == "resource":
+        parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+      elif kind == "resource_link":  # its uri, name and mimeType
+        parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+      else:
+        parts.append(f"[{kind or 'unknown'} content not shown]")
+    if not parts and result.get("structuredContent") is not None:
+      parts.append(json.dumps(result["structuredContent"]))
+    text = "\n".join(parts) or "(no content)"
+    return f"error: {text}" if result.get("isError") else text
+
+
+class Tools:
+  """The tools the model calls, and the task's MCP servers."""
+
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Dispatches a tool call by `name` and returns its clipped text output.
+
+    Args:
+      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
+        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output or error string.
+    """
+    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    try:
+      if name == "mcp_call":
+        name, args = str(args.get("tool", "")), args.get("arguments") or {}
+        args = json.loads(args) if isinstance(args, str) else args
+        if name not in self.mcp:
+          return f"error: no tool named {name!r}; use mcp_find"
+      if name in self.mcp:
+        server, t = self.mcp[name]
+        return await self.guard(await server.call(t["name"], args))
+      if name == "mcp_find":
+        return self.find_mcp(str(args.get("query", "")))
+      if self.reserve is not None:
+        if name not in REVIEW_TOOLS:
+          return f"error: {name} is not available to the checker"
+        target = posixpath.normpath(self.path(str(args.get("path", ""))))
+        if name == "write_file" and not target.startswith("/tmp/"):
+          return "error: the checker writes under /tmp only"
+      handler = {
+          "bash": self.bash,
+          "read_file": self.read_file,
+          "write_file": self.write_file,
+          "edit_file": self.edit_file,
+          "view_image": self.view_image,
+          "record_requirements": self.record_requirements,
+      }.get(name)
+      return (
+          await self.guard(await handler(**args))
+          if handler
+          else f"error: there is no tool named {name}"
+      )
+    except taskbridge.TaskError as exc:
+      return f"error: {exc}"
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+      return f"error: {type(exc).__name__}: {exc}"
+
+  def path(self, path: str) -> str:
+    """Resolves `path` relative to `self.session.workdir` if not absolute.
+
+    Args:
+      path: Absolute or workdir-relative file path.
+
+    Returns:
+      The resolved container path string.
+    """
+    return (
+        path
+        if path.startswith("/")
+        else posixpath.join(self.session.workdir, path)
+    )
+
+  async def bash(self, command: str, timeout_sec: int = 120) -> str:
+    """Executes `command` with bash in the task container.
+
+    Args:
+      command: Shell command string to run.
+      timeout_sec: Timeout in seconds, cut to end before the time kept for the
+        final summary.
+
+    Returns:
+      Formatted exit code and command output string.
+    """
+    if EMPTY_BINARY_WRITE.search(command):
+      return (
+          "error: refusing to create a binary deliverable with touch/echo/printf;"
+          " generate a valid file with an appropriate library or tool"
+      )
+    cap = int(self.session.limits.get("exec_timeout_sec") or 600)
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, max(1, int(left - self.finish_margin)))
+    result = await self.session.exec(
+        command, taskbridge.positive_int(timeout_sec, 120, cap)
+    )
+    note = " (timed out)" if result.get("timed_out") else ""
+    return (
+        "exit code"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+    )
+
+  async def read_file(self, path: str) -> str:
+    """Reads a UTF-8 text file from `path` in the task container.
+
+    Args:
+      path: File path inside the task container.
+
+    Returns:
+      Decoded file contents, or a notice if the file is binary or empty.
+    """
+    data = await self.session.read_file(self.path(path))
+    if VIEW_IMAGES and re.search(
+        r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I
+    ):
+      return f"{path} is an image ({len(data)} bytes); look at it with view_image"
+    if b"\0" in data[:8192]:
+      return (
+          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
+          " (python3, unzip -l, ...)"
+      )
+    return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def read_bytes(self, path: str) -> bytes:
+    """Reads a file of up to `MAX_VIEW_BYTES`, in parts past the 10 MB limit."""
+    result = await self.session.read_result(path)
+    if not result.get("ok"):
+      raise taskbridge.TaskError(result.get("error"))
+    if not result.get("truncated"):
+      return base64.b64decode(result["content_b64"])
+    size = int(result.get("size") or 0)
+    if not 0 < size <= MAX_VIEW_BYTES:
+      raise taskbridge.TaskError(f"{path} is too large to view ({size} bytes)")
+    part, step, data = f"{OUTPUT_DIR}/part", 9_000_000, b""
+    for start in range(0, size, step):
+      await self.session.exec(
+          f"mkdir -p {OUTPUT_DIR} && tail -c +{start + 1} {shlex.quote(path)}"
+          f" | head -c {step} > {part}",
+          60,
+      )
+      data += await self.session.read_file(part)
+    return data
+
+  async def view_image(
+      self, path: str, page: int = 1, region: Any = None
+  ) -> str:
+    """Opens an image or a PDF page for the model to see.
+
+    The picture follows this turn's tool results in a user message, since a
+    tool result carries text only.
+
+    Args:
+      path: Image or PDF file in the task container.
+      page: Page of a PDF or multi-page image, from 1.
+      region: `[left, top, right, bottom]` fractions to zoom into.
+
+    Returns:
+      A line saying what will be shown, or an error message.
+    """
+    if VIEW_TOOL not in self.tools:
+      return "error: images cannot be viewed here"
+    if len(self.pending_images) >= MAX_IMAGES:
+      return f"error: view at most {MAX_IMAGES} images at a time"
+    full, page = self.path(path), int(page or 1)
+    box = parse_region(region)
+    label = f"{path}, page {page}" if page > 1 else path
+    if full.lower().endswith(".pdf"):
+      label = f"{path}, page {page}"
+      out = f"{OUTPUT_DIR}/view.png"
+      result = await self.session.exec(
+          f"mkdir -p {OUTPUT_DIR} && rm -f {out} && cd /tmp && python3 -c"
+          f" {shlex.quote(PDF_RENDER)} {shlex.quote(full)} {page} {out}"
+          f" {IMAGE_MAX_SIDE} {' '.join(str(v) for v in box)}",
+          120,
+      )
+      said = (result.get("output") or "").strip()
+      if result.get("exit_code") != 0:
+        return f"error: could not render the page: {said[-600:]}"
+      data, page = await self.read_bytes(out), 1
+      if "WHOLE" not in said:  # already cut to the region
+        box = [0.0, 0.0, 1.0, 1.0]
+    else:
+      data = await self.read_bytes(full)
+    try:
+      url, note = await asyncio.to_thread(encode_image, data, page, box)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      return f"error: cannot view {path}: {str(exc)[:300]}"
+    if region:
+      label += f", region {parse_region(region)}"
+    self.pending_images.append((f"{label} ({note})", url))
+    return f"{label}: the image follows these tool results ({note})"
+
+  async def write_file(
+      self, path: str, content: str, append: bool = False
+  ) -> str:
+    """Writes or appends `content` to `path` in the task container.
+
+    Args:
+      path: Destination file path inside the task container.
+      content: Text content to write.
+      append: Whether to append to the file instead of overwriting.
+
+    Returns:
+      Confirmation string with the resulting file size in bytes.
+    """
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix in {".xlsx", ".pdf", ".docx", ".zip", ".pptx"}:
+      return (
+          f"error: {suffix} is a binary package; create and validate it with"
+          " bash and an appropriate tool such as Python/openpyxl or zip"
+      )
+    if not content.strip():
+      return "error: refusing to create an empty file; write substantive content"
+    if UNRESOLVED_PLACEHOLDER.fullmatch(content):
+      return (
+          "error: this is an unresolved placeholder; use the actual value from"
+          " the task files or tool results"
+      )
+    mcp_names = {tool.get("name", "").casefold() for _, tool in self.mcp.values()}
+    if content.strip().casefold() in mcp_names:
+      return (
+          "error: this is the MCP tool name, not its returned value; use the"
+          " exact value from the tool result"
+      )
+    size = await self.session.write_file(
+        self.path(path), content, append=bool(append)
+    )
+    return f"{path} now holds {size} bytes"
+
+  async def edit_file(
+      self, path: str, old_text: str, new_text: str, replace_all: bool = False
+  ) -> str:
+    """Replaces `old_text` with `new_text` in `path` inside the task container.
+
+    Args:
+      path: Target file path inside the task container.
+      old_text: Substring to search for.
+      new_text: Replacement string.
+      replace_all: Whether to replace all occurrences instead of requiring one.
+
+    Returns:
+      Confirmation string or an error message if `old_text` is missing or
+      ambiguous.
+    """
+    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    count = text.count(old_text) if old_text else 0
+    if count == 0:
+      return f"error: old_text was not found in {path}"
+    if count > 1 and not replace_all:
+      return (
+          f"error: old_text occurs {count} times in {path}; add context to make"
+          " it unique, or set replace_all"
+      )
+    await self.session.write_file(
+        self.path(path),
+        text.replace(old_text, new_text, -1 if replace_all else 1),
+    )
+    return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+  async def connect_mcp(self) -> str:
+    """Connects to the task's MCP servers and registers their tools.
+
+    Exposes a small set of MCP tools directly as OpenAI functions; for larger
+    tool sets, lists their names in the system prompt and exposes `mcp_find`
+    and `mcp_call`.
+
+    Returns:
+      The system-prompt section describing the available MCP tools.
+    """
+    for spec in self.session.mcp_servers:
+      server = MCPServer(self.session, spec)
+      try:
+        await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+        continue
+      for t in server.tools:
+        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        self.mcp[unique_name(name, self.mcp)] = (server, t)
+      await self.session.log(
+          f"MCP server {server.name}: {len(server.tools)} tools"
+      )
+    if not self.mcp:
+      return ""
+    functions = [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": (t.get("description") or t["name"])[:1024],
+                "parameters": (
+                    {
+                        k: v
+                        for k, v in (t.get("inputSchema") or {}).items()
+                        if k != "$schema"
+                    }
+                    or {"type": "object", "properties": {}}
+                ),
+            },
+        }
+        for name, (_, t) in self.mcp.items()
+    ]
+    if (
+        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
+        and len(self.tools) + len(functions) <= MAX_TOOLS
+    ):
+      self.tools += functions
+      return MCP_DIRECT
+    self.tools += MCP_TOOLS
+    servers: dict[str, list[str]] = {}
+    for name, (server, _) in self.mcp.items():
+      servers.setdefault(server.name, []).append(name)
+    return MCP_CATALOG.format(
+        catalog="\n".join(
+            f"{s}: {', '.join(names)}" for s, names in servers.items()
+        )
+    )
+
+  def find_mcp(self, query: str) -> str:
+    """Finds MCP tools matching `query` and formats their schemas.
+
+    Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
+    (always at least one, without truncating any individual schema).
+
+    Args:
+      query: Tool name or search keywords.
+
+    Returns:
+      Formatted descriptions and JSON parameter schemas of matching tools.
+    """
+    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
+
+    def score(item):
+      name, (_, t) = item
+      text = f"{name} {t.get('description') or ''}".lower()
+      return (
+          (query == name) * 100
+          + sum(w in name.lower() for w in words) * 3
+          + sum(w in text for w in words)
+      )
+
+    best = [
+        item
+        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
+        if score(item) > 0
+    ]
+    if not best:
+      return (
+          f"no tool matches {query!r}; the names are listed in the system"
+          " prompt"
+      )
+    found = [
+        f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+        f" {json.dumps(t.get('inputSchema') or {})}"
+        for name, (_, t) in best
+    ]
+    while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+      found.pop()
+    return "\n\n".join(found)

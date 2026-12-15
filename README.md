@@ -153,3 +153,27 @@ Before the first model call `intake.py` writes a text copy of every document und
 ## Deliverable checks
 
 Before the work is accepted `checks.py` opens every file the task created or changed and reports unreadable or empty files, leftover placeholders, spreadsheet error values and out-of-date copies inside a zip. Faults go back to the model up to `CODE_CHECK_ROUNDS` times (default 2; 0 turns it off). Skipped for tasks with application (MCP) servers. No unit or CAD checks yet.
+
+## Code layout
+
+`serve.py` is the entry point (`solve`). The work is split into plain Python
+modules, with no framework. `Agent` in `harness.py` is built from one mixin per
+concern, so the code reads `self` as before:
+
+| Module | What it holds |
+| --- | --- |
+| `config.py` | settings read from the environment, regular expressions, prompts |
+| `harness.py` | `Agent`: setup and the phase loop in `run()` |
+| `core/gateway.py` | model calls: streaming, retries, fixes for endpoint refusals |
+| `core/context.py` | prompt size, compaction, images, output guard |
+| `core/tools.py` | the model's tools and the task's MCP servers |
+| `core/budget.py` | early-draft reminder and the closing summary |
+| `core/util.py` | pure helpers |
+| `stages/intake.py` | workspace scan, unread-document tracking |
+| `stages/ledger.py` | requirement ledger and its source check |
+| `stages/quality.py` | gates on the final answer (missing outputs, code checks) |
+| `stages/review.py` | the independent reviewer |
+
+Each stage has an environment switch for ablations (all default to on):
+`INTAKE=0`, `UNREAD_ROUNDS=0`, `LEDGER=0`, `ANNOUNCE_ROUNDS=0`, `OUTPUT_CHECK=0`,
+`CODE_CHECK_ROUNDS=0`, `CHECK_ROUNDS=0` (reviewer), `DRAFT_AFTER_CALLS=0`.
