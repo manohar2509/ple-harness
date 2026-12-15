@@ -410,6 +410,9 @@ PREFLIGHT_NAMED = os.environ.get("PREFLIGHT_NAMED", "1") != "0"
 # an empty reply cut off at the output limit (all of it went to thinking) is
 # followed by a call at this lower effort ("": the same effort again)
 LENGTH_EFFORT = os.environ.get("LENGTH_EFFORT", "low")
+# read_file takes start_line and end_line to read part of a long file (0: whole
+# files only)
+READ_SLICES = os.environ.get("READ_SLICES", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

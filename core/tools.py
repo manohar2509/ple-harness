@@ -24,7 +24,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from core.util import encode_image, parse_region, unique_name
 
@@ -74,9 +74,20 @@ TOOLS = [
     ),
     tool(
         "read_file",
-        "Read a text file from the task container.",
+        "Read a text file from the task container; for a long file give"
+        " start_line and end_line to read part of it."
+        if READ_SLICES
+        else "Read a text file from the task container.",
         ["path"],
         path={"type": "string"},
+        **(
+            {
+                "start_line": {"type": "integer", "description": "first line, from 1"},
+                "end_line": {"type": "integer", "description": "last line, included"},
+            }
+            if READ_SLICES
+            else {}
+        ),
     ),
     tool(
         "write_file",
@@ -315,11 +326,15 @@ class Tools:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
-  async def read_file(self, path: str) -> str:
+  async def read_file(
+      self, path: str, start_line: int | None = None, end_line: int | None = None
+  ) -> str:
     """Reads a UTF-8 text file from `path` in the task container.
 
     Args:
       path: File path inside the task container.
+      start_line: First line to return, counted from 1 (with `end_line`).
+      end_line: Last line to return.
 
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
@@ -334,7 +349,15 @@ class Tools:
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    text = data.decode("utf-8", "replace")
+    if READ_SLICES and (start_line or end_line):
+      lines = text.splitlines()
+      first = max(1, int(start_line or 1))
+      last = min(len(lines), int(end_line or len(lines)))
+      if first > len(lines):
+        return f"error: {path} has only {len(lines)} lines"
+      return f"[lines {first}-{last} of {len(lines)}]\n" + "\n".join(lines[first - 1:last])
+    return text or "(empty file)"
 
   async def read_bytes(self, path: str) -> bytes:
     """Reads a file of up to `MAX_VIEW_BYTES`, in parts past the 10 MB limit."""
