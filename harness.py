@@ -22,6 +22,7 @@ import os
 import taskbridge
 from typing import Any
 from config import TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from core.actions import Actions
 from core.budget import Budget
 from core.context import Context
 from core.gateway import CutOff, Gateway, OutOfTime, recover_text_tool_call
@@ -34,7 +35,7 @@ from stages.quality import Quality
 from stages.review import Review
 
 
-class Agent(Gateway, Context, Tools, Budget, Telemetry, Intake, Ledger, Quality, Review):
+class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger, Quality, Review):
   """Manages the conversation, tool execution, and context compaction loop."""
 
   def __init__(self, session: taskbridge.Session):
@@ -77,6 +78,7 @@ class Agent(Gateway, Context, Tools, Budget, Telemetry, Intake, Ledger, Quality,
     self.unread_rounds = 0
     self.code_check_rounds = 0
     self.outputs_checked = False
+    self.actions: dict[str, dict[str, Any]] = {}  # MCP calls by their key
     self.calls_made = 0  # model calls logged so far
     self.sending_effort: dict[str, str] = {}  # effort of the call in flight
     self.repairing = False  # a reviewer's findings are being repaired

@@ -1,0 +1,115 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""A record of the task's MCP calls, so a call is not run twice by accident."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+import taskbridge
+from config import ACTION_LOG, ACTION_LOG_PATH
+from core import errors
+from core.util import clip
+
+# a tool whose name starts with one of these only reads
+READ_WORDS = frozenset({
+    "get", "list", "search", "find", "read", "query", "describe", "show",
+    "fetch", "check", "view", "lookup", "count", "status", "preview", "browse",
+    "inspect", "calculate", "compute", "validate", "verify", "export",
+})
+
+
+def is_read_only(tool: dict[str, Any]) -> bool:
+  """Whether an MCP tool only reads, by its annotations or else its name."""
+  hint = (tool.get("annotations") or {}).get("readOnlyHint")
+  if isinstance(hint, bool):
+    return hint
+  words = re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", tool.get("name", ""))
+  return bool(words) and words[0].lower() in READ_WORDS
+
+
+class Actions:
+  """Keeps the log of MCP calls and answers an accidental repeat."""
+
+  async def run_mcp(self, name: str, tool: dict[str, Any], server: Any, args: dict[str, Any]) -> str:
+    """Calls an MCP tool; an identical repeat of a call that went through waits.
+
+    A call that changes something is recorded with its outcome. When the model
+    sends the same call again after it succeeded, or after it timed out and may
+    have run, the first repeat is not run: the model gets the earlier result
+    (or a warning) and may repeat the call on purpose. Reads always run.
+
+    Args:
+      name: The tool's name as the model knows it.
+      tool: The MCP tool description.
+      server: The `MCPServer` that has it.
+      args: The call's arguments.
+
+    Returns:
+      The tool's text, or the answer for a repeated call.
+    """
+    if not ACTION_LOG or is_read_only(tool):
+      return await server.call(tool["name"], args)
+    key = hashlib.sha1(
+        json.dumps([name, args], sort_keys=True, default=str).encode()
+    ).hexdigest()[:16]
+    last = self.actions.get(key)
+    if last and last["status"] in ("ok", "unknown") and not last["warned"]:
+      last["warned"] = True
+      if last["status"] == "ok":
+        return (
+            f"already done at turn {last['turn']}: the identical call to"
+            f" {name} went through and was not run again. Its result was:\n"
+            f"{last['result']}\nIf you need it repeated on purpose, call it"
+            " again with the same arguments."
+        )
+      return (
+          f"not run: the identical call to {name} at turn {last['turn']} timed"
+          " out and may have run. Look at its effect with a read-only tool"
+          " first; if it did not run, call it again to repeat it."
+      )
+    try:
+      result = await server.call(tool["name"], args)
+    except (taskbridge.TaskError, RuntimeError) as exc:
+      kind = errors.classify(str(exc))
+      await self.note_action(key, name, args, "unknown" if kind == "unknown outcome" else "error", str(exc))
+      raise
+    if result.startswith("error: "):
+      kind = errors.classify(result)
+      status = "unknown" if kind == "unknown outcome" else "error"
+    else:
+      status = "ok"
+    await self.note_action(key, name, args, status, result)
+    return result
+
+  async def note_action(self, key: str, name: str, args: dict[str, Any], status: str, result: str) -> None:
+    """Records a call in memory and in the log file in the task container."""
+    entry = {
+        "turn": self.calls_made,
+        "tool": name,
+        "key": key,
+        "status": status,
+        "result": clip(result, 600),
+        "warned": False,
+    }
+    self.actions[key] = entry
+    line = json.dumps({**{k: v for k, v in entry.items() if k != "warned"},
+                       "args": clip(json.dumps(args, default=str), 300)})
+    try:
+      await self.session.write_file(ACTION_LOG_PATH, line + "\n", append=True)
+    except taskbridge.TaskError:
+      pass

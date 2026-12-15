@@ -229,7 +229,7 @@ class Tools:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return await self.guard(await server.call(t["name"], args))
+        return await self.guard(await self.run_mcp(name, t, server, args))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if self.reserve is not None:
