@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import START_MARK
+from config import OUTPUT_MUST_BE_NEW, START_MARK
 from core.util import named_outputs
 
 
@@ -34,9 +34,14 @@ class Quality:
     if not paths:
       return []
     root = shlex.quote(self.session.workdir)
-    checks = "; ".join(
+    mark = shlex.quote(START_MARK)
+    # a same-named file elsewhere counts only if it was written during the task,
+    # so a template that shipped with the task does not hide a missing file
+    newer = f'N=; [ -e {mark} ] && N="-newer {START_MARK}"; ' if OUTPUT_MUST_BE_NEW else ""
+    checks = newer + "; ".join(
         f"[ -e {shlex.quote(p)} ] || [ -n \"$(find {root} -type f -name"
-        f" {shlex.quote(posixpath.basename(p))} -print -quit 2>/dev/null)\" ]"
+        f" {shlex.quote(posixpath.basename(p))}{' $N' if OUTPUT_MUST_BE_NEW else ''}"
+        f" -print -quit 2>/dev/null)\" ]"
         f" || echo {shlex.quote(p)}"
         for p in paths
     )

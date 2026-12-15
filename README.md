@@ -175,7 +175,7 @@ concern, so the code reads `self` as before:
 | `stages/review.py` | the independent reviewer |
 
 Each stage has an environment switch for ablations (all default to on):
-`INTAKE=0`, `UNREAD_ROUNDS=0`, `LEDGER=0`, `ANNOUNCE_ROUNDS=0`, `OUTPUT_CHECK=0`,
+`INTAKE=0`, `UNREAD_ROUNDS=0`, `LEDGER=0`, `ANNOUNCE_ROUNDS=0`, `OUTPUT_CHECK=0`, `OUTPUT_MUST_BE_NEW=0` (a same-named file elsewhere then counts even if it shipped with the task),
 `CODE_CHECK_ROUNDS=0`, `CHECK_ROUNDS=0` (reviewer), `DRAFT_AFTER_CALLS=0`.
 `SIDE_EFFORT` (default `low`) sets the reasoning effort of the closing summary and the compaction notes; empty keeps the worker's effort. It only changes an effort the worker already sends.
 For Claude models the cache mark goes on the last text part of the system prompt and newest message, never on an image part. If an endpoint refuses `cache_control`, marking stops for the rest of the run.

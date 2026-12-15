@@ -294,6 +294,9 @@ SIDE_EFFORT = os.environ.get("SIDE_EFFORT", "low")
 ANNOUNCE_ROUNDS = int(os.environ.get("ANNOUNCE_ROUNDS", "2"))
 # whether to point out files the instruction names that do not exist (0: never)
 OUTPUT_CHECK = os.environ.get("OUTPUT_CHECK", "1") != "0"
+# whether a same-named file elsewhere counts as the deliverable only when it was
+# written during the task (0: any file with that name counts)
+OUTPUT_MUST_BE_NEW = os.environ.get("OUTPUT_MUST_BE_NEW", "1") != "0"
 UNREAD_CHARS = int(os.environ.get("UNREAD_CHARS", "5000"))
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
