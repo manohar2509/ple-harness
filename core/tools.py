@@ -24,7 +24,8 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, REVIEW_TOOLS, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from core import errors
 from core.util import encode_image, parse_region, unique_name
 
 
@@ -196,6 +197,19 @@ class Tools:
   """The tools the model calls, and the task's MCP servers."""
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    """Runs a tool call and classifies a failure (`TOOL_ERROR_CLASSES`).
+
+    Args:
+      name: Tool function name.
+      args: Parsed tool arguments dictionary.
+
+    Returns:
+      The tool output, with `error[class]: ...` for a failure.
+    """
+    result = await self.dispatch_tool(name, args)
+    return errors.tag(result) if TOOL_ERROR_CLASSES else result
+
+  async def dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
     Args:
@@ -286,7 +300,16 @@ class Tools:
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
-    note = " (timed out)" if result.get("timed_out") else ""
+    note = (
+        (
+            " (timed out; it may have partly run: look at its effect before"
+            " repeating it)"
+            if TOOL_ERROR_CLASSES
+            else " (timed out)"
+        )
+        if result.get("timed_out")
+        else ""
+    )
     return (
         "exit code"
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"

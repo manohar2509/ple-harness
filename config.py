@@ -336,9 +336,7 @@ container, so they are real files of that format.
 - Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
   report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
   complete or the task deadline is reached.
-- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
-  or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+{tool_errors}- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool. That answer is graded together with your files, so write it \
 for the person who asked: first the direct answer to each question they asked, then the key figures with the document \
@@ -349,6 +347,17 @@ checking."""
 # read the file cannot calculate (0: leave this out of the prompt)
 # one log line per model call and per tool call (0: none)
 TURN_LOG = os.environ.get("TURN_LOG", "1") != "0"
+# tell the model which tool errors to retry, which to look into first
+TOOL_ERROR_CLASSES = os.environ.get("TOOL_ERROR_CLASSES", "1") != "0"
+TOOL_ERRORS_PLAIN = """- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
+  or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
+"""
+TOOL_ERRORS_CLASSED = """- A tool error starts with `error`. `error[permanent]`: the call was refused or is wrong and the operation did not \
+  happen; correct the input and try again. `error[transient]`: a temporary failure; repeat it once if the call only \
+  reads. `error[unknown outcome]`, or a command that timed out: the operation may have run, so look at its effect \
+  first and do not repeat a send, create or delete that may have gone through. Never claim a rejected or failed \
+  file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
+"""
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
