@@ -312,6 +312,7 @@ LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
 
 TERMS_NO_HEADINGS = os.environ.get("TERMS_NO_HEADINGS", "1") != "0"
+READ_CLIPPED = os.environ.get("READ_CLIPPED", "1") != "0"
 RECEIPTS = os.environ.get("READ_RECEIPTS", "1") != "0"
 CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
 
@@ -390,14 +391,19 @@ class Intake:
     if strict and name == "read_file" and re.search(r"is a binary file|is an image \(", result[:200]):
       return  # a notice that the file is binary shows nothing of it
     span = re.match(r"\[lines (\d+)-(\d+) of (\d+)\]", result) if name == "read_file" else None
+    clipped = re.search(r"\[clipped: (\d+) of (\d+) characters shown", result) if READ_CLIPPED else None
+    shown = int(clipped.group(1)) / max(int(clipped.group(2)), 1) if clipped else 1.0
     for doc in self.matches(arguments):
       if span:
-        # a slice counts once the slices read cover half the file
+        # a slice counts once the slices read cover half the file; a slice the
+        # output guard clipped counts only for the share of it that was shown
         first, last, total = (int(g) for g in span.groups())
         done = self.covered.setdefault(doc["path"], set())
-        done.update(range(first, last + 1))
+        done.update(range(first, first + int((last - first + 1) * shown)))
         if total > 80 and len(done) * 2 < total:
           continue
+      elif shown < 0.5:
+        continue  # most of what the call read was clipped away
       self.opened.add(doc["path"])
 
   def matches(self, arguments: str) -> list[dict]:

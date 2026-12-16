@@ -1064,3 +1064,17 @@ setg("CLIP_MARK", False)
 o = rs(big); txt = asyncio.run(o.call("get", {}))
 check("CLIP_MARK=0: the old slices", len(txt) < 80000)
 setg("CLIP_MARK", True)
+
+# --- small group D: a read the guard clipped is not credited for the hidden lines
+it = mk_intake(["a/spec.txt"])
+it.saw(json.dumps({"path": "a/spec.txt"}), "read_file", "text\n[clipped: 30000 of 400000 characters shown; full output saved to /tmp/ple_out/1.txt; search it", True)
+check("clipped read: a whole read with most of it clipped is not a read", it.opened == set())
+it.saw(json.dumps({"path": "a/spec.txt"}), "read_file", "text\n[clipped: 300000 of 400000 characters shown; full output saved to /tmp/ple_out/1.txt; search it", True)
+check("clipped read: three quarters shown counts", it.opened == {"a/spec.txt"})
+it = mk_intake(["a/spec.txt"])
+it.saw(json.dumps({"path": "a/spec.txt", "start_line": 1, "end_line": 400}), "read_file", "[lines 1-400 of 400]\nx\n[clipped: 30000 of 300000 characters shown; full output saved to /tmp/ple_out/1.txt; s", True)
+check("clipped read: a slice header cannot claim the hidden lines", it.opened == set(), str(it.covered))
+_in.READ_CLIPPED = False
+it.saw(json.dumps({"path": "a/spec.txt", "start_line": 1, "end_line": 400}), "read_file", "[lines 1-400 of 400]\nx\n[clipped: 30000 of 300000 characters shown; full output saved to /tmp/ple_out/1.txt; s", True)
+check("READ_CLIPPED=0: the header counts", it.opened == {"a/spec.txt"})
+_in.READ_CLIPPED = True
