@@ -16,12 +16,13 @@
 
 from __future__ import annotations
 
+import checks
 import intake
 import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import EMPTY_GATES, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions
 from core.budget import Budget
 from core.context import Context
@@ -101,6 +102,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         await self.session.exec(
             f"mkdir -p /tmp/ple_work && touch {START_MARK}", 30
         )
+        if START_MANIFEST_ON:
+          await self.session.exec(checks.manifest_command(self.session.workdir), 120)
       except taskbridge.TaskError:
         pass
     budget = left = self.session.time_left()

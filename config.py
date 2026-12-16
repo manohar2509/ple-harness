@@ -418,6 +418,9 @@ READ_SLICES = os.environ.get("READ_SLICES", "1") != "0"
 # effort until the model writes something (0: the old exit)
 EMPTY_GATES = os.environ.get("EMPTY_GATES", "1") != "0"
 LENGTH_PERSIST = EMPTY_GATES
+# the workspace is recorded (size, sha256) at the start, so a starter stub or a
+# file moved in with an old time is told from one the task wrote
+START_MANIFEST_ON = os.environ.get("START_MANIFEST", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

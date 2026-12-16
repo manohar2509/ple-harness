@@ -11,14 +11,67 @@ import shlex
 
 REPORT_PATH = "/tmp/ple_work/checks.json"
 NO_FILES = "no file was created or changed in the workspace"
+START_MANIFEST = "/tmp/ple_work/start_manifest.json"
 
-# argv: the workspace, the marker file whose time the task started at, then the
-# files the instruction names (an empty one is a fault even if never touched)
+# Run once at the start: the size and sha256 of every workspace file as the task
+# shipped it, so that a file that is copied or moved into place with its old time,
+# or left as the starter stub, is still told apart from one that was written.
+# argv: the workspace, the output path
+MANIFEST_SCRIPT = r'''
+import hashlib, json, os, sys
+root, out = sys.argv[1:3]
+files, total, complete = {}, 0, True
+for folder, dirs, names in os.walk(root):
+    dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv"}]
+    for n in names:
+        p = os.path.join(folder, n)
+        if os.path.islink(p) or not os.path.isfile(p):
+            continue
+        size = os.path.getsize(p)
+        if size > 20_000_000 or len(files) >= 5000 or total + size > 400_000_000:
+            complete = False
+            continue
+        total += size
+        with open(p, "rb") as f:
+            files[os.path.relpath(p, root)] = [size, hashlib.sha256(f.read()).hexdigest()]
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "w") as f:
+    json.dump({"complete": complete, "files": files}, f)
+'''
+
+
+def manifest_command(workdir: str) -> str:
+  """Returns the shell command that records the workspace at the start."""
+  return (
+      f"python3 - {shlex.quote(workdir)} {START_MANIFEST} <<'PLE_MANIFEST'\n"
+      f"{MANIFEST_SCRIPT}\nPLE_MANIFEST"
+  )
+
+# argv: the workspace, the marker file whose time the task started at, the start
+# manifest, then the files the instruction names (an empty one is a fault even if never touched)
 SCRIPT = r'''
 import csv, hashlib, io, json, os, re, sys, zipfile
 
-root, mark, named = sys.argv[1], sys.argv[2], sys.argv[3:]
+root, mark, manifest_path, named = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 since = os.path.getmtime(mark)
+try:
+    start = json.load(open(manifest_path))
+except (OSError, ValueError):
+    start = None
+start_files = start["files"] if start else {}
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+def moved_in(path):
+    # an old time but not the file the task shipped with: copied or moved here
+    if not start or os.path.getsize(path) > 20_000_000:
+        return False
+    was = start_files.get(os.path.relpath(path, root))
+    if was is None:
+        return start["complete"]
+    return was[0] != os.path.getsize(path) or was[1] != digest(path)
 PLACEHOLDER = re.compile(
     r"\bTODO\b|\bTBD\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
     r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
@@ -85,20 +138,26 @@ for folder, dirs, files in os.walk(root):
         if os.path.islink(path):
             if os.lstat(path).st_mtime > since:
                 report(path, "is a link, not a regular file")
-        elif os.path.getmtime(path) > since:
+        elif os.path.getmtime(path) > since or moved_in(path):
             changed.append(path)
 
+untouched = []
 for rel in named:
     path = os.path.join(root, rel)
-    if os.path.isfile(path) and not os.path.islink(path) and path not in changed \
-            and os.path.getsize(path) == 0:
-        report(path, "the file is empty; the task names it as a deliverable")
+    if os.path.isfile(path) and not os.path.islink(path) and path not in changed:
+        untouched.append(path)
+        was = start_files.get(os.path.relpath(path, root))
+        if os.path.getsize(path) == 0:
+            report(path, "the file is empty; the task names it as a deliverable")
+        elif was and was[1] == digest(path):
+            report(path, "is identical to the starter file the task shipped with; the task names it as a"
+                   " deliverable, so write the real content (or leave it if it truly needs no change)")
 
 by_name = {}
 for path in changed:
     by_name.setdefault(os.path.basename(path), []).append(path)
 named_first = lambda p: (0 if any(p.endswith("/" + n) or os.path.basename(p) == os.path.basename(n) for n in named) else 1, p)
-for path in sorted(changed, key=named_first)[:100]:
+for path in sorted(changed + [p for p in untouched if os.path.getsize(p)], key=named_first)[:100]:
     if os.path.getsize(path) > 50_000_000:
         continue
     with open(path, "rb") as f:
@@ -139,7 +198,8 @@ def named_files(instruction: str) -> list[str]:
 def command(workdir: str, mark: str, instruction: str = "") -> str:
   """Returns the shell command that runs the checks in the task container."""
   args = " ".join(
-      shlex.quote(a) for a in [workdir, mark, *named_files(instruction)]
+      shlex.quote(a)
+      for a in [workdir, mark, START_MANIFEST, *named_files(instruction)]
   )
   return f"python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
 
