@@ -16,15 +16,32 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any
-from config import TURN_LOG
+from config import EVENTS, EVENTS_PATH, TURN_LOG
 from core.util import usage_counts
 
 
 class Telemetry:
   """Logs what each model call and tool call cost, for measuring changes."""
+
+  def event(self, kind: str, **fields: Any) -> None:
+    """Queues one structured event (a model call, a failed attempt, a tool run)."""
+    if not EVENTS:
+      return
+    self.events.append(json.dumps({"t": round(time.time(), 2), "kind": kind, "who": "checker" if self.reserve is not None else "worker", **fields}, default=str))
+
+  async def flush_events(self, force: bool = False) -> None:
+    """Appends the queued events to the event file in the task container."""
+    if not EVENTS or not self.events or (not force and len(self.events) < 25):
+      return
+    lines, self.events = "\n".join(self.events) + "\n", []
+    try:
+      await self.session.write_file(EVENTS_PATH, lines, append=True)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass  # the log is not worth failing a task for
 
   async def log_call(self, reply: Any, seconds: float, side: bool) -> None:
     """Logs the tokens, cache use, effort and time of one model call.
@@ -41,6 +58,9 @@ class Telemetry:
     prompt, cached, written, out = usage_counts(usage)
     who = "notes" if side else ("checker" if self.reserve is not None else "worker")
     effort = self.sending_effort.get("reasoning_effort", "-")
+    self.event("model_call", n=self.calls_made, side=side, prompt=prompt if usage else None, cached=cached if usage else None,
+               cache_written=written if usage else None, out=out if usage else None, effort=effort, finish=reply.finish,
+               seconds=round(seconds, 2), usage_reported=usage is not None, tool_calls=len(reply.calls))
     share = f" ({100 * cached // prompt}%)" if prompt else ""
     await self.session.log(
         f"call {self.calls_made} {who}: prompt {prompt}, cached {cached}{share}"
@@ -52,6 +72,18 @@ class Telemetry:
     """Runs a tool and logs how long it took and whether it failed."""
     start = time.monotonic()
     result = await self.run_tool(name, args)
+    seconds = round(time.monotonic() - start, 2)
+    state_for_event = "ok"
+    if str(result).startswith("error"):
+      state_for_event = "error"
+    else:
+      match = re.match(r"exit code (\d+)", str(result))
+      if match and match.group(1) != "0":
+        state_for_event = f"exit {match.group(1)}"
+      elif "(timed out" in str(result)[:80]:
+        state_for_event = "timed out"
+    self.event("tool", name=name, seconds=seconds, state=state_for_event, chars=len(str(result)))
+    await self.flush_events()
     if TURN_LOG:
       state = "error" if result.startswith("error") else "ok"
       match = re.match(r"exit code (\d+)", result)

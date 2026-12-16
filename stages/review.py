@@ -160,6 +160,7 @@ class Review:
     Returns:
       `text`, or the answer from before the review if its repair was undone.
     """
+    await self.flush_events(True)
     if reviewing:
       return text
     if self.repairing and (EXIT_CHECK or normal):
@@ -172,6 +173,7 @@ class Review:
       await self.final_verification()
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
+    await self.flush_events(True)
     return text
 
   async def consider_incumbent(self, answer: str) -> None:

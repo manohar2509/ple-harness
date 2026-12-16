@@ -1248,3 +1248,23 @@ setg("SEVERITY_LEVELS", False)
 out, back = rb(["style: odd spacing", "style: long line", "style: tab"], ["style: odd spacing", "style: long line", "x.csv: value 3 differs from the source"])
 check("SEVERITY_LEVELS=0: the same count with a heavier fault is kept", out == "NEW" and not back)
 setg("SEVERITY_LEVELS", True)
+
+# --- structured events
+setg("EVENTS", True); setg("CHECK_ROUNDS", 0)
+ev_path = serve.EVENTS_PATH
+if os.path.exists(ev_path): os.remove(ev_path)
+s = Session("go")
+a, out = run(s, [fail(429, "slow down"), call("bash", command="exit 2"), say("Done.")])
+evs = [json.loads(l) for l in open(ev_path)] if os.path.exists(ev_path) else []
+kinds = [e["kind"] for e in evs]
+check("events: a failed attempt, a model call and a tool run are all recorded", "model_error" in kinds and "model_call" in kinds and "tool" in kinds, str(kinds))
+tool = [e for e in evs if e["kind"] == "tool"][0]
+check("events: the tool's non-zero exit is its state", tool["state"] == "exit 2" and tool["name"] == "bash", str(tool))
+err = [e for e in evs if e["kind"] == "model_error"][0]
+check("events: the retry says its wait and its error", err["wait"] > 0 and "slow down" in err["error"], str(err))
+call_ev = [e for e in evs if e["kind"] == "model_call"][0]
+check("events: a call without reported usage says so, with no invented counts", call_ev["usage_reported"] is False and call_ev["prompt"] is None, str(call_ev))
+os.remove(ev_path); setg("EVENTS", False)
+s = Session("go"); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
+check("EVENTS=0: nothing is written", not os.path.exists(ev_path))
+setg("EVENTS", True)

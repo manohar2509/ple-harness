@@ -648,6 +648,10 @@ NESTED_VALIDATE = os.environ.get("NESTED_VALIDATE", "1") != "0"
 SEVERITY_LEVELS = os.environ.get("SEVERITY_LEVELS", "1") != "0"
 SEV3 = re.compile(r"empty|missing|no body|corrupt|cannot|could not|unreadable|not a valid|invalid|no file was created|not a readable", re.I)
 SEV2 = re.compile(r"error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|formula without|differs from", re.I)
+# a structured event for each model call, failed attempt and tool run, written as
+# lines of JSON in the task container (not carried between tasks; 0: off)
+EVENTS = os.environ.get("EVENTS", "1") != "0"
+EVENTS_PATH = "/tmp/ple_work/events.jsonl"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

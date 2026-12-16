@@ -236,6 +236,14 @@ def recover_text_tool_call(reply: Reply, allowed: set[str], vet: Any = None) -> 
   return True
 
 
+def asked_for(failure: Any) -> Any:
+  """The Retry-After the server sent with a failure, or None."""
+  try:
+    return retry_after(failure)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return None
+
+
 class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
   """Raised when retrying a failed model call would exceed the time budget."""
 
@@ -426,6 +434,7 @@ class Gateway:
       await self.session.log(
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
+      self.event("model_error", error=str(failure)[:200], error_type=type(failure).__name__, retry_after=asked_for(failure), wait=wait, attempt=tries)
       await asyncio.sleep(wait)
 
   async def shrink_request(self) -> bool:

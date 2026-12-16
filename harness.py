@@ -78,6 +78,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.tool_calls_run = 0
     self.unchecked: list[str] = []  # what the code checks did not look at
     self.mcp_note = ""
+    self.events: list[str] = []  # structured events not yet written
     self.ledger_fresh_done = False
     self.incumbent: dict | None = None  # the last passing files and their answer
     self.tools_ok = 0  # the calls that did not fail
