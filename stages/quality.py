@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
+from config import OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
 from core.util import named_outputs
 
 
@@ -44,10 +44,12 @@ class Quality:
     # so a template that shipped with the task does not hide a missing file
     newer = f'N=; [ -e {mark} ] && N="-newer {START_MARK}"; ' if OUTPUT_MUST_BE_NEW else ""
     checks = newer + "; ".join(
-        f"[ -e {shlex.quote(p)} ] || [ -n \"$(find {root} -type f -name"
+        (f"[ -f {shlex.quote(p)} ] || echo {shlex.quote(p)}"
+         if OUTPUT_EXACT and "/" in p.strip("/") else
+         f"[ -e {shlex.quote(p)} ] || [ -n \"$(find {root} -type f -name"
         f" {shlex.quote(posixpath.basename(p))}{' $N' if OUTPUT_MUST_BE_NEW else ''}"
         f" -print -quit 2>/dev/null)\" ]"
-        f" || echo {shlex.quote(p)}"
+        f" || echo {shlex.quote(p)}")
         for p in paths
     )
     try:

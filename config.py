@@ -535,6 +535,13 @@ REVIEW_WRITES = re.compile(
 # title, says how many tools match, pages, lists by server for an empty query, and
 # pages a schema too large for one answer (0: the old keyword search)
 FIND_V2 = os.environ.get("FIND_V2", "1") != "0"
+# a file named with a folder must be a regular file at that path (a same-named file
+# in another folder does not stand for it); "optionally" only frees the file in
+# its own clause; a requirement marked met with no source and no value stays open
+# (each: 0 for the old behaviour)
+OUTPUT_EXACT = os.environ.get("OUTPUT_EXACT", "1") != "0"
+OUTPUT_CLAUSES = os.environ.get("OUTPUT_CLAUSES", "1") != "0"
+LEDGER_EVIDENCE = os.environ.get("LEDGER_EVIDENCE", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

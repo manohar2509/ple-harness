@@ -936,3 +936,26 @@ setg("FIND_V2", False)
 a = mcp_catalog(); r = asyncio.run(a.dispatch_tool("mcp_find", {"query": "crimson"}))
 check("FIND_V2=0: the old keyword search", "no tool matches" in r, r[:80])
 setg("FIND_V2", True)
+
+# --- review 3, item 3: exact output identity
+from core.util import named_outputs as _no
+check("optionally frees only its own clause", _no("Write output/a.csv, optionally output/b.csv.") == ["output/a.csv"], str(_no("Write output/a.csv, optionally output/b.csv.")))
+check("one optional file in a sentence of two keeps the other required", _no("Write output/report.md and also optionally output/notes.md.") == ["output/report.md"], str(_no("Write output/report.md and also optionally output/notes.md.")))
+check("a wholly optional sentence is still optional", _no("Optionally write output/x.csv.") == [], str(_no("Optionally write output/x.csv.")))
+s = Session("Write `output/report.md`.")
+os.makedirs(os.path.join(s.workdir, "wrong"), exist_ok=True); open(os.path.join(s.workdir, "wrong", "report.md"), "w").write("x")
+a = serve.Agent(s); a.tool_calls_run = 1
+check("a file in another folder does not stand for the named path", asyncio.run(a.missing_outputs()) == ["output/report.md"], str(asyncio.run(a.missing_outputs())))
+os.makedirs(os.path.join(s.workdir, "output", "report.md"))
+check("a directory at the named path is not the file", asyncio.run(a.missing_outputs()) == ["output/report.md"])
+os.rmdir(os.path.join(s.workdir, "output", "report.md")); open(os.path.join(s.workdir, "output", "report.md"), "w").write("ok")
+check("the file at its path counts", asyncio.run(a.missing_outputs()) == [])
+setg("OUTPUT_EXACT", False)
+os.remove(os.path.join(s.workdir, "output", "report.md"))
+check("OUTPUT_EXACT=0: the same-named file elsewhere counts", asyncio.run(a.missing_outputs()) == [])
+setg("OUTPUT_EXACT", True)
+a = serve.Agent(Session()); a.ledger = {"R1": {"status": "met", "requirement": "x"}, "R2": {"status": "met", "requirement": "y", "source": "a.pdf"}, "R3": {"status": "n/a", "requirement": "z"}}
+check("met with no source and no value stays open", a.open_requirements() == ["R1"], str(a.open_requirements()))
+setg("LEDGER_EVIDENCE", False)
+check("LEDGER_EVIDENCE=0: met closes it", a.open_requirements() == [])
+setg("LEDGER_EVIDENCE", True)

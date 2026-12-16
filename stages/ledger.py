@@ -20,7 +20,7 @@ import json
 import shlex
 import taskbridge
 from typing import Any
-from config import LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_AUTHORITY, SOURCE_CHECK, SOURCE_PAGES
+from config import LEDGER_EVIDENCE, LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_AUTHORITY, SOURCE_CHECK, SOURCE_PAGES
 from intake import TEXT_DIR
 from core.tools import tool
 from core.util import clip
@@ -173,4 +173,9 @@ class Ledger:
         k
         for k, v in self.ledger.items()
         if v.get("status", "").lower() not in ("met", "n/a", "na")
+        or (
+            LEDGER_EVIDENCE
+            and v.get("status", "").lower() == "met"
+            and not (v.get("source") or v.get("value"))
+        )  # met with no source and no value shows nothing
     ]

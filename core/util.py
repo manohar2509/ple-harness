@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -54,6 +54,10 @@ def named_outputs(instruction: str) -> list[str]:
       # the sentence that names the file
       before = re.split(r"(?<=[.!?])\s+|\n", instruction[:match.start()])[-1]
       after = re.split(r"(?<=[.!?])\s+|\n", instruction[match.end():])[0]
+      if OUTPUT_CLAUSES:
+        # only the clause of this file, so "a.csv, optionally b.csv" leaves a.csv required
+        before = re.split(r"[;,]|\bbut\b|\band\b(?=\s+(?:also\s+)?(?:optionally|write|save))", before)[-1]
+        after = re.split(r"[;,]|\bbut\b|\band\b", after)[0]
       if OPTIONAL_NEAR.search(before + " " + match.group(0) + " " + after):
         continue
     if not re.search(r"(^|/)(input|templates?)/", path):
