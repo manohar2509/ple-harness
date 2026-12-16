@@ -25,7 +25,7 @@ import random
 import re
 import time
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
 
 
@@ -343,6 +343,7 @@ class Gateway:
     """
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
+    tries = 0
     while True:
       started = time.monotonic()
       try:
@@ -400,8 +401,16 @@ class Gateway:
         # the server's own request first, then spread the retries out
         asked = retry_after(failure)
         if asked is not None:
-          wait = min(max(wait, asked), 300)
-        wait = round(wait * random.uniform(0.8, 1.2), 2)
+          asked = min(asked, 300)
+        # spread the wait, but never to less than the server asked
+        wait = round(max(wait * random.uniform(0.8, 1.2), asked or 0), 2)
+        if left is not None and left - wait < reserve and left - reserve > 10:
+          wait = round(left - reserve - 5, 2)  # one last try before the cut-off
+      tries += 1
+      if tries > MAX_RETRIES and left is not None:
+        # the same failure for this long is not an outage that will end
+        await self.session.log(f"model call failed {tries} times; giving up")
+        raise failure
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
