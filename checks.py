@@ -88,6 +88,129 @@ def check_text(name, path, text):
     if found:
         report(path, f"{name}leftover placeholder text: {', '.join(found[:5])}")
 
+def check_ifc(path, text, label):
+    head = text[:2000]
+    if not text.lstrip().startswith("ISO-10303-21;"):
+        report(path, label + "not an IFC (STEP) file: it does not start with ISO-10303-21;")
+        return
+    if "FILE_SCHEMA" not in head or "ENDSEC;" not in text:
+        report(path, label + "the IFC header is incomplete (FILE_SCHEMA or ENDSEC missing)")
+    if "END-ISO-10303-21;" not in text[-500:]:
+        report(path, label + "the IFC file is cut off: it does not end with END-ISO-10303-21;")
+    up = text.upper()
+    missing = [n for n in ("IFCPROJECT", "IFCSITE", "IFCBUILDING") if n + "(" not in up]
+    if missing:
+        report(path, label + "no " + ", ".join(missing) + " entity")
+    if "IFCSIUNIT(" not in up and "IFCCONVERSIONBASEDUNIT(" not in up:
+        report(path, label + "no units are declared (IFCUNITASSIGNMENT / IFCSIUNIT)")
+    if len(re.findall(r"^#\d+\s*=", text, re.M)) < 10:
+        report(path, label + "the IFC file has almost no entities")
+    try:
+        import ifcopenshell, tempfile
+        with tempfile.NamedTemporaryFile(suffix=".ifc") as t:
+            t.write(text.encode("utf-8", "replace")); t.flush()
+            ifcopenshell.open(t.name)
+    except ImportError:
+        pass
+    except Exception as exc:
+        report(path, label + f"ifcopenshell cannot open it: {str(exc)[:120]}")
+
+def check_dxf(path, data, label):
+    if data.startswith(b"AutoCAD Binary DXF"):
+        return
+    text = data.decode("utf-8", "replace")
+    lines = [l.strip() for l in text.splitlines()]
+    pairs = list(zip(lines[0::2], lines[1::2]))
+    if not any(c == "0" and v == "SECTION" for c, v in pairs) or not pairs or pairs[-1] != ("0", "EOF"):
+        report(path, label + "not a complete DXF file (no SECTION, or it does not end with EOF)")
+        return
+    if not any(c == "9" and v == "$INSUNITS" for c, v in pairs):
+        report(path, label + "no $INSUNITS in the DXF header, so its drawing units are undefined")
+    section, entities = None, 0
+    for i, (c, v) in enumerate(pairs):
+        if c == "0" and v == "SECTION" and i + 1 < len(pairs):
+            section = pairs[i + 1][1]
+        elif c == "0" and v == "ENDSEC":
+            section = None
+        elif c == "0" and section == "ENTITIES":
+            entities += 1
+    if not entities:
+        report(path, label + "the DXF modelspace is empty (no entities)")
+    try:
+        import ezdxf, tempfile
+        with tempfile.NamedTemporaryFile(suffix=".dxf") as t:
+            t.write(data); t.flush()
+            doc = ezdxf.readfile(t.name)
+            errors = doc.audit().errors
+            if errors:
+                report(path, label + f"ezdxf audit found {len(errors)} error(s): {str(errors[0].message)[:100]}")
+    except ImportError:
+        pass
+    except Exception as exc:
+        report(path, label + f"ezdxf cannot read it: {str(exc)[:120]}")
+
+def check_py(path, data, label):
+    import ast
+    try:
+        tree = ast.parse(data.decode("utf-8", "replace"))
+        compile(tree, path, "exec")
+    except (SyntaxError, ValueError) as exc:
+        report(path, label + f"does not compile: {exc}")
+        return
+    def inert(body):
+        for s in body:
+            if isinstance(s, ast.Pass):
+                continue
+            if isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
+                continue
+            if isinstance(s, ast.Raise) and "NotImplementedError" in ast.dump(s):
+                continue
+            return False
+        return True
+    real = [s for s in tree.body if not isinstance(s, (ast.Import, ast.ImportFrom))
+            and not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
+    if not real:
+        report(path, label + "has no code, only imports or comments (a stub)")
+        return
+    stubs = [n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and inert(n.body)]
+    if stubs:
+        report(path, label + f"function(s) with no body (pass, ... or NotImplementedError): {', '.join(stubs[:5])}")
+
+def check_csv(path, text, label):
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error as exc:
+        report(path, label + f"unreadable CSV: {exc}")
+        return
+    rows = [r for r in rows if r]
+    if not rows:
+        report(path, label + "the CSV is empty")
+        return
+    if len(rows) == 1 and not any(re.search(r"\d", cell) for cell in rows[0]):
+        report(path, label + "the CSV has a header row and no data rows")
+        return
+    widths = {len(r) for r in rows}
+    if len(widths) > 1:
+        bad = next(i + 1 for i, r in enumerate(rows) if len(r) != len(rows[0]))
+        report(path, label + f"CSV rows have different numbers of columns (first at line {bad})")
+
+def check_zip_layout(path, z, members):
+    names = [i.filename for i in members]
+    if len(set(names)) != len(names):
+        report(path, "the zip has duplicate member names")
+    unsafe = [n for n in names if n.startswith("/") or ".." in n.split("/")]
+    if unsafe:
+        report(path, f"the zip has unsafe member paths: {', '.join(unsafe[:3])}")
+    junk = [n for n in names if n.startswith("__MACOSX/") or os.path.basename(n) in {".DS_Store", "Thumbs.db"}]
+    if junk:
+        report(path, f"the zip contains stray system files: {', '.join(junk[:3])}")
+
+def check_safely(path, data, name=""):
+    try:
+        check(path, data, name)
+    except Exception as exc:
+        report(path, (os.path.basename(name) + " inside it: " if name else "") + f"could not be inspected: {str(exc)[:100]}")
+
 def check(path, data, name=""):
     ext = os.path.splitext(name or path)[1].lower()
     label = f"{os.path.basename(name)} inside it: " if name else ""
@@ -118,6 +241,12 @@ def check(path, data, name=""):
                        " the file without calculating sees them empty; write the computed values unless the"
                        " task needs live formulas")
         check_text(label, path, re.sub(r"<[^>]+>", "", re.sub(r"</(w:p|a:p|si|c)>", "\n", xml)))
+    elif ext == ".ifc":
+        check_ifc(path, data.decode("utf-8", "replace"), label)
+    elif ext == ".dxf":
+        check_dxf(path, data, label)
+    elif ext == ".py":
+        check_py(path, data, label)
     elif ext == ".pdf":
         if not data.startswith(b"%PDF") or b"%%EOF" not in data[-2048:]:
             report(path, label + "not a complete PDF file")
@@ -129,6 +258,8 @@ def check(path, data, name=""):
             except ValueError as exc:
                 report(path, label + f"invalid JSON: {exc}")
         check_text(label, path, text)
+        if ext == ".csv":
+            check_csv(path, text, label)
 
 changed = []
 for folder, dirs, files in os.walk(root):
@@ -163,22 +294,27 @@ for path in sorted(changed + [p for p in untouched if os.path.getsize(p)], key=n
     with open(path, "rb") as f:
         data = f.read()
     if not path.lower().endswith(".zip"):
-        check(path, data)
+        check_safely(path, data)
         continue
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
         members = [i for i in z.infolist() if not i.is_dir()][:200]
         for info in members:
-            inside = z.read(info)
+            try:
+                inside = z.read(info)
+            except Exception as exc:
+                report(path, f"{info.filename} inside it cannot be read: {str(exc)[:80]}")
+                continue
             base = os.path.basename(info.filename)
             loose = by_name.get(base, [])
             if loose and all(open(p, "rb").read() != inside for p in loose):
                 report(path, f"its copy of {base} differs from the current file; rebuild the zip")
             elif not loose:
-                check(path, inside, info.filename)
+                check_safely(path, inside, info.filename)
+        check_zip_layout(path, z, members)
         if not members:
             report(path, "the zip is empty")
-    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+    except Exception as exc:
         report(path, f"not a readable zip: {exc}")
 
 if not changed:
