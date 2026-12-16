@@ -292,6 +292,7 @@ for k, v in sorted(found.items()):
   if v: print("     ", k[:28].ljust(28), v)
 
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_extra.py")).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_mcp.py")).read())
 print(f"\n{sum(results)}/{len(results)} passed")
 if os.environ.get("GOLDEN_OUT"):
   json.dump(GOLD, open(os.environ["GOLDEN_OUT"], "w"), indent=1, sort_keys=True)

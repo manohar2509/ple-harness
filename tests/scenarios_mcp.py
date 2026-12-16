@@ -1,0 +1,98 @@
+# --- MCP: connect, discovery, large catalogs, paging, overflow, commit-then-timeout.
+# A fake transport stands in for the evaluator's http frame; the real MCPServer,
+# MCPClient, connect_mcp and run_mcp run over it. Executed by run_scenarios.py.
+import json as _j
+
+class MCPWorld:
+  """A scripted MCP server behind Session.http."""
+  def __init__(self, tools, page=0, overflow=(), timeouts=(), sse=False, status=None):
+    self.tools, self.page, self.overflow, self.timeouts, self.sse = tools, page, set(overflow), set(timeouts), sse
+    self.status, self.calls, self.rpcs, self.committed = status or {}, [], [], []
+  def reply(self, obj):
+    body = _j.dumps(obj)
+    if self.sse: body = f"event: message\ndata: {body}\n\n"
+    return {"status": 200, "headers": {"mcp-session-id": "s1"}, "body": body.encode(), "truncated": False}
+  async def http(self, url, method="POST", headers=None, body=None, timeout_sec=300):
+    msg = _j.loads(body); m = msg["method"]; self.rpcs.append(m)
+    if m in self.status: return {"status": self.status[m], "headers": {}, "body": b"nope", "truncated": False}
+    if m == "notifications/initialized": return {"status": 202, "headers": {}, "body": b"", "truncated": False}
+    if m == "initialize": return self.reply({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+    if m == "tools/list":
+      cur = int((msg.get("params") or {}).get("cursor") or 0)
+      size = self.page or len(self.tools)
+      out = {"tools": self.tools[cur:cur + size]}
+      if cur + size < len(self.tools): out["nextCursor"] = str(cur + size)
+      return self.reply({"jsonrpc": "2.0", "id": msg["id"], "result": out})
+    if m == "tools/call":
+      name = msg["params"]["name"]; self.calls.append((name, msg["params"]["arguments"]))
+      if name in self.timeouts:
+        self.committed.append(name); raise taskbridge.TaskError("the request timed out")
+      if name in self.overflow:
+        self.committed.append(name); return {"status": 200, "headers": {}, "body": b"{", "truncated": True}
+      self.committed.append(name)
+      return self.reply({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": f"{name} ok"}]}})
+    return {"status": 404, "headers": {}, "body": b"", "truncated": False}
+
+class MCPSession(Session):
+  def __init__(self, world, names=("office",), **kw):
+    super().__init__(**kw); self.world = world
+    self.mcp_servers = [{"name": n, "url": f"http://127.0.0.1/mcp/{n}/", "transport": "streamable-http"} for n in names]
+  async def http(self, *a, **k): return await self.world.http(*a, **k)
+
+def catalog(n, wide=False):
+  return [{"name": f"tool_{i}", "description": f"does thing {i}", "inputSchema": {"type": "object", "properties": {"x": {"type": "string", "description": "d" * (700 if wide else 5)}}}} for i in range(n)]
+
+def connect(world, **kw):
+  s = MCPSession(world, **kw); a = serve.Agent(s); text = asyncio.run(a.connect_mcp()); return a, s, text
+
+# a small catalog is exposed as direct functions
+w = MCPWorld(catalog(5)); a, s, text = connect(w)
+names = {t["function"]["name"] for t in a.tools}
+check("mcp: a small catalog is exposed directly", "office__tool_0" in names and "mcp_find" not in names and len(a.mcp) == 5, str(sorted(names))[:80])
+check("mcp: the handshake ran in order", w.rpcs[:3] == ["initialize", "notifications/initialized", "tools/list"], str(w.rpcs))
+# a large catalog goes behind find/call, and the prompt names the tools
+w = MCPWorld(catalog(60, wide=True)); a, s, text = connect(w)
+names = {t["function"]["name"] for t in a.tools}
+check("mcp: a large catalog is deferred to mcp_find and mcp_call", {"mcp_find", "mcp_call"} <= names and "office__tool_0" not in names and len(a.mcp) == 60)
+check("mcp: the prompt lists the tool names by server", "office__tool_59" in text and "office:" in text)
+# pagination
+w = MCPWorld(catalog(23), page=5); a, s, text = connect(w)
+check("mcp: every page of tools/list is fetched", len(a.mcp) == 23 and w.rpcs.count("tools/list") == 5, f"{len(a.mcp)} {w.rpcs.count('tools/list')}")
+# SSE replies
+w = MCPWorld(catalog(3), sse=True); a, s, text = connect(w)
+check("mcp: server-sent-event replies are read", len(a.mcp) == 3)
+# two servers, colliding names are kept apart
+w1 = MCPWorld(catalog(2)); w2 = MCPWorld(catalog(2)); sess = MCPSession(w1, names=("a", "b"))
+async def _http(url, *x, **k): return await (w1 if "/mcp/a/" in url else w2).http(url, *x, **k)
+sess.http = _http; a = serve.Agent(sess); asyncio.run(a.connect_mcp())
+check("mcp: two servers keep their own names", {"a__tool_0", "b__tool_0"} <= set(a.mcp), str(list(a.mcp)))
+# a server that fails to start is skipped, the other still works
+w1 = MCPWorld(catalog(2), status={"initialize": 500}); w2 = MCPWorld(catalog(2)); sess = MCPSession(w1, names=("a", "b"))
+sess.http = _http; a = serve.Agent(sess); asyncio.run(a.connect_mcp())
+check("mcp: a server that fails to start is skipped", set(a.mcp) == {"b__tool_0", "b__tool_1"} and any("unavailable" in l for l in sess.logs), str(list(a.mcp)))
+check("mcp: no servers means no tool section", asyncio.run(serve.Agent(Session()).connect_mcp()) == "")
+# discovery over the real catalog
+w = MCPWorld([{"name": "set_cell", "title": "Write a cell", "description": "write a value", "inputSchema": {"type": "object", "properties": {"sheet": {"type": "string", "enum": ["Q1", "Q2"]}}}}] + catalog(60, wide=True))
+a, s, text = connect(w)
+r = a.find_mcp2("Q2")
+check("mcp: find reaches a tool by a parameter enum over a real connection", "office__set_cell" in r.split("\n\n")[0], r[:120])
+# a call goes through, with its arguments
+out = asyncio.run(a.run_tool("mcp_call", {"tool": "office__tool_3", "arguments": {"x": "1"}}))
+check("mcp: mcp_call reaches the server with its arguments", out == "tool_3 ok" and w.calls[-1] == ("tool_3", {"x": "1"}), out)
+check("mcp: an unknown tool name is an error that points at mcp_find", "use mcp_find" in asyncio.run(a.run_tool("mcp_call", {"tool": "office__nope", "arguments": {}})))
+# commit-then-timeout: the mutation is not replayed
+w = MCPWorld([{"name": "send_mail", "description": "send", "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}}], timeouts={"send_mail"})
+a, s, text = connect(w)
+r1 = asyncio.run(a.run_tool("office__send_mail", {"to": "a"})); r2 = asyncio.run(a.run_tool("office__send_mail", {"to": "a"}))
+check("mcp: after a timeout the mutation is reported as maybe done", "unknown outcome" in r1, r1[:90])
+check("mcp: the replay is held back, the server saw one call", r2.startswith("not run:") and len(w.calls) == 1, r2[:90])
+# commit-then-overflow: the oversized reply is unknown, not a refusal
+w = MCPWorld([{"name": "send_mail", "description": "send", "inputSchema": {"type": "object", "properties": {}}}], overflow={"send_mail"})
+a, s, text = connect(w)
+r1 = asyncio.run(a.run_tool("office__send_mail", {})); r2 = asyncio.run(a.run_tool("office__send_mail", {}))
+check("mcp: an oversized reply is an unknown outcome", "unknown outcome" in r1 and r2.startswith("not run:") and len(w.calls) == 1, f"{r1[:90]} | {r2[:50]}")
+# a read-only tool is simply run again
+w = MCPWorld([{"name": "get_mail", "description": "read", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}}], timeouts={"get_mail"})
+a, s, text = connect(w)
+asyncio.run(a.run_tool("office__get_mail", {})); asyncio.run(a.run_tool("office__get_mail", {}))
+check("mcp: a read is run again after a timeout", len(w.calls) == 2)
