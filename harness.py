@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import EMPTY_GATES, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only
 from core.budget import Budget
 from core.context import Context
@@ -46,6 +46,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       self.tools.append(LEDGER_TOOL)
     self.ledger: dict[str, dict[str, str]] = {}
     self.ledger_checked = False
+    self.ledger_asked = False  # the empty list was pointed out once
     self.reviews = 0
     # seconds a reviewer must leave for the repair (None: this is the worker)
     self.reserve: float | None = None
@@ -226,6 +227,33 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
                   f" under {intake.TEXT_DIR}), correct your deliverables where"
                   " they change anything, then answer again with a summary that"
                   " is complete in itself. Do not answer until you have."
+              ),
+          })
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and LEDGER
+            and LEDGER_REQUIRED
+            and not self.ledger
+            and not self.ledger_asked
+            and self.tool_calls_run > 0
+            and (self.session.time_left() is None or self.session.time_left() > 600)
+        ):
+          # the model never made the list: ask once, before it finishes
+          self.ledger_asked = True
+          await self.session.log("requirement list is empty at the finish")
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "You have not recorded the task's requirements. Before you"
+                  " finish: list every requirement the task and its governing"
+                  " documents set (limits, values, formats, files to deliver)"
+                  " with record_requirements, each with its source and clause."
+                  " Then check each against the deliverables by opening them,"
+                  " fix what fails, mark each met, and answer with your"
+                  " summary."
               ),
           })
           continue

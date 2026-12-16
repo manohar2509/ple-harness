@@ -118,6 +118,8 @@ print("PAGES", len(doc))
 # the requirement list (LEDGER=0 turns it off), saved in the task container
 LEDGER = os.environ.get("LEDGER", "1") != "0"
 LEDGER_PATH = "/tmp/ple_work/requirements.json"
+# a run that reaches its answer with an empty list is sent back once to make it
+LEDGER_REQUIRED = os.environ.get("LEDGER_REQUIRED", "1") != "0"
 LEDGER_FIELDS = (
     "source", "clause", "requirement", "value", "kind", "applies_to", "status"
 )
