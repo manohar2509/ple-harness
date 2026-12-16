@@ -28,6 +28,11 @@ from core.util import named_outputs
 class Quality:
   """Gates on the final answer: promised work, missing outputs, code checks."""
 
+  def gate_timeout(self, seconds: int) -> int:
+    """Returns `seconds`, cut so that a finish check cannot run past the deadline."""
+    left = self.session.time_left()
+    return seconds if left is None else max(5, min(seconds, int(left) - 5))
+
   async def missing_outputs(self) -> list[str]:
     """Returns the files the instruction asks for that exist nowhere."""
     paths = named_outputs(self.session.instruction)
@@ -46,7 +51,7 @@ class Quality:
         for p in paths
     )
     try:
-      result = await self.session.exec(checks, 60)
+      result = await self.session.exec(checks, self.gate_timeout(60))
     except taskbridge.TaskError:
       return []
     if result.get("timed_out"):
@@ -62,7 +67,7 @@ class Quality:
       await self.session.exec(
           checks.command(
               self.session.workdir, START_MARK, self.session.instruction
-          ), 300
+          ), self.gate_timeout(300)
       )
       faults = checks.parse(await self.session.read_file(checks.REPORT_PATH))
     except (taskbridge.TaskError, ValueError) as exc:
