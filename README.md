@@ -8,7 +8,8 @@ An agent harness for Physical-Engineering's Last Exam (PLE). It serves the PLE
 task protocol (`taskbridge.py`), drives one model through tools that run in the
 task container, and adds code-enforced stages around the model: a workspace scan,
 a requirement ledger, deliverable checks, an independent reviewer, and rollbacks.
-What matters for the score is enforced by code, not left to optional model tools.
+These stages check delivery and evidence integrity. They do not prove engineering
+correctness or a competitive benchmark score.
 
 It talks to the model through the OpenAI Chat Completions API (the Responses API
 for the models that need it) using `MODEL_BASE_URL`, `MODEL_API_KEY` and
@@ -19,8 +20,8 @@ the files in `local/`.
 
 It began as Google's `google-research/ple` `sample_submissions/custom-openai`
 (PLE checkout commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`).
-`taskbridge.py` and `requirements.txt` still match that sample; everything else
-has been reworked. The sample's agent loop, streaming, MCP discovery, compaction
+The protocol client and dependencies have also been revised. The sample's agent
+loop, streaming, MCP discovery, compaction
 and deadline handling remain the base, and the stages and checks below are new.
 
 | Path | Purpose |
@@ -44,15 +45,18 @@ The model gets six core tools that work on the task container: `bash`,
 
 `view_image` shows the model an image file or a PDF page, optionally zoomed to a
 region. PDF pages are rendered in the task container with PyMuPDF or `pdftoppm`,
-whichever it has. Images past a limit are dropped from history, and if the
-endpoint refuses images the tool is removed and the task continues.
+whichever it has. Images past a limit are dropped from history with retrieval
+references. Explicitly unsupported vision disables the tool; an image removed
+before the model sees it is not credited as inspected. Unviewed sources remain
+an explicit verification limitation.
 
 When a task provides MCP servers (documents, spreadsheets, email, CAD, etc.),
-small catalogs (up to 128 total tools and under 40,000 characters of schema
-JSON) are exposed directly as function tools. When the catalog is larger, the
-prompt lists the available MCP servers and provides `mcp_find` and `mcp_call`
-tools so the model can search and invoke them on demand without bloating every
-prompt.
+the harness freezes a relevant native subset of at most 16 tools and 24,000
+schema characters, further bounded by the known context window. `mcp_find` and
+`mcp_call` keep the whole discovered registry accessible. Exact schemas and
+complete name enumeration are paged; the prompt overview is bounded at 6,000
+characters. Catalog and provider failures are disclosed, rather than treated as
+an empty successful discovery. These limits are configurable, not measured optima.
 
 ### GPT-6 on the Responses API
 In a local run on `openai/<model>`, OpenAI's GPT-6 models (such as
@@ -72,8 +76,10 @@ stitches truncated replies together.
 
 `serve.py` caps every `bash` command's timeout so it ends before the wrap-up
 window. Three minutes before the task deadline, it interrupts any in-flight
-stream and asks the model for its final summary. If time runs out before the summary finishes,
-whatever text has streamed so far is sent as `final_message`.
+stream and asks the model for its final summary. Interrupted fragments and
+externally cancelled runs explicitly mark completion and verification unconfirmed.
+Known tool-turn progress cannot replace the saved candidate answer; useful prior
+text is preserved with an interruption caveat when completion fails.
 
 ### Retries and context compaction
 Assistant messages preserve provider-specific fields (such as Gemini thought
@@ -87,26 +93,35 @@ endpoint rejects `max_completion_tokens`, the harness falls back to `max_tokens`
 or lowers the requested limit automatically.
 
 To keep long runs within the context window, large tool outputs are head/tail
-truncated immediately. Once the prompt exceeds `COMPACT_AT_TOKENS` (or if the
+projected into a shorter working view after exact task-local archival. Failed
+archival keeps the original. Once the next request exceeds `COMPACT_AT_TOKENS` (or if the
 endpoint returns a context-length error), the harness compacts well below that
 threshold, so history is rewritten rarely. It trims older tool outputs that the
 model has already seen; if that is not enough, it asks the model to summarize
 older turns into concise notes while preserving Claude's signed thinking blocks
-on the recent turns kept in history.
+on the recent turns kept in history. Removed history also has an exact archive;
+truncated, empty or nonshrinking notes cannot replace it. Archive storage shares
+a configurable 256 MiB task-session quota. Token/window admission and the local
+serialized request-byte limit are separate checks.
 
 ### Requirement list
 `record_requirements` keeps each requirement with its source file, clause, value
 and status in `/tmp/ple_work/requirements.json`. Clauses and values are looked up
 in the source (text, DOCX, XLSX, PDF with a text layer), and mismatches are
-reported back. The list is repeated after history is summarized, the model
-generates a task's register from it, and open entries are sent back once before
-the first final answer is taken.
+reported back. Evidence marked met is bound to source/output bytes and becomes
+stale when those change. Source matching does not establish compliance. The
+internal list is repeated after history is summarized; a delivered register is
+generated only when the task requests one. Open entries go back before the first
+final answer is taken.
 
 ### Independent check
 After the first final answer a second agent with a fresh context checks the
 deliverables against the task and its sources. It has no write tools for the task's applications (with `REVIEW_MCP` it gets their read-only tools),
 writes only under `/tmp` (`REVIEW_BASH_GUARD` refuses its shell writes elsewhere), and any change it makes to workspace files is undone.
-A PASS needs a successful inspection; a repair that leaves the files worse is rolled back, and the last state that passed the checks is kept as the incumbent.
+A PASS needs a successful inspection and applies only to the reviewed artifact
+and answer versions. Review starts only with a complete recoverable snapshot;
+restores are verified. A repair that adds serious faults can be rolled back to
+a saved incumbent. These are consistency safeguards, not a proof of compliance.
 If it finds problems, they go back to the worker to confirm and fix. It may use
 half of the remaining time, and is skipped when little is left.
 
@@ -134,8 +149,10 @@ Optional settings under `env:` in `submission.yaml`:
 | Variable | Default | Description |
 |---|---|---|
 | `MAX_OUTPUT_TOKENS` | `32000` | Max completion tokens per call (lowered automatically if the endpoint enforces a smaller cap). For GPT 6 Astra in a local run, whose reasoning counts toward it, set its maximum, `128000` |
-| `COMPACT_AT_TOKENS` | `150000` | Prompt token threshold that triggers context compaction (this sample sets `90000` for gpt-oss's 131,072-token window; raise it when you switch to a model with a larger one) |
-| `REASONING_EFFORT` | the model's highest | Reasoning level sent with each call: `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for the others |
+| `COMPACT_AT_TOKENS` | `150000` | Soft threshold; the declared gpt-oss profile sets `82000` and a `131072` context hint, reserving room for output and estimation error |
+| `MODEL_CONTEXT_TOKENS` | unset | Known window hint; provider usage and errors refine request accounting |
+| `MODEL_REQUEST_BYTES` | `16777216` | Local serialized request ceiling, independent of taskbridge limits and provider limits |
+| `REASONING_EFFORT` | model-dependent | `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` otherwise; the local Bedrock gpt-oss profile uses `low` after expensive single-task high-effort trials failed to improve its score |
 | `TOOL_RESULT_CHARS` | `30000` | Longest tool result kept in history; the full text of a longer one is saved under `/tmp/ple_out` |
 | `KEEP_RECENT_RESULTS` | `12` | Tool results compaction leaves whole |
 | `DRAFT_AFTER_CALLS` | `25` | Turns with tool calls after which the model is reminded to have a draft on disk (`0`: never) |
@@ -146,7 +163,9 @@ Optional settings under `env:` in `submission.yaml`:
 | `IMAGE_MAX_SIDE` | `2000` | Longest side, in pixels, of an image sent to the model |
 | `CODE_CHECK_ROUNDS` | `2` | Times the code checks' faults go back to the model (`0`: none) |
 
-Every other switch is listed under Switches below; each defaults to on and `0` restores the earlier behaviour. Tests: `python3 tests/run_scenarios.py` (no model, key or network needed).
+Further switches are listed below. Tests: `python3 tests/run_all.py` (fake model
+and task servers over loopback; no paid model or key). See `tests/README.md` for
+suite scope and profiles.
 
 ## Debugging on your host
 
@@ -206,7 +225,7 @@ Each stage has an environment switch for ablations (all default to on):
 `SHEET_VALUES` (default on) adds a prompt rule to write computed values into spreadsheets, since a library like openpyxl stores formulas without results. The code check flags `.xlsx` formula cells with no stored value, and flags error values only in real error cells.
 `TURN_LOG` (default on) logs one line per model call (prompt tokens, cached share, cache written, output tokens, effort, finish reason, seconds) and one per tool call (seconds, ok or error). `python3 local/turn_summary.py <serve.log>` adds them up per role.
 `TOOL_ERROR_CLASSES` (default on) marks a failed tool call `error[permanent]` (fix the input), `error[transient]` (repeat once if it only reads) or `error[unknown outcome]` (a timeout: look at the effect before repeating), and a timed-out command says it may have partly run. The prompt rule about errors matches. `0` restores the plain `error:` text and the old rule.
-`ACTION_LOG` (default on) records every MCP call that changes something in `/tmp/ple_work/actions.jsonl` (tool, arguments, status, result). The first time the model repeats an identical call that went through, or that timed out and may have run, it is not run: the model gets the earlier result or a warning and may repeat it on purpose. A call that was refused can be repeated at once, and read-only tools (by their `readOnlyHint`, else by a verb like get or list) always run.
+`ACTION_LOG` (default on) records changing MCP calls in task-local `/tmp/ple_work/actions.jsonl`. A repeated call that succeeded returns the earlier result; an unknown outcome requires an observation on the same server and an explicit retry. The observation must still refer to the intended object. Pre-send refusals can be corrected immediately. This does not undo application changes.
 `IMAGE_HOLD` (default 24) is how many images the conversation keeps before the old ones are replaced by a note. Replacing one rewrites an old message, which makes the prompt cache miss from that message on, so the limit is high; a small window needs a low one (the Qwen settings use 8).
 `INTAKE_RICH` (default on) makes the workspace scan also read `.docx` headers, footers, footnotes and comments, name spreadsheet sheets as the workbook does, summarize `.ifc` and ASCII `.dxf` files (entity counts, layers, names, drawing text), and list scanned PDFs so the model looks at the pages. One unreadable sheet or cell no longer drops a workbook.
 `STRICT_READS` (default on): a document counts as opened for the unread-document gate only after a successful read of it (`read_file`, `view_image`, or a command like `cat` or `grep` that exited 0). A listing, a failed call or a write does not count. `0` counts any call that names the file.
@@ -233,7 +252,7 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 `NOTES_KEEP` (default on): the notes of each compaction are kept whole instead of being summarized again by the next one (`NOTES_CHARS`, default 30,000, bounds what stays in the conversation; the newest are kept whole and the oldest cut first), and all of them are saved in `/tmp/ple_work/notes.md`. `PIN_SHARE` (default 0.35): the head of the conversation that is never compacted (the instruction, preflight, named files and the scan) stays within this share of `COMPACT_AT_TOKENS`; a message past it is added but not pinned. `NOTES_KEEP=0` and `PIN_SHARE=0` restore the old behaviour.
 `REVIEW_SKIP_EMPTY` (default on): a task that created or changed no file, and has no application tools, gets no review. The empty-requirement-list prompt (`LEDGER_REQUIRED`) is sent only when the workspace has documents to take requirements from. `read_file`'s text-copy hint reads the scan's own list and asks the container nothing.
 `HEAD_RESET` (default on): the prefix of an answer cut at the output limit is dropped when a gate asks for a whole new answer, so it is not stitched onto the new one. `FINAL_ONLY_ANSWERS` (default on): the text kept as the final answer is only that of a reply without tool calls, never a remark made before a tool call. `0` restores the old behaviour.
-`ACTION_STRICT` (default on): a mutating task-tool call that may have gone through is not repeated at once. That covers a timeout and a connection that dropped after the request was sent; a call that is recorded before it is sent but never reports back counts the same. A call the server rejected (invalid parameters, an error result) can still be repeated. `export` tools no longer count as read-only. `0` restores the old rules.
+`ACTION_STRICT` (default on): a mutating task-tool call that may have gone through is not repeated at once. A timeout, post-send connection failure or application error that may follow partial execution is unknown. A known pre-send validation refusal is safe to correct. `export` tools do not count as read-only. `0` restores the old rules.
 `MCP_EVIDENCE` (default on): a task-tool result keeps its structured content beside a text message (a returned id or object), and an image in it is shown to the model after the tool results like a `view_image` (if the model can view images and the image is within the size limit). Audio is noted, not played. `0` is text only.
 `READ_RECEIPTS` (default on): a document counts as read only when a call names its own path (relative, under the workspace, or its text copy), not just a file of the same name in another folder. A bare name counts only when one document has it. A binary-file notice is not a read, and `read_file` slices count once they cover half of a file over 80 lines. `0` is the old base-name match.
 `COUNT_SCHEMAS` (default on): the estimate of a request's size counts the tool definitions too, which matters for a large task-tool catalog. `0` counts messages only.
@@ -262,7 +281,7 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 `SEVERITY_LEVELS` (default on): faults carry a weight (9 for an unusable or missing file, 3 for wrong content, 1 for the rest, patterns `SEV3` and `SEV2` in `config.py`), and a repair is undone when its faults weigh more than before or it brings a new serious one, whatever the count. `0`: by count (and any new serious fault).
 `EVENTS` (default on): a structured event for each model call (tokens, cache read and written, effort, finish, seconds; a call whose endpoint reported no usage says so and carries no counts), each failed attempt (error, retry-after, wait, attempt number) and each tool run (name, seconds, ok, error, `exit N` or timed out, size) is written as a line of JSON to `/tmp/ple_work/events.jsonl` in the task container. It stays in that task's container only. `0`: off.
 `BINARY_EXT` (default on): a PDF, Office file or archive is never shown by `read_file` as raw text, even when its first 8 KB has no NUL byte; the text copy is pointed to instead. `NULL_STRICT` (default on): a null is refused for a task-tool argument whose schema does not allow null. `EMPTY_FALLBACK` (default on): a run that ends with no answer text sends a closing message, built by code, that lists the files the task named and that exist (and those not found). `0` for each restores the old behaviour. A cache mark is no longer put beside the content of a message that has no text; read-only tool names now exclude more write words (lock, commit, push, deploy, ...); `read_file` ranges are capped to fit the evaluator's output limit; paths are trimmed and normalized; `TBA` and 'to be determined' count as placeholders.
-`ARGS_REPAIR` (default on): a tool call whose arguments are valid JSON except for stray closing brackets at the end (a real model sent `"]}` instead of `"}` on most of its file-writing calls) is run as the model meant it; any other invalid call is rejected with the text around the error, and every rejection is logged with the start and end of what was sent. `0`: reject every invalid call.
+`ARGS_REPAIR` (default on): only stray closing brackets after an otherwise complete valid JSON object can be repaired. Duplicate keys, nonfinite numbers, invalid Unicode and internal structural errors are refused. The model sees parse details in its tool result; retained logs contain only rejection metadata, not raw arguments. `0`: reject every invalid call.
 `INSTRUCTION_ROUNDS` (default 1): after a final answer and the code checks, before the review, a task that asks for at least `INSTRUCTION_MIN_ASKS` (3) things gets its own asking sentences back as a numbered list. The worker must open the deliverable, find where each ask is stated, and fix what is missing. Skipped with under `INSTRUCTION_MIN_SEC` (600) left. `0` turns it off. Found on a real run: the model stopped after 3 minutes of a 6-hour budget with rubric items about wording the task asked for left out.
 `KEY_DOCS` (default 12, was 8) and `UNREAD_ROUNDS` (default 6, was 3): the unread-documents gate tracks more ranked documents and sends the model back more times. `INTAKE_IMAGES` (default on): the code itself shows up to three such images (the model, told to look, did not on a real run); when the task speaks of a drawing, figure, photo, sheet, plan, diagram or the like, the image files in the workspace (none under `output/`) count as key documents and the model is sent back until it has looked at each with `view_image`. Found on a real run: the model never opened the assembly drawing the task named, the QA checklist it needed, or the test report, and the gate gave up after 3 rounds with 3 ranked documents unread.
 `SIDE_EFFORT` (default `low`) sets the reasoning effort of the closing summary and the compaction notes; empty keeps the worker's effort. It only changes an effort the worker already sends. For Claude models the default is empty, because a changed effort may make the prompt cache miss for the whole conversation; set it to `low` once a measurement shows the saving is larger than that cost.

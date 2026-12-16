@@ -442,6 +442,22 @@ def _frame(message: dict[str, Any]) -> str:
   return frame
 
 
+INTERRUPTED_NOTICE = (
+    "[Interrupted run: completion and verification are unconfirmed. "
+    "Preserved text may be incomplete or outdated.]"
+)
+
+
+def interrupted_final(text: str) -> str:
+  """Labels useful preserved work without treating an interruption as success."""
+  text = str(text or "").strip()
+  if text.startswith(INTERRUPTED_NOTICE):
+    return text
+  return INTERRUPTED_NOTICE + "\n\n" + (
+      text or "Any saved work remains available for review."
+  )
+
+
 def _final(text: str) -> str:
   """Truncates `text` to `MAX_FINAL_CHARS` so `done` fits in one frame.
 
@@ -589,13 +605,12 @@ async def _session(ws: Any, handler: Any) -> None:
     )
     if exc is None:
       answer = work.result()
+      final = answer if isinstance(answer, str) and answer else session.final_message
+      if session.cancelled.is_set():
+        final = interrupted_final(final)
       await session.send({
           "type": "done",
-          "final_message": _final(
-              answer
-              if isinstance(answer, str) and answer
-              else session.final_message
-          ),
+          "final_message": _final(final),
       })
     elif not isinstance(exc, Cancelled):
       print(
@@ -612,7 +627,7 @@ async def _session(ws: Any, handler: Any) -> None:
             ]
         )
         await session.send(
-            {"type": "done", "final_message": _final(session.final_message)}
+            {"type": "done", "final_message": _final(interrupted_final(session.final_message))}
         )
       else:
         await session.send(
@@ -637,7 +652,7 @@ async def _session(ws: Any, handler: Any) -> None:
       )
       await session.send({
           "type": "done",
-          "final_message": _final(final or "(stopped: time is up)"),
+          "final_message": _final(interrupted_final(final)),
       })
   except ConnectionClosed:
     pass

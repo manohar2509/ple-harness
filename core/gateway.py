@@ -26,8 +26,9 @@ import os
 import random
 import re
 import time
+import taskbridge
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import FINAL_ONLY_ANSWERS, CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
 
 
@@ -43,6 +44,7 @@ class Reply:
         None,
     )
     self.extra = {}  # fields beyond DELTA_FIELDS, sent back with the message
+    self.tool_call_seen = False  # includes unfinished Responses function-call events
     self._by_index, self._by_id, self._last = {}, {}, None
 
   def add_call(self, part: Any) -> None:
@@ -56,6 +58,7 @@ class Reply:
     Args:
       part: Streamed tool-call delta object from a completion chunk.
     """
+    self.tool_call_seen = True
     index, call_id = (
         getattr(part, "index", None),
         getattr(part, "id", None) or "",
@@ -637,8 +640,9 @@ class Gateway:
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
-    If `head` is provided and the stream is cut off or cancelled, updates
-    `self.session.final_message` with `visible(head + reply.text)`.
+    If `head` is provided and the stream is interrupted, preserves a labeled
+    partial answer. With final-only answers, known tool-turn prose cannot
+    replace the last accepted candidate.
 
     Args:
       messages: Conversation message list to send.
@@ -710,9 +714,17 @@ class Gateway:
       await asyncio.wait_for(read(), None if left is None else left - reserve)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
       if head is not None:
-        self.session.final_message = (
-            visible(head + reply.text) or self.session.final_message
-        )
+        partial = visible(head + reply.text)
+        tool_turn = bool(reply.calls) or reply.tool_call_seen
+        candidate = self.session.final_message
+        if partial and (not FINAL_ONLY_ANSWERS or not tool_turn):
+          # Before a tool delta arrives, prose alone cannot establish final
+          # intent. Preserve the earlier candidate as well as a labeled fragment.
+          candidate = (
+              candidate + "\n\n[Interrupted response fragment; not a completed answer]\n" + partial
+              if candidate and partial != candidate else partial
+          )
+        self.session.final_message = taskbridge.interrupted_final(candidate)
       if isinstance(exc, asyncio.CancelledError):
         raise
       raise CutOff() from None
@@ -775,6 +787,11 @@ class Gateway:
       kind = getattr(event, "type", "")
       if kind == "response.output_text.delta":
         reply.text += event.delta or ""
+      elif kind in ("response.output_item.added", "response.output_item.done"):
+        if getattr(getattr(event, "item", None), "type", None) == "function_call":
+          reply.tool_call_seen = True
+      elif kind.startswith("response.function_call_arguments."):
+        reply.tool_call_seen = True
       elif kind in ("error", "response.failed"):
         raise stream_error(
             getattr(getattr(event, "response", None), "error", None) or event
@@ -792,6 +809,7 @@ class Gateway:
         )
         for item in items:
           if item.get("type") == "function_call":
+            reply.tool_call_seen = True
             reply.calls[len(reply.calls)] = {
                 "id": item.get("call_id") or "",
                 "name": item.get("name") or "",

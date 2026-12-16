@@ -1,14 +1,20 @@
 # Tests
 
 They run the real `serve.py` and the real OpenAI client against a fake model
-server, with a real shell and real task-side scripts. No model, key or network.
+server, with a real shell and real task-side scripts. No paid model or key;
+the scenarios use loopback HTTP/WebSocket servers.
 
 ```bash
 python3 tests/run_all.py            # all suites serially; exits nonzero on a failure
-python3 tests/run_scenarios.py      # about 340 scripted runs of the whole loop, MCP included
+python3 tests/run_scenarios.py      # 467 scripted checks of the whole loop, MCP included
 python3 tests/test_checks.py        # checks.py on small generated files
 python3 tests/test_intake.py        # intake.py (needs pypdf, python-docx, openpyxl for some cases)
 python3 tests/test_tool_broker.py   # adversarial discovery, evidence, JSON and mutation outcomes
+python3 tests/test_context.py       # archival, compaction, images and request admission
+python3 tests/test_correctness.py   # evidence versions, snapshots, reviewer and final claims
+python3 tests/test_gateway_budget.py
+python3 tests/test_source_coverage.py
+python3 tests/test_interrupted_final.py # cancellation, stream fragments and truthful final state
 ```
 
 `run_scenarios.py` needs no environment variables. The first scripted runs were

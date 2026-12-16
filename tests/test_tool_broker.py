@@ -303,6 +303,50 @@ class ToolBrokerTests(unittest.TestCase):
     asyncio.run(agent.run_tool('bash', {'command': 'cat output/report.md'}))
     self.assertEqual(agent.inspection_ok, 1)
 
+  def test_reviewer_shell_words_in_python_or_arguments_are_data(self):
+    cases = [
+        "python3 <<'PY'\nsource = '/app/input.csv'\nprint(6 > 5)\nPY",
+        "python3 <<'PY'\nprint('source text bash sh eval xargs')\nprint(6 > 5)\nPY",
+        'python3 -c "source = 6; print(source > 5)"',
+        "printf '%s\\n' 'source text > threshold'",
+        "env -u source python3 <<'PY'\nprint(6 > 5)\nPY",
+        "env NOTE='source text' timeout -k 1s 5s python3 <<'PY'\nsource = 6\nprint(source > 5)\nPY",
+        "python3 <<'PY-READ'\nsource = 6\nprint(source > 5)\nPY-READ",
+    ]
+    for command in cases:
+      with self.subTest(command=command):
+        session = MemorySession()
+        agent = Agent(session)
+        agent.reserve = 100
+        result = asyncio.run(agent.run_tool('bash', {'command': command}))
+        self.assertTrue(result.startswith('exit code 0'), result)
+
+  def test_reviewer_nested_shell_and_actual_workspace_writes_stay_blocked(self):
+    cases = [
+        "python3 <<'PY' > output/proof.txt\nsource = 6\nprint(source > 5)\nPY",
+        "python3 -c \"open('output/proof.txt', 'w').write('x')\"",
+        "bash -c 'printf changed > output/proof.txt'",
+        "'bash' -c 'printf changed > output/proof.txt'",
+        "env -i NOTE='source text' timeout -k 1s 5s /bin/bash -c 'printf changed > output/proof.txt'",
+        "timeout --preserve-status 5s env -u SOURCE sh -c 'rm output/proof.txt'",
+        "eval 'printf changed > output/proof.txt'",
+        "xargs sh -c 'printf changed > output/proof.txt'",
+        "find . -exec sh -c 'printf changed > output/proof.txt' \\;",
+        "source /dev/stdin <<'SH'\nrm output/proof.txt\nSH",
+        ". /dev/stdin <<'SH'\nrm output/proof.txt\nSH",
+        "printf '%s' \"$(sh -c 'rm output/proof.txt')\"",
+        "env -S \"sh -c 'rm output/proof.txt'\"",
+        "printf '%s' '<<PY'\nrm output/proof.txt\nPY",
+        "# literal <<PY\nrm output/proof.txt\nPY",
+    ]
+    for command in cases:
+      with self.subTest(command=command):
+        session = MemorySession()
+        agent = Agent(session)
+        agent.reserve = 100
+        result = asyncio.run(agent.run_tool('bash', {'command': command}))
+        self.assertIn('checker may not change files outside /tmp', result)
+
 
 if __name__ == '__main__':
   unittest.main(verbosity=2)

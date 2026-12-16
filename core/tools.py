@@ -448,12 +448,93 @@ class Tools:
     reviewer's checks refused for `if x > 5`). A command that runs a string as shell
     (`bash -c`, `sh -c`, `eval`, `xargs`) is judged whole.
     """
-    if re.search(r"\b(?:bash|sh|zsh|eval|xargs|source)\b", command):
-      return command
     # the heredoc's body goes; the rest of its first line (a redirect, a pipe) stays
-    command = re.sub(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n.*?\n\s*\3\b", r"\1", command, flags=re.S)
-    command = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", '""', command, flags=re.S)
-    return command
+    heredoc = re.compile(
+        r"(<<-?\s*(['\"]?)([\w.-]+)\2[^\n]*)\n.*?\n[ \t]*\3[ \t]*(?=\n|$)", re.S,
+    )
+    pieces, end = [], 0
+    for match in heredoc.finditer(command):
+      pieces.append(command[end:match.start()])
+      prefix = "".join(pieces)
+      try:
+        before = shlex.split(prefix, comments=True)
+        after = shlex.split(prefix + " __PLE_HEREDOC_OPERATOR__", comments=True)
+        operator = len(after) == len(before) + 1
+      except ValueError:
+        operator = False  # the apparent << is inside quoted data
+      pieces.append(match.group(1) if operator else match.group(0))
+      end = match.end()
+    pieces.append(command[end:])
+    shell = "".join(pieces)
+    # A word inside Python, a comment or a quoted argument is not an executable.
+    # shlex keeps quoted executable names usable while separating shell operators.
+    # Substitutions and unparseable shell are judged whole, conservatively.
+    if re.search(r"(?<!\\)(?:\$\(|`)", shell):
+      return command
+    try:
+      lexer = shlex.shlex(shell, posix=True, punctuation_chars=";&|()<>{}\n")
+      lexer.whitespace, lexer.whitespace_split = " \t\r", True
+      tokens = list(lexer)
+    except ValueError:
+      return command
+
+    nested = {"bash", "sh", "zsh", "dash", "ksh", "eval", "xargs", "source", "."}
+    assignment = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+    def executable(index):
+      """Resolves common argv wrappers without treating their data as commands."""
+      while index < len(tokens):
+        word = tokens[index]
+        if assignment.match(word):
+          index += 1
+          continue
+        name = posixpath.basename(word)
+        if name not in {"env", "timeout", "gtimeout", "command", "exec", "nohup"}:
+          return name
+        index += 1
+        while index < len(tokens) and tokens[index].startswith("-"):
+          option = tokens[index]
+          if name == "env" and (option in ("-S", "--split-string") or option.startswith("--split-string=")):
+            return "eval"  # env -S executes a string; keep its contents for review
+          if name == "command" and option in ("-v", "-V"):
+            return ""  # command lookup, not execution
+          takes_value = (
+              name == "env" and option in ("-u", "--unset", "-C", "--chdir", "-a", "--argv0")
+              or name in ("timeout", "gtimeout") and option in ("-k", "--kill-after", "-s", "--signal")
+              or name == "exec" and option == "-a"
+          )
+          index += 2 if takes_value else 1
+          if option == "--":
+            break
+        if name in ("timeout", "gtimeout"):
+          index += 1  # duration, followed by the actual command
+      return ""
+
+    at_command, skip_target, previous = True, False, ""
+    for index, word in enumerate(tokens):
+      if skip_target:
+        skip_target = False
+        continue
+      if word and all(c in ";&|(){}\n" for c in word):
+        at_command = True
+        previous = ""
+        continue
+      if at_command:
+        if word in {"if", "then", "elif", "else", "while", "until", "do", "!"} or assignment.match(word):
+          continue
+        if word and all(c in "<>" for c in word):
+          skip_target = True
+          continue
+        if word.isdigit() and index + 1 < len(tokens) and set(tokens[index + 1]) <= set("<>"):
+          continue  # descriptor before a leading redirect
+        previous = executable(index)
+        if previous in nested:
+          return command
+        at_command = False
+      elif previous == "find" and word in {"-exec", "-execdir", "-ok", "-okdir"}:
+        if executable(index + 1) in nested:
+          return command
+    return re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", '""', shell, flags=re.S)
 
   @staticmethod
   def python_writes_outside_tmp(command: str) -> bool:

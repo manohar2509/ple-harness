@@ -1,71 +1,84 @@
 # Development status
 
-Last updated: 2026-12-16. Active development branch: `working`.
+Review snapshot: commit `1012ee6943fd2d4fe0048b631eaa20ee56192031` and the
+subsequent reviewer-guard/finalization fixes. This remains a reliability-focused
+development harness with unresolved task-solving performance, not a validated
+competition-ready entry.
 
-## Repo and upstream
+## Evidence and models
 
-- Standalone harness repo, based on Google's `google-research/ple` `custom-openai`
-  sample at PLE commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`. `taskbridge.py`
-  and `requirements.txt` match it; the rest is reworked (see `README.md`).
-- `submission.yaml` declares the placeholder `google-cloud/gpt-oss-120b`. The final
-  model is not chosen.
+- Based on Google's `custom-openai` sample at PLE commit
+  `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`; protocol, dependencies and agent
+  stages have since changed.
+- The entry declares `google-cloud/gpt-oss-120b`. Confirm the currently supported
+  final model before release. Local Qwen, Bedrock gpt-oss, and GLM-5 trials are
+  development evidence; GLM-5 trials do not validate a different final model.
+- The original 29-task baseline mixed 14 measured cases, 12 image-build failures
+  and three not-run tasks. Its mean was 0.007964. The measured subset still had
+  11 zeros and a mean of about 0.01650.
+- Memo trials improved from zero to 0.201923 with gpt-oss and 0.259615 with GLM-5,
+  using a gpt-oss judge. These mostly single-task, bundled comparisons do not
+  establish a general improvement or official-judge performance.
+- The cross-task A/B comparison scored zero on cooling, wind and specifications
+  in both arms; cable scored zero versus 0.022409. Application-image failures
+  prevented live MCP quality comparisons. The two run-13 tasks were cancelled
+  without a verifier result.
+- The workspace's detailed report and evidence are next to this repository:
+  `../HARNESS_REAL_RUN_REVIEW.md` and `../review-evidence-2026-12-16/`.
 
-## Models used in development
+## Implemented safeguards
 
-- Qwen3.6-35B over an SSH tunnel (free, slow, 32k context): `local/submission.qwen.yaml`.
-- gpt-oss-120b on AWS Bedrock: `local/submission.bedrock.yaml`. Paid runs go through
-  `spend.py` with a $50 ceiling. The Google key is not used.
-- `DOCKER_DEFAULT_PLATFORM=linux/amd64` is needed on this Mac. Only 5 task images are built.
+- Exact task-local archives for projected results and removed history, bounded
+  archive storage, transactional compaction, source/version-bound extraction,
+  image uncertainty, and next-request token/byte admission.
+- Bounded native MCP schemas with complete deferred discovery, exact rich-result
+  receipts, strict JSON parsing and same-server observation before explicitly
+  retrying an unknown mutation.
+- Version-bound requirement evidence, UNKNOWN for incomplete checks, complete
+  reviewer snapshots, verified restores, matching incumbent/ledger restoration,
+  and invalidation of stale reviews after artifact or answer edits.
+- Reviewer shell checks distinguish read-only Python/data from shell writes.
+  These heuristic guards and file snapshots cannot undo application changes.
 
-## Verification
+## Verification and its limits
 
-- `python3 tests/run_scenarios.py` (406 scenarios), `tests/test_checks.py` and
-  `tests/test_intake.py` pass. They use a fake model and a fake task protocol.
-- Nothing has run on a real frontier model. No canary (a matched run on one) has
-  been approved, so there is no score or cost comparison with the original harness.
-- `artifacts/` was last regenerated on 2026-12-09 and is stale.
+`tests/run_all.py` serializes nine suites. Both the default fixture profile and
+`PROFILE=production` pass the 467 scripted scenarios and focused adversarial
+tests in the review snapshot. The final validation receipt records exact source
+hashes and any subsequent finalization tests. Fake models establish control-flow
+properties; they do not establish engineering quality or real MCP success.
 
-## Not done
+The declared entry passed `kit validate`; its pinned Python 3.12 runtime built
+and imported with networking disabled and a read-only filesystem under the
+competition CPU/memory limits. This is not a completed `kit check` or a new paid
+benchmark run.
 
-- A typed facts store extending the requirement ledger.
-- Claude cache breakpoints, compaction-threshold and effort tuning (need a real endpoint).
-- Release steps: choose the final `google-cloud/<id>`, regenerate `artifacts/`, remove
-  the planning notes, set the AWS budget alert.
+No paid inference was started by this review. The local spend estimate was about
+$53.38 against the current $57 development ceiling. Unknown prices and interrupted
+runs make that an estimate, not a billing guarantee. Reconcile costs and build
+readiness before another paid run.
 
-## Competition deadline and deliverables
+## Remaining work
 
-Checked on 2026-12-09: the Kaggle page showed the competition closing in about
-one month. Kaggle-derived listings give the final cutoff as 2027-01-05 23:59
-UTC (2027-01-06 05:29 in India Standard Time). Recheck the
-[live Kaggle page](https://www.kaggle.com/competitions/physical-engineerings-last-exam)
-before planning a final upload because Kaggle's displayed deadline is the
-authority.
+1. Prebuild and start the selected task images; distinguish infrastructure,
+   usable-output, verifier and solver outcomes.
+2. Add generic execution receipts for requested runnable deliverables, schema
+   and numeric validation, and complete entity/file/action coverage.
+3. Connect governing criteria and computed evidence to explicit decisions;
+   generate repeated numerical content from one canonical result and verify all
+   surviving sections after repair.
+4. Measure reviewer/recovery progress, compaction fidelity and live MCP readback.
+   A smaller prompt or longer run is not itself a quality improvement.
+5. Run matched heterogeneous evaluations at fixed model, judge, task revision,
+   effort and budget; expand to all development tasks and another model family.
+6. Run full current `kit check`, regenerate matching artifacts through the
+   evaluator, and validate the exact final tree. The current artifact structure
+   is accepted, but 28/29 task directories are missing, the historical recorded
+   task claimed zero, and the harness has changed since export.
+7. Verify the live competition deadline, model list, submission and Writeup
+   requirements. Historical saved deadline/model lists are not authoritative.
 
-The final entry is a Kaggle Writeup (up to 2,000 words) and a public GitHub
-commit linked under Project Links. Include that commit's 40-character SHA at
-the top of the Writeup. The Writeup needs all five rubric areas, a cover image,
-and three figures: architecture, score versus cost, and dev-task failure
-breakdown. The repo needs the competition `google-cloud/<id>` model config,
-harness server, Apache-2.0 or MIT license, and unpacked dev artifacts. Keep
-score, judge/model, runtime, token/cost records and run IDs for the cross-model
-and scaling analysis.
-
-## Before calling the entry submission-ready
-
-1. Run a canary on a real frontier model (not yet approved). The old Qwen 14B setup
-   scored 0 on three single-task trials in December; the harness has changed a lot since.
-2. Re-run `wind-diaphragm-shear`; inspect the grade and trajectory, not just the
-   harness check. Keep improving the harness until it creates substantive,
-   valid deliverables.
-3. Run the full 29-task dev set with the intended judge, record scores and
-   costs, and validate `artifacts/` with `kit artifacts`.
-4. Test a second model family and retain run IDs, judge model, scores, runtime,
-   and token/cost data for the Kaggle Writeup.
-5. Select one of the currently supported `google-cloud/<id>` models in the
-   submission config and run final `kit check` and `kit artifacts` against the
-   same committed harness/artifact tree.
-6. Complete the Kaggle Writeup (max 2,000 words) and required figures before
-   submitting. Confirm the live Kaggle deadline and requirements at that time.
-
-Do not describe this repo as fully evaluated or submission-ready until these
-steps are complete.
+The live competition guide and local fair-play rules govern release. Keep grader,
+reference and prior-artifact analysis outside runtime; add no task-ID branches or
+expected answers. Do not present the entry as fully evaluated until the evidence
+above exists.
