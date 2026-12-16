@@ -1167,3 +1167,36 @@ setg("TURN_LOG", False)
 s = Session("go"); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
 check("telemetry: with logging off the call counter still counts", a.calls_made == 2, str(a.calls_made))
 setg("TURN_LOG", True)
+
+# --- compaction as a transaction
+def tx_agent(instruction="Write `output/a.csv`.", turns=30, size=8000):
+  setg("COMPACT_AT_TOKENS", 20000); setg("KEEP_RECENT_RESULTS", 12)
+  a = serve.Agent(Session(instruction))
+  a.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "i"}, {"role": "user", "content": "TASKSPEC " + "q" * 500}]
+  a.pinned = 3
+  for turn in range(turns):
+    a.messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": str(turn), "type": "function", "function": {"name": "bash", "arguments": "{}"}}]})
+    a.messages.append({"role": "tool", "tool_call_id": str(turn), "content": "y" * size})
+  a.prompt_tokens = a.estimate_prompt_tokens(); return a
+def tx(a, step):
+  script[:] = [step]; requests.clear(); n = len(a.messages)
+  got = asyncio.run(a.compact()); return got, n
+setg("COMPACT_TX", True)
+good_notes = "Task: write output/a.csv. " + "Found the limit in spec 3.2 (40 mm). " * 12
+a = tx_agent(); got, n = tx(a, say(good_notes))
+check("compaction tx: good notes replace the turns", len(a.messages) < n and a.messages[3]["content"].startswith(serve.NOTES_HEAD), f"{n} -> {len(a.messages)}")
+a = tx_agent(); got, n = tx(a, lambda body: ("textlen", good_notes))
+check("compaction tx: notes cut at the output limit keep the turns", not any(str(m.get("content")).startswith(serve.NOTES_HEAD) for m in a.messages) and len(a.messages) == n and any("output limit" in l for l in a.session.logs), str(a.session.logs[-2:]))
+a = tx_agent(); got, n = tx(a, say("short"))
+check("compaction tx: trivially short notes keep the turns", len(a.messages) == n)
+a = tx_agent(); got, n = tx(a, say("Notes about nothing in particular. " * 12))
+check("compaction tx: notes that name no deliverable keep the turns", len(a.messages) == n and any("none of the deliverables" in l for l in a.session.logs))
+setg("NOTES_CHARS", 900000)
+a = tx_agent(); got, n = tx(a, say("output/a.csv " + "z" * 400000))
+setg("NOTES_CHARS", 30000)
+check("compaction tx: notes that do not shrink the request are not used", len(a.messages) == n and not any(str(m.get("content")).startswith(serve.NOTES_HEAD) for m in a.messages) and any("would not shrink" in l for l in a.session.logs), str(a.session.logs[-2:]))
+check("compaction tx: a refused replacement leaves no saved notes behind", a.notes_texts == [])
+setg("COMPACT_TX", False)
+a = tx_agent(); got, n = tx(a, say("short"))
+check("COMPACT_TX=0: any non-empty notes replace the turns", len(a.messages) < n)
+setg("COMPACT_TX", True)

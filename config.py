@@ -630,6 +630,10 @@ CATALOG_MAX_NAMES = int(os.environ.get("CATALOG_MAX_NAMES", "80"))
 # saved; a task-tool call may not run into the final-summary reserve (0: off)
 LEDGER_FRESH = os.environ.get("LEDGER_FRESH", "1") != "0"
 MCP_TIME_CAP = os.environ.get("MCP_TIME_CAP", "1") != "0"
+# compaction replaces the history only with notes that were not cut at the output
+# limit, are not trivially short, name a deliverable, and make the request smaller;
+# otherwise the history is kept (0: any non-empty notes replace it)
+COMPACT_TX = os.environ.get("COMPACT_TX", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

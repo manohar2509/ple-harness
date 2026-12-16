@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import posixpath
 import re
 import openai
 import taskbridge
-from config import NEXT_BUDGET, CLIP_MARK, COMPACT_POINTER, INCOMPLETE, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import COMPACT_TX, NEXT_BUDGET, CLIP_MARK, COMPACT_POINTER, INCOMPLETE, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
-from core.util import clip, image_parts, visible
+from core.util import named_outputs, clip, image_parts, visible
 
 
 class Context:
@@ -325,10 +326,25 @@ class Context:
           "context: the notes came back empty, so the turns are kept"
       )
       return await give_up()
-    if notes.finish == "length":
+    if COMPACT_TX:
+      # the history is replaced only by notes that can stand in for it
+      if notes.finish == "length":
+        await self.session.log("context: the notes hit the output limit, so the turns are kept")
+        return await give_up()
+      if len(text) < 200:
+        await self.session.log("context: the notes are too short to stand in for the turns, so they are kept")
+        return await give_up()
+      needed = [posixpath.basename(p) for p in named_outputs(self.session.instruction)]
+      if needed and not any(n in text for n in needed):
+        await self.session.log("context: the notes name none of the deliverables, so the turns are kept")
+        return await give_up()
+    elif notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     await cut_old()
+    before = self.estimate_prompt_tokens()
+    backup = self.messages
     saved = ""
+    kept_notes = list(self.notes_texts)
     if NOTES_KEEP:
       self.notes_texts.append(text)
       text = self.joined_notes()
@@ -353,10 +369,16 @@ class Context:
         }]
         + self.messages[cut:]
     )
+    after = self.estimate_prompt_tokens()
+    if COMPACT_TX and after >= before * 0.95:
+      # a replacement that does not make the request smaller is not a compaction
+      self.messages, self.notes_texts = backup, kept_notes
+      await self.session.log(f"context: the notes would not shrink the request ({before} to {after} tokens), so the turns are kept")
+      return await give_up()
     await self.session.log(
         f"context: replaced {cut - self.pinned} messages with notes"
     )
-    self.prompt_tokens = self.estimate_prompt_tokens()
+    self.prompt_tokens = after
     return True
 
   def joined_notes(self) -> str:

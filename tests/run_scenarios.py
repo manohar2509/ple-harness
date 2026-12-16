@@ -62,6 +62,7 @@ if os.environ.get("PROFILE") != "production":
   setg("LEDGER_REQUIRED", False)
   setg("REVIEW_BASH_GUARD", False)
   setg("INCUMBENT", False)
+  setg("COMPACT_TX", False)
 
 class Session:
   mcp_servers = []
