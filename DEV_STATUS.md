@@ -39,9 +39,13 @@ and most of the summary stays; an unknown tool's error lists the tools):
   and checks resolve. Run 14 wrote and checked `/filesystem/output/...` instead.
 - **No finish checks before work (D2).** An answer before any tool ran gets a
   short nudge (3 at most), not source pastes.
-- **Inventory and reading (D3, D5).** The preflight lists every file by folder;
-  long standards and library folders are searched, not demanded as unread;
-  ranking is length-aware; files shown whole count as read.
+- **Inventory and reading (D3, D4, D5).** The preflight lists every file by
+  folder (a count per folder past its bound); long standards and library folders
+  are searched, not demanded as unread; ranking is length-aware and puts the
+  documents the task names first; files shown whole count as read and are not
+  quoted again (a `task.md` the instruction already holds is not repeated: about
+  14,000 characters saved per call on lv-cable); a name that is not a file costs
+  no failed read.
 - **Content checks (D7).** Zip members against the task's list and count,
   placeholder values, `UNRESOLVED` markers, near-empty reports; notes for repeated
   rows and for "one row per X" tables that miss items a source table lists.
@@ -49,7 +53,7 @@ and most of the summary stays; an unknown tool's error lists the tools):
   missing, the schedule nested under `output/`, 32 identical rows, invented
   circuit IDs), the wind placeholders and stub PDF, the division near-empty
   specifications and cooling's 1 of 8 circuits. Runs 9, 12, 13, base29 and abl2A
-  show no false alarms.
+  show no false alarms. Workbook sheets are named as the workbook names them.
 - **Prompt (D8).** Plan, read, search, compute; never invent;
   `UNRESOLVED(...)` until derived; scratch in `/tmp/ple_work/scratch`.
 - **One completion audit (D9)** in place of the separate finish gates; at most 3
@@ -58,6 +62,9 @@ and most of the summary stays; an unknown tool's error lists the tools):
   Reviewer one effort level up with the zip list and audit findings; the list is
   seeded from the task's asks and its open rows are not faults; lenient JSON
   strings and a tool list for an unknown tool; unviewed images named.
+
+The test suites now remove the temporary folders they make (each scenario run
+used to leave about 500 behind).
 
 Not yet measured: no paid run has used these changes. They remove failures the
 harness itself caused; whether the model then produces correct engineering
