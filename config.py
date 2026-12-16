@@ -240,6 +240,8 @@ DRAFT_NOTE = (
     " it.]"
 )
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# with a deadline, the most retries of one call (about an hour at the longest wait)
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "30"))
 # honour a Retry-After header (up to 300 s) and spread each wait by +-20% (0: the
 # fixed waits)
 RETRY_SMOOTHING = os.environ.get("RETRY_SMOOTHING", "1") != "0"
@@ -445,6 +447,12 @@ TEXT_CALLS_STRICT = os.environ.get("TEXT_CALLS_STRICT", "1") != "0"
 # an HTTP 413 drops older images, compacts or cuts unread results and retries,
 # instead of ending the run (0: the old end)
 REQUEST_TOO_LARGE = os.environ.get("REQUEST_TOO_LARGE", "1") != "0"
+# an MCP tool is read-only if any word of its name reads (`email_list`) and none
+# writes (0: only the first word counts)
+READ_NAME_ANYWHERE = os.environ.get("READ_NAME_ANYWHERE", "1") != "0"
+# read_file: an end before the start is an error, a binary or missing file points
+# to its text copy, and a slice of a file over 10 MB is cut out in the container
+READ_HINTS = os.environ.get("READ_HINTS", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

@@ -24,8 +24,9 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
+from intake import TEXT_DIR
 from core.util import encode_image, parse_region, unique_name
 
 
@@ -326,6 +327,22 @@ class Tools:
         f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
     )
 
+  async def text_copy(self, path: str) -> str:
+    """Returns the scan's text copy of `path`, or "" if there is none."""
+    full = self.path(path)
+    rel = posixpath.relpath(full, self.session.workdir)
+    for name in (rel, rel[:-4] if rel.endswith(".txt") else None):
+      if not name or name.startswith(".."):
+        continue
+      copy = f"{TEXT_DIR}/{name}.txt"
+      try:
+        found = await self.session.exec(f"[ -e {shlex.quote(copy)} ] && echo yes", 15)
+      except taskbridge.TaskError:
+        return ""
+      if "yes" in found.get("output", ""):
+        return copy
+    return ""
+
   async def read_file(
       self, path: str, start_line: int | None = None, end_line: int | None = None
   ) -> str:
@@ -339,15 +356,32 @@ class Tools:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
-    data = await self.session.read_file(self.path(path))
+    if start_line and end_line and int(end_line) < int(start_line):
+      return "error[permanent]: end_line must not be before start_line"
+    try:
+      data = await self.session.read_file(self.path(path))
+    except taskbridge.TaskError as exc:
+      if READ_HINTS and "10 MB" in str(exc) and (start_line or end_line):
+        # too big for one read: let the container cut the lines out
+        first, last = int(start_line or 1), int(end_line or 100000000)
+        out = await self.session.exec(
+            f"sed -n '{first},{last}p' {shlex.quote(self.path(path))}", 60
+        )
+        return out.get("output", "") or "(no such lines)"
+      copy = await self.text_copy(path) if READ_HINTS else ""
+      if copy:
+        raise taskbridge.TaskError(f"{exc}; the scan has its text at {copy}") from exc
+      raise
     if VIEW_IMAGES and re.search(
         r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I
     ):
       return f"{path} is an image ({len(data)} bytes); look at it with view_image"
     if b"\0" in data[:8192]:
+      copy = await self.text_copy(path) if READ_HINTS else ""
       return (
-          f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
-          " (python3, unzip -l, ...)"
+          f"{path} is a binary file ({len(data)} bytes); "
+          + (f"its text is at {copy}; read that" if copy else
+             "inspect it with bash (python3, unzip -l, ...)")
       )
     text = data.decode("utf-8", "replace")
     if READ_SLICES and (start_line or end_line):
