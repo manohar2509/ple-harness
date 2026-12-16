@@ -29,12 +29,15 @@ SAVE = r'''
 import json, os, subprocess, sys
 root, mark, tar, listing, manifest, cap = sys.argv[1:7]
 since = os.path.getmtime(mark) if os.path.exists(mark) else 0
-files, changed, total, sizes = [], [], 0, {}
+files, changed, total, sizes, links = [], [], 0, {}, []
 for folder, dirs, names in os.walk(root):
     dirs[:] = [d for d in dirs if d != ".git"]
     for n in names:
         p = os.path.join(folder, n)
-        if os.path.islink(p) or not os.path.isfile(p):
+        if os.path.islink(p):
+            links.append(p)  # kept in the listing so a restore leaves it alone
+            continue
+        if not os.path.isfile(p):
             continue
         st = os.stat(p)
         files.append(p)
@@ -43,7 +46,8 @@ for folder, dirs, names in os.walk(root):
         if st.st_mtime > since:
             changed.append(p)
 files.sort()
-open(listing, "w").write("\n".join(files) + ("\n" if files else ""))
+listed = sorted(files + links)
+open(listing, "w").write("\n".join(listed) + ("\n" if listed else ""))
 json.dump(sizes, open(manifest, "w"))
 whole = total <= int(cap)
 chosen = files if whole else changed
