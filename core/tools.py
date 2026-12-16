@@ -25,7 +25,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
@@ -408,6 +408,44 @@ class Tools:
         return f"{TEXT_DIR}/{name}.txt"
     return ""
 
+  async def read_range(self, path: str, start_line: Any, end_line: Any) -> str | None:
+    """Reads some lines of a text file in the container, moving only those lines.
+
+    Returns:
+      The lines with their header, or `None` when the whole-file read should
+      decide (a binary file or an image, a missing file, a failed command).
+    """
+    if re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp|pdf)$", path, re.I):
+      return None
+    first = max(1, int(start_line or 1))
+    last = int(end_line or 10**9)
+    script = (
+        "import sys, json\n"
+        "p, a, b = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
+        "f = open(p, 'rb')\n"
+        "if b'\\0' in f.read(8192):\n"
+        "    print(json.dumps({'binary': True})); sys.exit(0)\n"
+        "f.seek(0); total = 0; out = []; size = 0\n"
+        "for line in f:\n"
+        "    total += 1\n"
+        "    if a <= total <= b and size < 2_000_000:\n"
+        "        s = line.decode('utf-8', 'replace').rstrip('\\r\\n'); out.append(s); size += len(s) + 1\n"
+        "print(json.dumps({'total': total, 'lines': out, 'first': a}))\n"
+    )
+    try:
+      result = await self.session.exec(
+          f"python3 -c {shlex.quote(script)} {shlex.quote(self.path(path))} {first} {last}", 120
+      )
+      data = json.loads(result["output"].strip().splitlines()[-1])
+    except (taskbridge.TaskError, ValueError, IndexError, KeyError):
+      return None
+    if data.get("binary") or "total" not in data:
+      return None
+    total, lines = int(data["total"]), data["lines"]
+    if first > total:
+      return f"error: {path} has only {total} lines"
+    return f"[lines {first}-{min(total, last, first + len(lines) - 1)} of {total}]\n" + "\n".join(lines)
+
   async def read_file(
       self, path: str, start_line: int | None = None, end_line: int | None = None
   ) -> str:
@@ -423,6 +461,10 @@ class Tools:
     """
     if start_line and end_line and int(end_line) < int(start_line):
       return "error[permanent]: end_line must not be before start_line"
+    if RANGED_READS and READ_SLICES and (start_line or end_line):
+      ranged = await self.read_range(path, start_line, end_line)
+      if ranged is not None:
+        return ranged
     try:
       data = await self.session.read_file(self.path(path))
     except taskbridge.TaskError as exc:

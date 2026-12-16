@@ -1212,3 +1212,23 @@ setg("MCP_IMAGE_SAVE", False)
 o = rs({"content": [{"type": "image", "data": _png64, "mimeType": "image/png"}]}); a.mcp = {"app__chart": (o, {"name": "chart"})}
 check("MCP_IMAGE_SAVE=0: no copy", "saved at" not in asyncio.run(a.run_tool("app__chart", {})))
 setg("MCP_IMAGE_SAVE", True)
+
+# --- ranged reads move only the lines
+s = Session(); a = serve.Agent(s)
+open(os.path.join(s.workdir, "big.txt"), "w").write("".join(f"line {i}\n" for i in range(1, 5001)))
+reads = []
+orig = s.read_file
+async def spy(path): reads.append(path); return await orig(path)
+s.read_file = spy
+r = asyncio.run(a.read_file("big.txt", 100, 103))
+check("ranged read: the lines and the header are right", r == "[lines 100-103 of 5000]\nline 100\nline 101\nline 102\nline 103", r[:80])
+check("ranged read: the file itself was not transferred", reads == [], str(reads))
+check("ranged read: past the end is an error", asyncio.run(a.read_file("big.txt", 6000, 6010)).startswith("error: big.txt has only 5000 lines"))
+r = asyncio.run(a.read_file("big.txt", 4990, 9999))
+check("ranged read: an end past the file is cut to the file", r.startswith("[lines 4990-5000 of 5000]"), r[:40])
+open(os.path.join(s.workdir, "bin.dat"), "wb").write(b"\0\1\2" * 100)
+check("ranged read: a binary file falls back to the whole-file notice", "binary file" in asyncio.run(a.read_file("bin.dat", 1, 5)))
+setg("RANGED_READS", False)
+reads.clear(); asyncio.run(a.read_file("big.txt", 1, 3))
+check("RANGED_READS=0: the whole file is read", reads == [a.path("big.txt")] or len(reads) == 1)
+setg("RANGED_READS", True)

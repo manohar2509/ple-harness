@@ -637,6 +637,9 @@ COMPACT_TX = os.environ.get("COMPACT_TX", "1") != "0"
 # an image a task tool returned is saved in the task container, and its path is told
 # (0: it is only shown once)
 MCP_IMAGE_SAVE = os.environ.get("MCP_IMAGE_SAVE", "1") != "0"
+# a read of some lines moves only those lines from the container, not the whole file
+# (0: the whole file is read and cut here)
+RANGED_READS = os.environ.get("RANGED_READS", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
