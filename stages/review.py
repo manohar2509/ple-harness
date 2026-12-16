@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import ARTIFACT_HASH, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import ARTIFACT_HASH, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -102,7 +102,10 @@ class Review:
     """Restores the workspace to what `review` saved, and logs any damage."""
     try:
       back = snapshot.parse(await self.session.exec(
-          snapshot.restore_command(self.session.workdir, SNAPSHOT), 300))
+          snapshot.restore_command(self.session.workdir, SNAPSHOT),
+          self.gate_timeout(300)))
+    except taskbridge.Cancelled:
+      return  # the task is over; there is nobody to put the files back for
     except taskbridge.TaskError as exc:
       await self.session.log(f"checker: could not restore the files ({str(exc)[:200]})")
       return
@@ -241,8 +244,14 @@ class Review:
         "An independent checker reviewed the work and reported the following."
         " Confirm each point against the sources before changing anything, since"
         " the checker can be wrong, and fix those that hold without breaking"
-        f" what already works (the files as they were are in {SNAPSHOT}, to"
-        " unpack with tar -xPf if a change makes things worse). Then answer"
-        " with your final summary of the deliverables, complete in itself.\n\n"
+        " what already works"
+        + (
+            " (if a change makes things worse, it is undone for you)."
+            if REVIEW_NO_TAR
+            else f" (the files as they were are in {SNAPSHOT}, to unpack with"
+            " tar -xPf if a change makes things worse)."
+        )
+        + " Then answer with your final summary of the deliverables, complete"
+        " in itself.\n\n"
         + clip(report, TOOL_RESULT_CHARS)
     )

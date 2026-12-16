@@ -113,3 +113,27 @@ class Quality:
         + "\nFix what the task requires, then answer with a summary of the"
         " deliverables."
     )
+
+  async def repair_gate(self) -> str:
+    """Returns the faults a repair left, as a message to the worker, or "".
+
+    This is one extra look after the worker answers a review's findings, so a
+    fault the repair left is fixed, not answered by putting everything back.
+    """
+    problems = []
+    missing = await self.missing_outputs() if OUTPUT_CHECK else []
+    if missing:
+      problems.append("These files named in the task do not exist: " + ", ".join(missing))
+    faults = await self.code_faults() if self.tool_calls_run else []
+    if faults:
+      problems.append(
+          "Automatic checks of the files found these faults:\n"
+          + "\n".join(f"- {f}" for f in faults)
+      )
+    if not problems:
+      return ""
+    return (
+        "After your repair:\n" + "\n\n".join(problems)
+        + "\nFix what the task requires, then answer again with your final"
+        " summary."
+    )

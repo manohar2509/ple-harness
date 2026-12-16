@@ -72,6 +72,7 @@ class Budget:
                 tool_choice="none",
                 reserve=max(self.reserve - 120, 0),
                 head=None,
+                effort=SIDE_EFFORT or None,
             )).text
         )
       except (CutOff, openai.OpenAIError, OutOfTime):

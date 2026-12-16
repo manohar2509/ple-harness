@@ -453,6 +453,11 @@ READ_NAME_ANYWHERE = os.environ.get("READ_NAME_ANYWHERE", "1") != "0"
 # read_file: an end before the start is an error, a binary or missing file points
 # to its text copy, and a slice of a file over 10 MB is cut out in the container
 READ_HINTS = os.environ.get("READ_HINTS", "1") != "0"
+# the worker is not told how to unpack the review's backup (a model ran it over
+# the workspace), and a repair that left faults gets one look to fix them before
+# any rollback (0: the old text, and rollback at once)
+REVIEW_NO_TAR = os.environ.get("REVIEW_NO_TAR", "1") != "0"
+REPAIR_RECHECK = os.environ.get("REPAIR_RECHECK", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import EMPTY_GATES, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only
 from core.budget import Budget
 from core.context import Context
@@ -46,6 +46,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       self.tools.append(LEDGER_TOOL)
     self.ledger: dict[str, dict[str, str]] = {}
     self.ledger_checked = False
+    self.repair_rechecked = False  # the repair got one look for faults
     self.verdict: dict[str, str] = {}  # the last review: state and artifact hash
     self.ledger_asked = False  # the empty list was pointed out once
     self.reviews = 0
@@ -353,6 +354,13 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             self.messages.append({"role": "user", "content": note})
             continue
         if visible(reply.text) or nudges >= 2:
+          if self.repairing and not reviewing and REPAIR_RECHECK and REPAIR_GUARD and not self.repair_rechecked:
+            self.repair_rechecked = True
+            note = await self.repair_gate()
+            if note:
+              nudges = 0
+              self.messages.append({"role": "user", "content": note})
+              continue
           if self.repairing and not reviewing:
             text = await self.check_repair(text)
           if not reviewing:
