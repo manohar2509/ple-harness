@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import ARGS_REPAIR, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import ARGS_REPAIR, ASK_WORDS, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -150,6 +150,24 @@ def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | 
     except json.JSONDecodeError as exc:
       error = exc
   return None
+
+
+def instruction_asks(instruction: str, limit: int = 30) -> list[str]:
+  """Returns the sentences of a task's instruction that ask for something.
+
+  Args:
+    instruction: The task text.
+    limit: The most sentences returned.
+
+  Returns:
+    The sentences, in order, each cut to 280 characters.
+  """
+  asks = []
+  for part in re.split(r"(?<=[.?!:;])\s+|\n+", instruction):
+    part = " ".join(part.split())
+    if len(part) > 25 and ASK_WORDS.search(part):
+      asks.append(part[:280])
+  return asks[:limit]
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:

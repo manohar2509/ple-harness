@@ -21,8 +21,8 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
-from core.util import named_outputs
+from config import INSTRUCTION_MIN_ASKS, INSTRUCTION_MIN_SEC, UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
+from core.util import instruction_asks, named_outputs
 
 
 class Quality:
@@ -60,6 +60,25 @@ class Quality:
       return []
     lines = set(result.get("output", "").splitlines())
     return [p for p in paths if p in lines]
+
+  def instruction_note(self) -> str:
+    """Returns the instruction's own asks as a list to check the deliverable against, or "".
+
+    Empty when the task asks for too little to be worth a pass, or when little time is left.
+    """
+    left = self.session.time_left()
+    asks = instruction_asks(self.session.instruction)
+    if len(asks) < INSTRUCTION_MIN_ASKS or (left is not None and left < INSTRUCTION_MIN_SEC):
+      return ""
+    return (
+        "Before you finish, check your work against what the task itself asks for. Each numbered line is a"
+        " sentence of the task that asks for something. For each one, open the deliverable (not your memory"
+        " of it) and find where it is stated. A sentence can hold several asks: every number, comparison,"
+        " ruling, name, disposition and wording requested must be in the deliverable in words a reader can"
+        " find. Fix what is missing, vague or wrong in the files now. Answer with your summary only when each is"
+        " covered, and do not list what you checked unless something was missing.\n"
+        + "\n".join(f"{i}. {a}" for i, a in enumerate(asks, 1))
+    )
 
   async def code_faults(self) -> list[str]:
     """Returns the faults the code checks find in the created files."""

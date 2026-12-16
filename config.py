@@ -665,6 +665,17 @@ EMPTY_FALLBACK = os.environ.get("EMPTY_FALLBACK", "1") != "0"
 # the end (`"]}`) is run as the model meant it; a rejection shows where the error is
 # (0: every invalid call is rejected)
 ARGS_REPAIR = os.environ.get("ARGS_REPAIR", "1") != "0"
+# before the review, a task that asks for several things gets its own sentences back as
+# a numbered list: the worker must find each ask in the deliverable and fix any that is
+# missing (INSTRUCTION_ROUNDS times; 0 turns it off). Skipped for a task with fewer than
+# INSTRUCTION_MIN_ASKS asks, or with under INSTRUCTION_MIN_SEC left.
+INSTRUCTION_ROUNDS = int(os.environ.get("INSTRUCTION_ROUNDS", "1"))
+INSTRUCTION_MIN_ASKS = int(os.environ.get("INSTRUCTION_MIN_ASKS", "3"))
+INSTRUCTION_MIN_SEC = int(os.environ.get("INSTRUCTION_MIN_SEC", "600"))
+ASK_WORDS = re.compile(
+    r"\b(?:need|needs|tell|state|give|include|settle|report|list|confirm|show|explain|say|provide|identify|decide|"
+    r"whether|what|which|how|must|should|has to|have to|required?|want|wants|compute|calculate|compare|record|name|"
+    r"cite|flag|note|disposition|attach|write|save|produce|draft|prepare)\b", re.I)
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

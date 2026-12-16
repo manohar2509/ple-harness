@@ -1326,3 +1326,25 @@ check("args: a truncated call is still rejected", isinstance(_pa({"arguments": '
 setg("ARGS_REPAIR", False); check("ARGS_REPAIR=0: the stray bracket is rejected", isinstance(_pa({"arguments": '{"a": "x"]}'}), str)); setg("ARGS_REPAIR", True)
 a, out = run(Session(), [lambda body: ("rawcall", "bash", '{"command": "echo hi"]}'), say("Done.")])
 check("args: the repaired call ran in a run", any("hi" in str(m.get("content")) for m in a.messages if m.get("role") == "tool"), str([m.get("content") for m in a.messages][-3:])[:200])
+
+# --- instruction check
+from core.util import instruction_asks as _ia
+long_task = ("I need the error and the acceptance criterion. Tell me whether the model passed. "
+             "State the largest prediction that would pass. Save the memo as `output/memo.md`. The weather was fine that day.")
+asks = _ia(long_task)
+check("instruction: the sentences that ask for something are listed, the others not", len(asks) == 4 and not any("weather" in x for x in asks), str(asks))
+setg("CHECK_ROUNDS", 0)
+s = Session(long_task)
+a, out = run(s, [call("bash", command="mkdir -p output && echo memo > output/memo.md"), say("Done."), say("Covered all.")])
+note = [r["messages"][-1]["content"] for r in requests if "numbered line" in str(r["messages"][-1]["content"])]
+check("instruction: the asks come back once as a numbered list before the end", len(note) == 1 and "1. I need the error" in note[0] and out == "Covered all.", f"{len(requests)} requests, {out!r}")
+check("instruction: it is logged", any("instruction check" in l for l in s.logs))
+s = Session("Write `output/a.csv`.")
+a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done.")])
+check("instruction: a task with fewer than 3 asks is not sent back", len(requests) == 2 and out == "Done.", f"{len(requests)}")
+setg("INSTRUCTION_ROUNDS", 0)
+s = Session(long_task); a, out = run(s, [call("bash", command="mkdir -p output && echo memo > output/memo.md"), say("Done.")])
+check("INSTRUCTION_ROUNDS=0: no check", out == "Done." and len(requests) == 2)
+setg("INSTRUCTION_ROUNDS", 1)
+s = Session(long_task, left=300.0); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
+check("instruction: with little time left it is skipped", out == "Done.", f"{len(requests)}")
