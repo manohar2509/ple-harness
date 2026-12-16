@@ -139,6 +139,21 @@ SNAPSHOT = "/tmp/ple_work/before_review.tar"
 # more faults than there were (0: keep the repair)
 REPAIR_GUARD = os.environ.get("REPAIR_GUARD", "1") != "0"
 REVIEW_BACKUP_MB = int(os.environ.get("REVIEW_BACKUP_MB", "500"))
+# a review is PASS, FIX or UNKNOWN: a PASS from a reviewer that opened or ran
+# nothing, an empty report and a crashed review are UNKNOWN (tried once more),
+# and the verdict is logged with a hash of the files it looked at
+REVIEW_TYPED = os.environ.get("REVIEW_TYPED", "1") != "0"
+ARTIFACT_HASH = r"""
+import hashlib, sys
+h = hashlib.sha256()
+for p in sys.argv[1:]:
+    try:
+        d = open(p, "rb").read()
+    except OSError:
+        d = b"?"
+    h.update(p.encode() + b"\0" + hashlib.sha256(d).digest())
+print(h.hexdigest())
+"""
 VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
 # looks up clauses and values in the source files, in the task container
 SOURCE_CHECK = r"""

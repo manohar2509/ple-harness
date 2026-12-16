@@ -46,6 +46,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       self.tools.append(LEDGER_TOOL)
     self.ledger: dict[str, dict[str, str]] = {}
     self.ledger_checked = False
+    self.verdict: dict[str, str] = {}  # the last review: state and artifact hash
     self.ledger_asked = False  # the empty list was pointed out once
     self.reviews = 0
     # seconds a reviewer must leave for the repair (None: this is the worker)
@@ -73,6 +74,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.cache_off = False
     self.saved_outputs = 0
     self.tool_calls_run = 0
+    self.tools_used = 0  # every tool call this agent made, a reviewer's too
     self.half_time_noted = False
     # messages at the head of the conversation that compaction never removes
     self.pinned = 2
@@ -353,6 +355,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         if visible(reply.text) or nudges >= 2:
           if self.repairing and not reviewing:
             text = await self.check_repair(text)
+          if not reviewing:
+            await self.final_verification()
           return text or ("" if reviewing else self.session.final_message)
         nudges += 1  # only consecutive empty turns end the run
         if reply.finish == "length" and LENGTH_EFFORT and self.effort:
@@ -379,6 +383,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       for call, args in zip(reply.calls.values(), arguments):
         if self.intake and not STRICT_READS:
           self.intake.saw(call["arguments"])
+        self.tools_used += isinstance(args, dict)
         result = (
             await self.timed_tool(call["name"], args)
             if isinstance(args, dict)

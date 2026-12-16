@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import ARTIFACT_HASH, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -116,12 +116,63 @@ class Review:
           f" {', '.join(back['damaged'][:5])}"
       )
 
+  async def artifact_hash(self, files: list[str]) -> str:
+    """Returns one sha256 over the paths and contents of `files`, or ""."""
+    if not files:
+      return ""
+    try:
+      result = await self.session.exec(
+          "python3 -c " + shlex.quote(ARTIFACT_HASH) + " "
+          + " ".join(shlex.quote(f) for f in sorted(files)),
+          120,
+      )
+      return result.get("output", "").strip().splitlines()[-1][:16]
+    except (taskbridge.TaskError, IndexError):
+      return ""
+
   async def review(self) -> str:
+    """Has a fresh reviewer check the work; a review that proves nothing is run again.
+
+    A PASS counts only if the reviewer opened or ran something, and a crashed or
+    empty review is UNKNOWN, not a pass. An UNKNOWN review is tried once more.
+
+    Returns:
+      The message that sends the findings back to the worker, or an empty string
+      if there are none.
+    """
+    state, text = await self.review_once()
+    if REVIEW_TYPED and state == "UNKNOWN":
+      left = self.session.time_left()
+      if left is None or left >= CHECK_MIN_SEC:
+        await self.session.log("checker: UNKNOWN, running it once more")
+        state, text = await self.review_once()
+    if REVIEW_TYPED:
+      await self.session.log(
+          f"checker: result {state} for artifacts {self.verdict.get('artifacts', '')}"
+      )
+    return text
+
+  async def final_verification(self) -> None:
+    """Logs whether the files are still the ones the last review looked at."""
+    if not REVIEW_TYPED or not self.verdict.get("artifacts"):
+      return
+    try:
+      now = await self.artifact_hash(await self.changed_files())
+    except taskbridge.TaskError:
+      return
+    same = now == self.verdict["artifacts"]
+    await self.session.log(
+        f"verification: {self.verdict['state']}, "
+        + ("the files are those it looked at" if same else
+           "the files changed after it (not re-reviewed)")
+    )
+
+  async def review_once(self) -> tuple[str, str]:
     """Has a fresh reviewer check the work, without letting it change any.
 
     Returns:
-      The message that sends its findings back to the worker, or an empty string
-      if it found nothing or could not run.
+      The state (PASS, FIX or UNKNOWN) and the message that sends its findings
+      back to the worker, or an empty string if there are none.
     """
     self.reviews += 1
     worker_said = self.session.final_message
@@ -133,15 +184,16 @@ class Review:
           snapshot.save_command(workdir, START_MARK, SNAPSHOT, REVIEW_BACKUP_MB), 300))
     except taskbridge.TaskError as exc:
       await self.session.log(f"checker: failed ({str(exc)[:300]})")
-      return ""
+      return "UNKNOWN", ""
     if saved.get("rc") != 0:
       # without a copy the reviewer's changes could not be undone
       await self.session.log(
           f"checker: skipped, the files could not be saved ({saved.get('error', '')[:200]})"
       )
-      return ""
+      return "UNKNOWN", ""
     # the faults the work has now, to compare with after the worker's repair
     self.review_answer = worker_said
+    artifacts = await self.artifact_hash(changed) if REVIEW_TYPED else ""
     self.review_baseline = await self.fault_count() if REPAIR_GUARD else None
     await self.session.log(
         f"checker: saved {saved['saved']} of {saved['files']} files"
@@ -164,9 +216,11 @@ class Review:
       )
       await self.session.log("checker: started")
       report = await reviewer.run()
+      looked = reviewer.tools_used
     except (openai.OpenAIError, taskbridge.TaskError) as exc:
       await self.session.log(f"checker: failed ({str(exc)[:300]})")
-      return ""
+      self.verdict = {"state": "UNKNOWN", "artifacts": artifacts}
+      return "UNKNOWN", ""
     finally:
       # undo anything it changed, and remove what it added
       await self.put_back()
@@ -174,9 +228,16 @@ class Review:
     await self.session.log(
         f"checker: {verdicts[-1].upper() if verdicts else 'no verdict'}"
     )
-    if not report or (verdicts and verdicts[-1].upper() == "PASS"):
-      return ""
-    return (
+    passed = bool(verdicts) and verdicts[-1].upper() == "PASS"
+    state = "PASS" if passed else "FIX" if report and verdicts else "UNKNOWN"
+    if REVIEW_TYPED and (not report or (passed and looked == 0)):
+      state = "UNKNOWN"  # nothing was inspected, so nothing was verified
+    self.verdict = {"state": state, "artifacts": artifacts}
+    if REVIEW_TYPED and state == "UNKNOWN" and (not report or passed):
+      return state, ""
+    if not report or passed:
+      return state, ""
+    return state, (
         "An independent checker reviewed the work and reported the following."
         " Confirm each point against the sources before changing anything, since"
         " the checker can be wrong, and fix those that hold without breaking"
