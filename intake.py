@@ -7,6 +7,7 @@ instruction, and the files from the workspace.
 """
 
 import json
+import os
 import posixpath
 import re
 import shlex
@@ -27,6 +28,7 @@ RICH = len(sys.argv) > 4 and sys.argv[4] == "1"
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 PLAIN = {".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".html", ".log", ".ics"}
 LIMIT = 400_000
+COPY_LIMIT = 5_000_000  # the text copy on disk; LIMIT only bounds what is ranked
 
 def unxml(data):
     data = re.sub(r"</(w:p|a:p|row|w:tr)>", "\n", data)
@@ -176,16 +178,24 @@ def text_of(path):
         return head + (body.get_content() if body else "")
     if ext in PLAIN and os.path.getsize(path) < 5_000_000:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(LIMIT + 1)
+            return f.read(COPY_LIMIT + 1 if RICH else LIMIT + 1)
     return None
 
+def mentions(term, low):
+    t = term.lower()
+    if RICH and (len(t) <= 3 or (len(t) <= 5 and re.search(r"\d", t))) and " " not in t:
+        # a short identifier is a word of its own: A1 is not in A1010
+        return re.search(r"(?<![\w.])" + re.escape(t) + r"(?![\w])", low) is not None
+    return t in low
+
+OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
 docs, other, scanned, seen = [], [], [], {}
 for folder, dirs, files in os.walk(root):
     dirs[:] = sorted(d for d in dirs if d not in SKIP)
     for name in sorted(files):
         path = os.path.join(folder, name)
         rel = os.path.relpath(path, root)
-        if os.path.islink(path) or len(docs) + len(other) >= 600:
+        if os.path.islink(path) or len(docs) + len(other) >= (2000 if RICH else 600):
             continue
         try:
             text = text_of(path)
@@ -198,7 +208,10 @@ for folder, dirs, files in os.walk(root):
         if text is None or not text.strip():
             other.append(rel)
             continue
-        cut = RICH and len(text) > LIMIT
+        cut = RICH and len(text) > COPY_LIMIT
+        full = text[:COPY_LIMIT] if RICH else text[:LIMIT]
+        if cut:
+            full += f"\n[TRUNCATED at {COPY_LIMIT} characters: the original is longer]\n"
         text = text[:LIMIT]
         digest = hashlib.sha1(text.encode()).hexdigest()
         if digest in seen:
@@ -207,12 +220,12 @@ for folder, dirs, files in os.walk(root):
         copy = os.path.join(out, rel + ".txt")
         os.makedirs(os.path.dirname(copy), exist_ok=True)
         with open(copy, "w", encoding="utf-8") as f:
-            f.write(text)
+            f.write(full)
         lines = [" ".join(l.split()) for l in text.splitlines()]
         lines = [l for l in lines if len(l) > 3 and not l.startswith("[")]
         low = text.lower()
         docs.append({"path": rel, "copies": [], "chars": len(text), "cut": bool(cut), "title": (lines or [""])[0][:90],
-                     "hits": [t for t in terms if t.lower() in low],
+                     "hits": [t for t in terms if mentions(t, low)],
                      "lines": lines})
         seen[digest] = docs[-1]
 
@@ -220,6 +233,8 @@ count = {t: sum(t in d["hits"] for d in docs) for t in terms}
 for d in docs:
     weight = {t: math.log(1 + len(docs) / count[t]) for t in d["hits"]}
     d["score"] = round(sum(weight.values()), 2)
+    if RICH and OLD_PATH.search(d["path"]):
+        d["score"] = round(d["score"] / 3, 2)  # an archived or superseded file ranks below the governing ones
     best = max(d["lines"], default="", key=lambda l: sum(
         w for t, w in weight.items() if t.lower() in l.lower()))
     d["snippet"] = best[:160] if weight else ""
@@ -256,6 +271,9 @@ _STOP = set(
 def terms_of(instruction: str, limit: int = 24) -> list[str]:
   """Returns the identifiers, dates, names and word pairs the task mentions."""
   body = re.split(r"^#+\s*Where to put your answer", instruction, flags=re.M)[0]
+  if TERMS_NO_HEADINGS:
+    # a markdown heading names a section, not a term the documents would use
+    body = re.sub(r"^#+[^\n]*$", "", body, flags=re.M)
   found = re.findall(r"\b[A-Z]{1,6}-?\d[\w.-]*\b", body)
   found += re.findall(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", body)
   found += re.findall(r"(?<![.?!]\s)(?<!^)\b[A-Z][a-z]{3,}\b", body, re.M)
@@ -293,7 +311,8 @@ READ_COMMAND = re.compile(
 LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
 
-CUT_NOTE = " [the text copy stops at 400,000 characters; the original is longer: read the rest from it]"
+TERMS_NO_HEADINGS = os.environ.get("TERMS_NO_HEADINGS", "1") != "0"
+CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
 
 
 class Intake:
