@@ -21,7 +21,7 @@ import json
 import re
 from typing import Any
 import taskbridge
-from config import ACTION_LOG, ACTION_LOG_PATH
+from config import ACTION_LOG, ACTION_LOG_PATH, READ_NAME_ANYWHERE
 from core import errors
 from core.util import clip
 
@@ -33,13 +33,28 @@ READ_WORDS = frozenset({
 })
 
 
+# a word that makes a tool change something, wherever it is in the name
+WRITE_WORDS = frozenset({
+    "send", "create", "add", "insert", "update", "edit", "write", "delete",
+    "remove", "close", "submit", "post", "put", "patch", "reply", "forward",
+    "upload", "move", "copy", "set", "mark", "assign", "approve", "reject",
+    "save", "cancel", "archive", "rename", "merge", "run", "execute", "apply",
+    "import", "append", "replace", "clear", "reset", "publish", "invite", "share",
+})
+
+
 def is_read_only(tool: dict[str, Any]) -> bool:
   """Whether an MCP tool only reads, by its annotations or else its name."""
   hint = (tool.get("annotations") or {}).get("readOnlyHint")
   if isinstance(hint, bool):
     return hint
   words = re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", tool.get("name", ""))
-  return bool(words) and words[0].lower() in READ_WORDS
+  low = [w.lower() for w in words]
+  if READ_NAME_ANYWHERE:
+    # `email_list` and `openproject_get_work_package` read: a read word anywhere,
+    # and no word that writes
+    return any(w in READ_WORDS for w in low) and not any(w in WRITE_WORDS for w in low)
+  return bool(low) and low[0] in READ_WORDS
 
 
 class Actions:
