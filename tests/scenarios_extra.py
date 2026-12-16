@@ -1200,3 +1200,15 @@ setg("COMPACT_TX", False)
 a = tx_agent(); got, n = tx(a, say("short"))
 check("COMPACT_TX=0: any non-empty notes replace the turns", len(a.messages) < n)
 setg("COMPACT_TX", True)
+
+# --- MCP images are saved
+o = rs({"content": [{"type": "text", "text": "Chart ready."}, {"type": "image", "data": _png64, "mimeType": "image/png"}]})
+a = serve.Agent(Session()); a.tools = list(serve.TOOLS) + [serve.VIEW_TOOL]; a.mcp = {"app__chart": (o, {"name": "chart"})}
+out = asyncio.run(a.run_tool("app__chart", {}))
+pth = re.search(r"saved at (\S+?);", out)
+check("mcp image: the picture is saved and its path told", bool(pth) and os.path.exists(pth.group(1)) and open(pth.group(1), "rb").read() == _b64.b64decode(_png64), out[-160:])
+check("mcp image: it is still shown to the model", len(a.pending_images) == 1)
+setg("MCP_IMAGE_SAVE", False)
+o = rs({"content": [{"type": "image", "data": _png64, "mimeType": "image/png"}]}); a.mcp = {"app__chart": (o, {"name": "chart"})}
+check("MCP_IMAGE_SAVE=0: no copy", "saved at" not in asyncio.run(a.run_tool("app__chart", {})))
+setg("MCP_IMAGE_SAVE", True)

@@ -634,6 +634,9 @@ MCP_TIME_CAP = os.environ.get("MCP_TIME_CAP", "1") != "0"
 # limit, are not trivially short, name a deliverable, and make the request smaller;
 # otherwise the history is kept (0: any non-empty notes replace it)
 COMPACT_TX = os.environ.get("COMPACT_TX", "1") != "0"
+# an image a task tool returned is saved in the task container, and its path is told
+# (0: it is only shown once)
+MCP_IMAGE_SAVE = os.environ.get("MCP_IMAGE_SAVE", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

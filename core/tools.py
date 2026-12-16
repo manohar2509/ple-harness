@@ -25,7 +25,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
@@ -292,7 +292,9 @@ class Tools:
           left = self.session.time_left()
           server.timeout_sec = 300 if left is None else max(5, min(300, int(left - self.finish_margin)))
         out = await self.guard(await self.run_mcp(name, t, server, args))
-        await self.show_mcp_images(name, server)
+        saved = await self.show_mcp_images(name, server)
+        if saved:
+          out += "\n[the image is saved at " + ", ".join(saved) + "; view_image can open it again]"
         return out
       if name == "mcp_find":
         if FIND_V2:
@@ -480,19 +482,37 @@ class Tools:
       data += await self.session.read_file(part)
     return data
 
-  async def show_mcp_images(self, name: str, server: Any) -> None:
-    """Queues the images an MCP result carried, to follow the tool results."""
+  async def show_mcp_images(self, name: str, server: Any) -> list[str]:
+    """Saves the images an MCP result carried and queues them for the model to see.
+
+    Returns:
+      The paths of the saved copies.
+    """
     images, server.images = getattr(server, "images", []), []
+    paths = []
     for mime, data in images:
+      raw = base64.b64decode(data)
+      if MCP_IMAGE_SAVE:
+        # the only copy of what the app drew: kept when the picture leaves the context
+        ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "bin")
+        self.saved_outputs += 1
+        path = f"{OUTPUT_DIR}/img_{self.saved_outputs:04d}.{ext}"
+        try:
+          await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
+          await self.session.write_file(path, raw)
+          paths.append(path)
+        except taskbridge.TaskError:
+          path = None
       if VIEW_TOOL not in self.tools or len(self.pending_images) >= MAX_IMAGES:
-        break
+        continue
       try:
         url, note = await asyncio.to_thread(
-            encode_image, base64.b64decode(data), 1, [0.0, 0.0, 1.0, 1.0]
+            encode_image, raw, 1, [0.0, 0.0, 1.0, 1.0]
         )
       except Exception:  # pylint: disable=broad-exception-caught
         continue  # not an image the viewer can read
       self.pending_images.append((f"{name} result ({note})", url))
+    return paths
 
   async def view_image(
       self, path: str, page: int = 1, region: Any = None
