@@ -1400,3 +1400,24 @@ check("reviewer python: a plain shell command is not judged", py("ls output") is
 asks = serve.instruction_asks("Tell me three things: the error; the limit and the time of each case.\nSave the memo as `output/m.docx`.\n\n## Where to put your answer\n\nSave the files that make up your answer under `output/` in this workspace.")
 check("instruction: no fragment at a colon, no boilerplate", asks == ["Tell me three things: the error; the limit and the time of each case.", "Save the memo as `output/m.docx`."], str(asks))
 
+
+# --- the reviewer's shell guard judges what the shell runs, not the code or the quoted text in it (run 12)
+import config as _cfg
+def _blocked(c):
+  s = serve.Agent.shell_part(c)
+  return bool((_cfg.REVIEW_WRITES.search(s) and _cfg.REVIEW_WRITES.search(serve.Agent.without_tmp_writes(s))) or serve.Agent.python_writes_outside_tmp(c))
+for c, want in [
+    ('python3 -c "print(1 > 0)"', False),
+    ("python3 - <<'PY'\nfor x in rows:\n  if x > 5: print(x)\nPY", False),
+    ("python3 - <<'PY'\nprint('a -> b')\nPY", False),
+    ("grep -c 'a>b' f", False),
+    ("echo hi > output/a.txt", True),
+    ('python3 -c "print(1)" > output/a.txt', True),
+    ("cat <<'EOF' > output/a.md\nhello\nEOF", True),
+    ("cat <<'EOF' > /tmp/a.md\nhello\nEOF", False),
+    ('bash -c "rm output/a"', True),
+    ("rm output/a", True),
+    ("rm /tmp/a", False),
+    ("sed -i 's/a/b/' output/a.txt", True),
+]:
+  check(f"reviewer shell: {c.splitlines()[-1][:40]!r} -> {'blocked' if want else 'allowed'}", _blocked(c) == want)

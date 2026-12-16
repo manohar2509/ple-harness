@@ -568,7 +568,7 @@ COUNT_SCHEMAS = os.environ.get("COUNT_SCHEMAS", "1") != "0"
 EXIT_CHECK = os.environ.get("EXIT_CHECK", "1") != "0"
 REVIEW_BASH_GUARD = os.environ.get("REVIEW_BASH_GUARD", "1") != "0"
 REVIEW_WRITES = re.compile(
-    r"(?:^|[;&|\s(])(?:rm|mv|cp|rmdir|truncate|chmod|chown|ln|install|dd|patch|git\s+(?:checkout|reset|clean|apply))\b"
+    r"(?:^|[;&|\s(\"'])(?:rm|mv|cp|rmdir|truncate|chmod|chown|ln|install|dd|patch|git\s+(?:checkout|reset|clean|apply))\b"
     r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)|\btee\b|>>?\s*(?!/dev/null|/tmp/|&)\S",
     re.I,
 )

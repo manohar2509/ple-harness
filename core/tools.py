@@ -378,8 +378,9 @@ class Tools:
           return "error: the checker writes under /tmp only"
         if name == "bash" and REVIEW_BASH_GUARD:
           command = str(args.get("command", ""))
-          stripped = self.without_tmp_writes(command)
-          if (REVIEW_WRITES.search(command) and REVIEW_WRITES.search(stripped)) or self.python_writes_outside_tmp(command):
+          shell = self.shell_part(command)
+          stripped = self.without_tmp_writes(shell)
+          if (REVIEW_WRITES.search(shell) and REVIEW_WRITES.search(stripped)) or self.python_writes_outside_tmp(command):
             return "error: the checker may not change files outside /tmp; copy what you need to /tmp first"
       handler = {
           "bash": self.bash,
@@ -438,6 +439,21 @@ class Tools:
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
     )
+
+  @staticmethod
+  def shell_part(command: str) -> str:
+    """Returns `command` without its heredoc bodies and quoted strings: what the shell itself runs.
+
+    A `>` or `->` inside python code or a quoted argument is not a redirect (run 12: 3 of the
+    reviewer's checks refused for `if x > 5`). A command that runs a string as shell
+    (`bash -c`, `sh -c`, `eval`, `xargs`) is judged whole.
+    """
+    if re.search(r"\b(?:bash|sh|zsh|eval|xargs|source)\b", command):
+      return command
+    # the heredoc's body goes; the rest of its first line (a redirect, a pipe) stays
+    command = re.sub(r"(<<-?\s*(['\"]?)(\w+)\2[^\n]*)\n.*?\n\s*\3\b", r"\1", command, flags=re.S)
+    command = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", '""', command, flags=re.S)
+    return command
 
   @staticmethod
   def python_writes_outside_tmp(command: str) -> bool:
