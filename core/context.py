@@ -270,6 +270,7 @@ class Context:
         old[:count] = []
         await self.session.log(f"context: cut {count} old tool results")
         self.prompt_tokens = self.estimate_prompt_tokens()
+        self.measured_at = None  # this count already includes every message
       return count
 
     low = int(self.compact_at() * COMPACT_LOW_SHARE)
@@ -334,10 +335,6 @@ class Context:
       if len(text) < 200:
         await self.session.log("context: the notes are too short to stand in for the turns, so they are kept")
         return await give_up()
-      needed = [posixpath.basename(p) for p in named_outputs(self.session.instruction)]
-      if needed and not any(n in text for n in needed):
-        await self.session.log("context: the notes name none of the deliverables, so the turns are kept")
-        return await give_up()
     elif notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     await cut_old()
@@ -349,13 +346,6 @@ class Context:
       self.notes_texts.append(text)
       text = self.joined_notes()
       saved = f"; all of them are saved in {NOTES_PATH}"
-      try:
-        await self.session.write_file(
-            NOTES_PATH,
-            "\n\n".join(f"## Notes {i + 1}\n{t}" for i, t in enumerate(self.notes_texts)),
-        )
-      except taskbridge.TaskError:
-        saved = ""
     self.messages = (
         self.messages[: self.pinned]
         + [{
@@ -364,6 +354,7 @@ class Context:
                 NOTES_HEAD + " (earlier "
                 f"turns were removed to save context{saved}):\n"
                 + text
+                + self.deliverables_note()
                 + self.ledger_note()
             ),
         }]
@@ -375,11 +366,25 @@ class Context:
       self.messages, self.notes_texts = backup, kept_notes
       await self.session.log(f"context: the notes would not shrink the request ({before} to {after} tokens), so the turns are kept")
       return await give_up()
+    if NOTES_KEEP:
+      try:
+        await self.session.write_file(
+            NOTES_PATH,
+            "\n\n".join(f"## Notes {i + 1}\n{t}" for i, t in enumerate(self.notes_texts)),
+        )
+      except taskbridge.TaskError:
+        pass
     await self.session.log(
         f"context: replaced {cut - self.pinned} messages with notes"
     )
     self.prompt_tokens = after
+    self.measured_at = None
     return True
+
+  def deliverables_note(self) -> str:
+    """Returns the files the task asks to be written, listed by code after a compaction."""
+    names = named_outputs(self.session.instruction)
+    return ("\n\nFiles the task asks to be written: " + ", ".join(names[:12])) if names and COMPACT_TX else ""
 
   def joined_notes(self) -> str:
     """Returns the notes of every compaction, the newest whole, within a limit."""
@@ -424,4 +429,5 @@ class Context:
       keep = size // 2 if share is None or share >= size - 100 else share
       m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
     self.prompt_tokens = self.estimate_prompt_tokens()
+    self.measured_at = None
     return True

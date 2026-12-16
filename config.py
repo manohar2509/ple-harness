@@ -652,6 +652,15 @@ SEV2 = re.compile(r"error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|formula wi
 # lines of JSON in the task container (not carried between tasks; 0: off)
 EVENTS = os.environ.get("EVENTS", "1") != "0"
 EVENTS_PATH = "/tmp/ple_work/events.jsonl"
+# a PDF, Office file or archive is never shown to the model as raw text, even when
+# its first 8 KB has no NUL byte (0: only a NUL byte marks a binary file)
+BINARY_EXT = os.environ.get("BINARY_EXT", "1") != "0"
+# a null is not accepted for a task-tool argument whose schema does not allow null
+# (0: a null passes any typed argument)
+NULL_STRICT = os.environ.get("NULL_STRICT", "1") != "0"
+# a run that ends with no answer text sends a closing message that lists the files the
+# task named and that exist, built by code (0: the empty answer is sent)
+EMPTY_FALLBACK = os.environ.get("EMPTY_FALLBACK", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

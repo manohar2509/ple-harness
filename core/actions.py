@@ -43,6 +43,11 @@ WRITE_WORDS = frozenset({
     "upload", "move", "copy", "set", "mark", "assign", "approve", "reject",
     "save", "cancel", "archive", "rename", "merge", "run", "execute", "apply",
     "import", "append", "replace", "clear", "reset", "publish", "invite", "share",
+    "lock", "unlock", "commit", "push", "stage", "sign", "book", "order", "pay",
+    "charge", "transfer", "trigger", "start", "stop", "restart", "enable", "disable",
+    "install", "deploy", "schedule", "assign", "claim", "release", "grant", "revoke",
+    "tag", "label", "flag", "pin", "star", "restore", "convert", "generate", "render",
+    "build", "compile", "train", "sync", "refresh", "retry", "resolve", "complete",
 })
 
 

@@ -1,5 +1,6 @@
 import re
 # --- full flow: workspace scan, unread-document gate, code checks, review
+_ledger_was = serve.LEDGER_REQUIRED; setg("LEDGER_REQUIRED", False)  # this scripted order has no ledger turn
 setg("CHECK_ROUNDS", 1)
 s = Session("Compare the submittal with criterion L-4 in the agency comments and write `output/report.md`.")
 os.makedirs(os.path.join(s.workdir, "docs"))
@@ -18,7 +19,7 @@ check("flow: scan ran", "workspace scan" in logs, logs[:120])
 check("flow: unread gate fired", "unread documents" in logs)
 check("flow: code check fault sent back", "code checks: 1 fault" in logs)
 check("flow: review ran and answer kept", out == "Finished again." and len(requests) == 8, f"{len(requests)} requests")
-setg("CHECK_ROUNDS", 0)
+setg("CHECK_ROUNDS", 0); setg("LEDGER_REQUIRED", _ledger_was)
 # --- empty named deliverable that was never touched
 s = Session("Write `output/solution.py`.")
 os.makedirs(os.path.join(s.workdir, "output")); open(os.path.join(s.workdir, "output", "solution.py"), "w").close()
@@ -68,9 +69,9 @@ async def notes_run(steps):
       if requests: break
   setg("COMPACT_AT_TOKENS", 150000)
   return a, ok, keep
-a, ok, keep = asyncio.run(notes_run([say("NOTES: the work so far.")]))
+a, ok, keep = asyncio.run(notes_run([say("NOTES: the work so far. " + "What was read, what was written to output/a.csv, and what is left to do. " * 4)]))
 check("effort: notes call at low effort and compaction done", ok and efforts()[:1] == ["low"] and any("NOTES" in str(m["content"]) for m in a.messages), str(efforts()))
-a, ok, keep = asyncio.run(notes_run([fail(429, "slow down"), say("NOTES: after a retry.")]))
+a, ok, keep = asyncio.run(notes_run([fail(429, "slow down"), say("NOTES: after a retry. " + "What was read, what was written to output/a.csv, and what is left to do. " * 4)]))
 check("notes: a 429 is retried instead of losing the summary", ok and len(requests) >= 2 and any("after a retry" in str(m["content"]) for m in a.messages), f"{len(requests)} requests")
 a, ok, keep = asyncio.run(notes_run([fail(400, "request exceeds the available context size (40000 tokens), try increasing it")]))
 check("notes: a full context does not recurse into compaction", len(requests) == 1 or all("NOTES" not in str(r) for r in requests[1:]), f"{len(requests)} requests, ok={ok}")
@@ -119,6 +120,7 @@ def old_files(d):
   open(os.path.join(d.workdir, "input.txt"), "w").write("source data\n")
   open(os.path.join(d.workdir, "keep.txt"), "w").write("keep\n")
 mk2 = call("bash", command="sleep 1; echo good > out.txt")
+setg("REVIEW_BASH_GUARD", False); setg("INCUMBENT", False); setg("LEDGER_REQUIRED", False)  # this runs the reviewer's unguarded shell
 s = Session(); old_files(s); _t.sleep(1.1)
 a, out = run(s, [mk2, say("Made it."), call("bash", command="rm input.txt; echo vandal >> keep.txt; echo junk > extra.txt"), say("fine VERDICT: PASS")])
 rd = lambda n: open(os.path.join(s.workdir, n)).read()
@@ -684,7 +686,7 @@ check("REGISTER_AUDIT=0: no register audit", "register audit" not in " ".join(_c
 # --- item 2: notes of each compaction are kept whole, saved to a file
 async def two_rounds():
   setg("COMPACT_AT_TOKENS", 20000)
-  script[:] = [say("NOTES ONE: requirement R1 is 40 mm."), say("NOTES TWO: later facts.")]; requests.clear()
+  script[:] = [say("NOTES ONE: requirement R1 is 40 mm. " + "A fact the work found, and what it wrote to output/a.csv. " * 5), say("NOTES TWO: later facts. " + "A fact the work found, and what it wrote to output/a.csv. " * 5)]; requests.clear()
   s = Session(); a = serve.Agent(s); a.effort = {"reasoning_effort": "high"}
   a.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "i"}, {"role": "user", "content": "TASKSPEC"}]
   a.pinned = 3
@@ -1193,7 +1195,7 @@ check("compaction tx: notes cut at the output limit keep the turns", not any(str
 a = tx_agent(); got, n = tx(a, say("short"))
 check("compaction tx: trivially short notes keep the turns", len(a.messages) == n)
 a = tx_agent(); got, n = tx(a, say("Notes about nothing in particular. " * 12))
-check("compaction tx: notes that name no deliverable keep the turns", len(a.messages) == n and any("none of the deliverables" in l for l in a.session.logs))
+check("compaction tx: notes that name no file still replace the turns, and code lists the files", len(a.messages) < n and "Files the task asks to be written: output/a.csv" in str(a.messages[3]["content"]), str(a.messages[3]["content"])[-120:])
 setg("NOTES_CHARS", 900000)
 a = tx_agent(); got, n = tx(a, say("output/a.csv " + "z" * 400000))
 setg("NOTES_CHARS", 30000)
@@ -1268,3 +1270,48 @@ os.remove(ev_path); setg("EVENTS", False)
 s = Session("go"); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
 check("EVENTS=0: nothing is written", not os.path.exists(ev_path))
 setg("EVENTS", True)
+
+# --- fixes from the end-to-end review
+# next_tokens is not counted twice after a cut
+a = tx_agent(); a.measured_at = 4; a.prompt_tokens = 1000
+asyncio.run(a.compact(force=True))
+check("review: a cut resets the measured position, so the next request is not counted twice", a.measured_at is None and a.next_tokens() == max(a.estimate_prompt_tokens(), a.prompt_tokens))
+# a null for a typed argument
+from core.util import schema_problems as _sp2, marked as _mk
+sch = {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": ["string", "null"]}, "c": {"type": "string", "nullable": True}}, "required": ["a"]}
+check("review: null is refused for a string argument", any("'a' must be" in p for p in _sp2(sch, {"a": None})), str(_sp2(sch, {"a": None})))
+check("review: null is accepted where the schema allows it", _sp2(sch, {"a": "x", "b": None, "c": None}) == [])
+setg("NULL_STRICT", False); check("NULL_STRICT=0: null passes", _sp2(sch, {"a": None}) == []); setg("NULL_STRICT", True)
+# a message with no text takes no cache mark
+res = _mk([{"role": "system", "content": "s"}, {"role": "tool", "tool_call_id": "1", "content": ""}], True)
+check("review: an empty result gets no top-level cache_control", "cache_control" not in res[-1])
+# a long range is returned whole from the container, not read as a file
+s = Session(); a = serve.Agent(s)
+open(os.path.join(s.workdir, "huge.txt"), "w").write("".join(f"line number {i}\n" for i in range(1, 60001)))
+reads = []; orig2 = s.read_file
+async def spy2(path): reads.append(path); return await orig2(path)
+s.read_file = spy2
+r = asyncio.run(a.read_file("huge.txt", 1, 60000))
+check("review: a long range stays under the evaluator's output limit and keeps its header", r.startswith("[lines 1-") and len(r) < 100_000 and reads == [], f"{r[:30]!r} {len(r)} {reads}")
+# a PDF with no NUL byte is not shown as text
+open(os.path.join(s.workdir, "plain.pdf"), "w").write("%PDF-1.3\n" + "1 0 obj <</Type/Catalog>> endobj\n" * 20)
+check("review: a PDF is a binary file even with no NUL byte", "binary file" in asyncio.run(a.read_file("plain.pdf")))
+setg("BINARY_EXT", False); check("BINARY_EXT=0: only a NUL byte makes it binary", "binary file" not in asyncio.run(a.read_file("plain.pdf"))); setg("BINARY_EXT", True)
+check("review: a path with spaces around it is cleaned", a.path("  output/a.csv ") == a.path("output/a.csv") and "  " not in a.path(" /tmp/x "))
+# a read-only name with a write word
+from core.actions import is_read_only as _ro
+check("review: check_and_lock, verify_and_commit are not read-only", not _ro({"name": "check_and_lock"}) and not _ro({"name": "verify_and_commit"}))
+check("review: plain reads still are", _ro({"name": "get_user_v2"}) and _ro({"name": "list_files"}))
+# the reviewer's shell guard
+from config import REVIEW_WRITES as _RW
+w = serve.Agent.without_tmp_writes
+check("review: cp from /tmp into the workspace is still a write", bool(_RW.search(w("cp /tmp/payload.csv output/a.csv"))), w("cp /tmp/payload.csv output/a.csv"))
+check("review: cp from the workspace to /tmp is allowed", not _RW.search(w("cp output/a.csv /tmp/a.csv")))
+check("review: rm in /tmp is allowed", not _RW.search(w("rm -f /tmp/x.txt")))
+# a run that ends with no words
+s = Session("Write `output/a.csv`.")
+a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say(""), say(""), say(""), say("")])
+check("review: an empty ending gets a closing message listing the written files", out.startswith("Work ended. Files written: output/a.csv"), repr(out[:80]) + " | " + " | ".join(s.logs)[-200:])
+setg("EMPTY_FALLBACK", False)
+s = Session("Write `output/a.csv`."); a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say(""), say(""), say(""), say("")])
+check("EMPTY_FALLBACK=0: the empty answer is sent", not out.strip(), out[:60]); setg("EMPTY_FALLBACK", True)

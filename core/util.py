@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import NESTED_VALIDATE, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -184,10 +184,15 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
       "integer": int, "number": (int, float),
   }
 
+  def nullable(spec: dict) -> bool:
+    want = spec.get('type')
+    return bool(spec.get('nullable')) or want == 'null' or (isinstance(want, list) and 'null' in want) or any(
+        isinstance(s, dict) and s.get('type') == 'null' for k in ('anyOf', 'oneOf') for s in spec.get(k) or [])
+
   def fits(spec: dict, value: Any) -> bool:
     want = spec.get("type")
     wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
-    return not wants or value is None or any(
+    return not wants or (value is None and (not NULL_STRICT or nullable(spec))) or any(
         isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
         for w in wants
     )
@@ -411,8 +416,8 @@ def marked(
             **m,
             "content": content[:last] + [marked_part] + content[last + 1:],
         }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
+    # a message with no text takes no mark: a mark beside the content is refused
+    # by some endpoints, and one refusal turns marking off for the whole run
   return out
 
 

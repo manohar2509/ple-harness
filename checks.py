@@ -85,7 +85,7 @@ def moved_in(path):
         return start["complete"]
     return was[0] != os.path.getsize(path) or was[1] != digest(path)
 PLACEHOLDER = re.compile(
-    r"\bTODO\b|\bTBD\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
+    r"\bTODO\b|\bTBD\b|\bTBA\b|\bto be (?:determined|advised|completed)\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
     r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
 CELL = re.compile(r"<c\b([^>]*?)(?<!/)>(.*?)</c>", re.S)
 TEXT = {".txt", ".md", ".csv", ".json", ".html", ".yaml", ".yml"}

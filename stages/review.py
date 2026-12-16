@@ -21,8 +21,8 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
-from core.util import clip, named_outputs
+from config import EMPTY_FALLBACK, SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from core.util import clip, named_outputs, visible
 
 
 def weight(fault: str) -> int:
@@ -173,8 +173,27 @@ class Review:
       await self.final_verification()
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
+    if EMPTY_FALLBACK and not reviewing and not visible(text):
+      text = await self.fallback_answer()
     await self.flush_events(True)
     return text
+
+  async def fallback_answer(self) -> str:
+    """Returns a closing message built from the files, for a run that ends with no words.
+
+    The text names only files the task asked for and that exist now, so it states
+    nothing the code did not check.
+    """
+    try:
+      missing = set(await self.missing_outputs())
+    except taskbridge.TaskError:
+      return ""
+    done = [p for p in named_outputs(self.session.instruction) if p not in missing]
+    if not done:
+      return ""
+    await self.session.log("the run ended with no answer text; the closing message lists the files")
+    return "Work ended. Files written: " + ", ".join(done) + (
+        "." if not missing else f". Not found: {', '.join(sorted(missing))}.")
 
   async def consider_incumbent(self, answer: str) -> None:
     """Keeps this state as the incumbent if the checks find nothing serious in it.

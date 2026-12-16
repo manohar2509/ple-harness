@@ -14,7 +14,7 @@ class H(BaseHTTPRequestHandler):
   def do_POST(self):
     body = json.loads(self.rfile.read(int(self.headers["content-length"])))
     requests.append(body)
-    step = script.pop(0)(body) if script else ("text", "Done.")
+    step = script.pop(0)(body) if script else ("text", "Notes: " + "the task, what was read, what was written to output/report.docx, and what is left. " * 4 if body["messages"][-1].get("content") == serve.SUMMARY_PROMPT else "Done.")
     if step[0] == "http":
       data = json.dumps({"error": {"message": step[2]}}).encode()
       self.send_response(step[1]); self.send_header("content-type", "application/json")
@@ -276,6 +276,7 @@ check("checker starts from a fresh context", len(requests[2]["messages"]) == 2 a
 check("checker has only review tools", {t["function"]["name"] for t in requests[2]["tools"]} == {"bash","read_file","write_file","view_image"})
 check("checker cannot write in the workspace", "under /tmp only" in requests[4]["messages"][-1]["content"])
 check("checker's changes are undone before repair", requests[6]["messages"][-1]["content"].startswith("An independent checker") and out == "Fixed out.txt." and read("out.txt") == "better\n" and not os.path.exists(os.path.join(s.workdir, "extra.txt")), f"{read('out.txt')!r}")
+setg("REVIEW_BASH_GUARD", False); setg("INCUMBENT", False)
 s = Session()
 a, out = run(s, [mk(), say("Made it."), call("bash", command="echo vandal > out.txt"), say("All good. VERDICT: PASS")])
 check("a pass keeps the worker's answer and files", out == "Made it." and s.final_message == "Made it." and read("out.txt") == "good\n" and len(requests) == 4)

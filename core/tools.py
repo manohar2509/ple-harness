@@ -25,7 +25,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
@@ -308,7 +308,7 @@ class Tools:
           return "error: the checker writes under /tmp only"
         if name == "bash" and REVIEW_BASH_GUARD:
           command = str(args.get("command", ""))
-          stripped = re.sub(r"(?:rm|mv|cp|tee|sed\s+-i\S*|install|ln|dd|truncate|chmod|touch|mkdir)\b[^;&|\n]*?/tmp/\S*", "", command)
+          stripped = self.without_tmp_writes(command)
           if REVIEW_WRITES.search(command) and REVIEW_WRITES.search(stripped):
             return "error: the checker may not change files outside /tmp; copy what you need to /tmp first"
       handler = {
@@ -344,11 +344,30 @@ class Tools:
     Returns:
       The resolved container path string.
     """
-    return (
+    path = str(path).strip()
+    return posixpath.normpath(
         path
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
     )
+
+  @staticmethod
+  def without_tmp_writes(command: str) -> str:
+    """Returns `command` with the parts that only change files under /tmp taken out.
+
+    A copy, move or link counts as under /tmp only when it ends there (its last
+    argument), so `cp /tmp/x output/a.csv` stays.
+    """
+    out = []
+    for part in re.split(r"([;&|\n])", command):
+      words = part.split()
+      if words and words[0] in ("cp", "mv", "install", "ln"):
+        if words[-1].startswith("/tmp/"):
+          part = ""
+      else:
+        part = re.sub(r"(?:rm|tee|sed\s+-i\S*|dd|truncate|chmod|touch|mkdir)\b[^;&|\n]*?/tmp/\S*", "", part)
+      out.append(part)
+    return "".join(out)
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.
@@ -428,7 +447,7 @@ class Tools:
         "f.seek(0); total = 0; out = []; size = 0\n"
         "for line in f:\n"
         "    total += 1\n"
-        "    if a <= total <= b and size < 2_000_000:\n"
+        "    if a <= total <= b and size < 60_000:\n"
         "        s = line.decode('utf-8', 'replace').rstrip('\\r\\n'); out.append(s); size += len(s) + 1\n"
         "print(json.dumps({'total': total, 'lines': out, 'first': a}))\n"
     )
@@ -487,7 +506,7 @@ class Tools:
         r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I
     ):
       return f"{path} is an image ({len(data)} bytes); look at it with view_image"
-    if b"\0" in data[:8192]:
+    if b"\0" in data[:8192] or (BINARY_EXT and re.search(r"\.(pdf|docx?|xlsx?|pptx?|zip|ifc?zip|dwg|png|jpe?g)$", path, re.I)):
       copy = await self.text_copy(path) if READ_HINTS else ""
       return (
           f"{path} is a binary file ({len(data)} bytes); "
