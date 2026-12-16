@@ -517,6 +517,8 @@ ACTION_STRICT = os.environ.get("ACTION_STRICT", "1") != "0"
 # an MCP result keeps its structured content beside a text message, and an image
 # in it is shown to the model like a view_image (0: text only)
 MCP_EVIDENCE = os.environ.get("MCP_EVIDENCE", "1") != "0"
+# the size estimate of a request counts the tool definitions (0: messages only)
+COUNT_SCHEMAS = os.environ.get("COUNT_SCHEMAS", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

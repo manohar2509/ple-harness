@@ -20,7 +20,7 @@ import asyncio
 import json
 import openai
 import taskbridge
-from config import NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -72,6 +72,13 @@ class Context:
             p for n, p in enumerate(m["content"]) if n not in found
         ]
       characters += len(json.dumps(kept))
+    if COUNT_SCHEMAS:
+      # the tool definitions go with every request; a large catalog is most of it
+      key = id(self.tools), len(self.tools)
+      if getattr(self, "_schema_key", None) != key:
+        self._schema_key = key
+        self._schema_chars = len(json.dumps(self.tools))
+      characters += self._schema_chars
     return characters // 4 + images * IMAGE_TOKENS
 
   def room(self) -> int | None:
