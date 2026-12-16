@@ -25,7 +25,7 @@ import random
 import re
 import time
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
 
 
@@ -366,6 +366,13 @@ class Gateway:
             str(exc)
         ):
           continue
+        if (
+            exc.status_code == 413
+            and REQUEST_TOO_LARGE
+            and messages is None
+            and await self.shrink_request()
+        ):
+          continue
         if exc.status_code in (400, 422) and await self.remedy(
             str(exc), messages is not None
         ):
@@ -405,6 +412,17 @@ class Gateway:
           f"model call failed ({str(failure)[:300]}); again in {wait}s"
       )
       await asyncio.sleep(wait)
+
+  async def shrink_request(self) -> bool:
+    """Makes the conversation smaller after a 413 (the request body was too big).
+
+    Returns:
+      True if something was dropped, so the call can be retried.
+    """
+    await self.session.log("the endpoint refused the request as too large (413); shrinking it")
+    return bool(
+        self.drop_old_images(2) or await self.compact(force=True) or self.cut_unread()
+    )
 
   async def remedy(self, error: str, side: bool = False) -> bool:
     """Adjusts request parameters for the next call after a bad request.
