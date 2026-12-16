@@ -21,7 +21,7 @@ import json
 import re
 from typing import Any
 import taskbridge
-from config import ACTION_LOG, ACTION_LOG_PATH, READ_NAME_ANYWHERE
+from config import ACTION_LOG, ACTION_LOG_PATH, ACTION_STRICT, READ_NAME_ANYWHERE
 from core import errors
 from core.util import clip
 
@@ -29,8 +29,10 @@ from core.util import clip
 READ_WORDS = frozenset({
     "get", "list", "search", "find", "read", "query", "describe", "show",
     "fetch", "check", "view", "lookup", "count", "status", "preview", "browse",
-    "inspect", "calculate", "compute", "validate", "verify", "export",
+    "inspect", "calculate", "compute", "validate", "verify",
 })
+# a name that reads in a way that can still write a file or an object
+EXPORTS = frozenset({"export"})
 
 
 # a word that makes a tool change something, wherever it is in the name
@@ -50,6 +52,8 @@ def is_read_only(tool: dict[str, Any]) -> bool:
     return hint
   words = re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", tool.get("name", ""))
   low = [w.lower() for w in words]
+  if ACTION_STRICT and EXPORTS & set(low):
+    return False
   if READ_NAME_ANYWHERE:
     # `email_list` and `openproject_get_work_package` read: a read word anywhere,
     # and no word that writes
@@ -83,7 +87,7 @@ class Actions:
         json.dumps([name, args], sort_keys=True, default=str).encode()
     ).hexdigest()[:16]
     last = self.actions.get(key)
-    if last and last["status"] in ("ok", "unknown") and not last["warned"]:
+    if last and last["status"] in ("ok", "unknown", "pending") and not last["warned"]:
       last["warned"] = True
       if last["status"] == "ok":
         return (
@@ -93,19 +97,30 @@ class Actions:
             " again with the same arguments."
         )
       return (
-          f"not run: the identical call to {name} at turn {last['turn']} timed"
-          " out and may have run. Look at its effect with a read-only tool"
+          f"not run: the identical call to {name} at turn {last['turn']} may"
+          " have run (it timed out, the connection dropped after it was sent,"
+          " or it was cut off). Look at its effect with a read-only tool"
           " first; if it did not run, call it again to repeat it."
       )
+    if ACTION_STRICT:
+      # recorded before it is sent, so a call that never reports back counts
+      self.actions[key] = {
+          "turn": self.calls_made, "tool": name, "key": key,
+          "status": "pending", "result": "", "warned": False,
+      }
     try:
       result = await server.call(tool["name"], args)
     except (taskbridge.TaskError, RuntimeError) as exc:
       kind = errors.classify(str(exc))
-      await self.note_action(key, name, args, "unknown" if kind == "unknown outcome" else "error", str(exc))
+      # once the request was sent, a dropped connection says nothing about the
+      # server: it may have committed
+      maybe = kind == "unknown outcome" or (ACTION_STRICT and kind == "transient")
+      await self.note_action(key, name, args, "unknown" if maybe else "error", str(exc))
       raise
     if result.startswith("error: "):
       kind = errors.classify(result)
-      status = "unknown" if kind == "unknown outcome" else "error"
+      maybe = kind == "unknown outcome" or (ACTION_STRICT and kind == "transient")
+      status = "unknown" if maybe else "error"
     else:
       status = "ok"
     await self.note_action(key, name, args, status, result)

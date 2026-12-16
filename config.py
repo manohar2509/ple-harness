@@ -510,6 +510,10 @@ REVIEW_SKIP_EMPTY = os.environ.get("REVIEW_SKIP_EMPTY", "1") != "0"
 # without tool calls, never a remark made before a tool call (0: the old behaviour)
 HEAD_RESET = os.environ.get("HEAD_RESET", "1") != "0"
 FINAL_ONLY_ANSWERS = os.environ.get("FINAL_ONLY_ANSWERS", "1") != "0"
+# a mutating call that may have gone through (a timeout, or a connection that
+# dropped after the request was sent) is not repeated at once, a call is recorded
+# before it is sent, and `export` tools are not read-only (0: the old rules)
+ACTION_STRICT = os.environ.get("ACTION_STRICT", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
