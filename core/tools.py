@@ -24,10 +24,10 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
-from core.util import encode_image, parse_region, unique_name
+from core.util import clip, encode_image, parse_region, unique_name
 
 
 def tool(
@@ -148,7 +148,15 @@ MCP_TOOLS = [
         ["query"],
         query={
             "type": "string",
-            "description": "A tool name, or words describing what you need.",
+            "description": "A tool name, or words describing what you need. Empty or * lists the tools by server.",
+        },
+        cursor={
+            "type": "integer",
+            "description": "Skip this many matches; the previous answer gives the number.",
+        },
+        part={
+            "type": "integer",
+            "description": "For one tool by exact name whose schema was cut: the character to continue from.",
         },
     ),
     tool(
@@ -262,6 +270,8 @@ class Tools:
         await self.show_mcp_images(name, server)
         return out
       if name == "mcp_find":
+        if FIND_V2:
+          return self.find_mcp2(str(args.get("query", "")), args.get("cursor"), args.get("part"))
         return self.find_mcp(str(args.get("query", "")))
       if self.reserve is not None:
         if name not in REVIEW_TOOLS:
@@ -625,6 +635,95 @@ class Tools:
             f"{s}: {', '.join(names)}" for s, names in servers.items()
         )
     )
+
+  def find_mcp2(self, query: str, cursor: Any = None, part: Any = None) -> str:
+    """Finds task tools by name, title, parameters and enums, with counts and paging.
+
+    Args:
+      query: Tool name or words; empty or `*` lists the tools grouped by server.
+      cursor: Number of matches already seen.
+      part: For one exact tool name, the character offset in its schema, when
+        the schema was too large for one answer.
+
+    Returns:
+      The matches that fit, how many there are in all, and how to see the rest.
+    """
+    try:
+      cursor = max(int(cursor or 0), 0)
+      part = max(int(part or 0), 0)
+    except (TypeError, ValueError):
+      return "error: cursor and part must be whole numbers"
+    query = (query or "").strip()
+    if query in ("", "*", "all", "list"):
+      groups: dict[str, list[str]] = {}
+      for name, (server, _) in self.mcp.items():
+        groups.setdefault(getattr(server, "name", "?"), []).append(name)
+      lines = [f"{len(self.mcp)} tools in {len(groups)} group(s); ask by name or words for the schemas:"]
+      for group, names in groups.items():
+        shown = ", ".join(names[cursor:cursor + 60])
+        lines.append(f"{group} ({len(names)}): {shown}" + (f" ... and {len(names) - cursor - 60} more (cursor={cursor + 60})" if len(names) - cursor > 60 else ""))
+      return clip("\n".join(lines), TOOL_RESULT_CHARS)
+
+    def words_of(text: str) -> set[str]:
+      return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if w}
+
+    def facts(name: str, t: dict) -> tuple[str, str]:
+      schema = t.get("inputSchema") or {}
+      props = schema.get("properties") or {}
+      pieces = []
+      for key, spec in props.items() if isinstance(props, dict) else []:
+        pieces.append(str(key))
+        if isinstance(spec, dict):
+          pieces.append(str(spec.get("description") or ""))
+          pieces += [str(v) for v in spec.get("enum") or []][:30]
+      head = f"{name} {t.get('name') or ''} {t.get('title') or ''}"
+      return head.lower(), f"{head} {t.get('description') or ''} {' '.join(pieces)}".lower()
+
+    qwords = words_of(query)
+
+    def score(item):
+      name, (_, t) = item
+      head, body = facts(name, t)
+      hw, bw = words_of(head), words_of(body)
+      return (
+          (query == name or query == t.get("name")) * 100
+          + sum(w in hw for w in qwords) * 3
+          + sum(w in bw for w in qwords)
+      )
+
+    ranked = [(item, score(item)) for item in self.mcp.items()]
+    ranked = [pair for pair in sorted(ranked, key=lambda p: -p[1]) if pair[1] > 0]
+    total = len(ranked)
+    if not total:
+      return f"no tool matches {query!r}; ask with * to list the tools by server"
+    exact = ranked[0][1] >= 100
+    if exact and (part or len(json.dumps(ranked[0][0][1][1].get("inputSchema") or {})) > TOOL_RESULT_CHARS):
+      name, (_, t) = ranked[0][0]
+      schema = json.dumps(t.get("inputSchema") or {})
+      piece = schema[part:part + TOOL_RESULT_CHARS - 600]
+      more = len(schema) - part - len(piece)
+      return (
+          f"{name}: {(t.get('description') or '')[:400]}\nparameters (characters {part}-{part + len(piece)} of {len(schema)}):"
+          f" {piece}"
+          + (f"\n[{more} more characters: ask again with the same query and part={part + len(piece)}]" if more > 0 else "")
+      )
+    chosen = ranked[cursor:cursor + 8]
+    found, used = [], 0
+    for (name, (_, t)), _ in chosen:
+      block = (
+          f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
+          f" {json.dumps(t.get('inputSchema') or {})}"
+      )
+      if found and used + len(block) > TOOL_RESULT_CHARS:
+        break
+      if len(block) > TOOL_RESULT_CHARS:
+        block = block[:TOOL_RESULT_CHARS - 300] + f"\n[schema cut: ask for {name!r} by its exact name for the rest]"
+      found.append(block)
+      used += len(block) + 2
+    left = total - cursor - len(found)
+    header = f"[matches {cursor + 1}-{cursor + len(found)} of {total}"
+    header += f"; {left} more: ask again with cursor={cursor + len(found)}]" if left > 0 else "; no more]"
+    return header + "\n" + "\n\n".join(found)
 
   def find_mcp(self, query: str) -> str:
     """Finds MCP tools matching `query` and formats their schemas.

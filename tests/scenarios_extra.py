@@ -904,3 +904,35 @@ import core.actions as _ca2
 check("hosted model: text calls are off by default", not _ca2.text_calls_on())
 os.environ["MODEL_BASE_URL"] = "http://127.0.0.1:9/v1"
 check("local model: text calls are on", _ca2.text_calls_on())
+
+# --- review 3, item 2: mcp_find
+os.environ["MODEL_BASE_URL"] = f"http://127.0.0.1:{server.server_port}/v1"
+class NamedServer(FakeMCP): name = "office"
+ns = NamedServer()
+def mcp_catalog(n=30, big=False):
+  a = serve.Agent(Session()); a.mcp = {}
+  for i in range(n):
+    a.mcp[f"office__tool_{i}"] = (ns, {"name": f"Tool{i}", "title": f"Widget number {i}", "description": "does a thing",
+      "inputSchema": {"type": "object", "properties": {"colour": {"type": "string", "description": "paint shade", "enum": ["crimson", "teal"]}, "n": {"type": "integer"}}}})
+  a.mcp["office__setcell"] = (ns, {"name": "SetCell", "description": "write", "inputSchema": {"type": "object", "properties": {"huge": {"type": "string", "description": "x" * (60000 if big else 5)}}}})
+  return a
+a = mcp_catalog()
+r = a.find_mcp2("crimson")
+check("find: a parameter enum value is searched", "office__tool_0" in r and "matches 1-8 of 30" in r and "cursor=8" in r, r[:120])
+r2 = a.find_mcp2("crimson", 8)
+check("find: the cursor pages on", "matches 9-16 of 30" in r2 and "office__tool_0:" not in r2, r2[:90])
+check("find: a title is searched", "office__tool_5" in a.find_mcp2("widget number 5").split("\n\n")[0])
+check("find: the original name is searched", "office__setcell" in a.find_mcp2("SetCell"))
+r = a.find_mcp2("*")
+check("find: * lists the tools by server", "31 tools in 1 group" in r and "office (31)" in r, r[:100])
+a = mcp_catalog(big=True)
+r = a.find_mcp2("office__setcell")
+check("find: one huge schema is cut with a way to the rest", len(r) < serve.TOOL_RESULT_CHARS + 800 and "part=" in r, f"{len(r)} {r[-120:]}")
+import re as _re2
+part = int(_re2.search(r"part=(\d+)", r).group(1)); r3 = a.find_mcp2("office__setcell", None, part)
+check("find: the next part continues", f"characters {part}-" in r3, r3[:140])
+check("find: bad cursor is an error", a.find_mcp2("x", "abc").startswith("error"))
+setg("FIND_V2", False)
+a = mcp_catalog(); r = asyncio.run(a.dispatch_tool("mcp_find", {"query": "crimson"}))
+check("FIND_V2=0: the old keyword search", "no tool matches" in r, r[:80])
+setg("FIND_V2", True)
