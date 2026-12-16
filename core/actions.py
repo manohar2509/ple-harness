@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from typing import Any
 import taskbridge
-from config import ACTION_LOG, ACTION_LOG_PATH, ACTION_STRICT, READ_NAME_ANYWHERE
+from config import TEXT_CALLS, TEXT_CALLS_STRICT, ACTION_LOG, ACTION_LOG_PATH, ACTION_STRICT, READ_NAME_ANYWHERE
 from core import errors
 from core.util import clip
 
@@ -61,8 +62,45 @@ def is_read_only(tool: dict[str, Any]) -> bool:
   return bool(low) and low[0] in READ_WORDS
 
 
+def text_calls_on() -> bool:
+  """Whether a tool call written as plain text is run at all.
+
+  `TEXT_CALLS` is `auto` (only for a model reached on this machine, the local
+  Qwen), `1` or `0`. A hosted model has native tool calls, and JSON in its prose
+  is a quotation, not a request.
+  """
+  if TEXT_CALLS != "auto":
+    return TEXT_CALLS == "1"
+  base = os.environ.get("MODEL_BASE_URL") or ""
+  return bool(re.match(r"https?://(?:localhost|127\.|\[::1\]|0\.0\.0\.0)", base))
+
+
 class Actions:
   """Keeps the log of MCP calls and answers an accidental repeat."""
+
+  def text_call_policy(self):
+    """Returns the tool names a text-recovered call may use, and a check on each call.
+
+    Only the harness's own tools, `mcp_find` and read-only task tools are named.
+    A task tool that may change something is left out, and `mcp_call` is let
+    through only when the tool it names is read-only.
+    """
+    own = {t["function"]["name"] for t in self.tools} - set(self.mcp) - {"mcp_call"}
+    names = own | {n for n, (_, t) in self.mcp.items() if is_read_only(t)}
+    if not TEXT_CALLS_STRICT:
+      names = {t["function"]["name"] for t in self.tools} | set(self.mcp)
+
+    def vet(value: dict) -> bool:
+      if value["name"] != "mcp_call" or not TEXT_CALLS_STRICT:
+        return True
+      args = value["arguments"]
+      target = args.get("tool") if isinstance(args, dict) else None
+      entry = self.mcp.get(target) if isinstance(target, str) else None
+      return bool(entry) and is_read_only(entry[1])
+
+    if TEXT_CALLS_STRICT and any(t["function"]["name"] == "mcp_call" for t in self.tools):
+      names.add("mcp_call")
+    return names, vet
 
   async def run_mcp(self, name: str, tool: dict[str, Any], server: Any, args: dict[str, Any]) -> str:
     """Calls an MCP tool; an identical repeat of a call that went through waits.

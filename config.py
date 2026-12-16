@@ -463,6 +463,8 @@ START_MANIFEST_ON = os.environ.get("START_MANIFEST", "1") != "0"
 # a tool call printed as text is run only when the reply is the call and at most
 # 120 other characters, and never for a task tool that is not read-only (0: any
 # JSON in the reply)
+# a tool call written as text is run: `auto` only for a model on this machine
+TEXT_CALLS = os.environ.get("TEXT_CALLS", "auto")
 TEXT_CALLS_STRICT = os.environ.get("TEXT_CALLS_STRICT", "1") != "0"
 # an HTTP 413 drops older images, compacts or cuts unread results and retries,
 # instead of ending the run (0: the old end)

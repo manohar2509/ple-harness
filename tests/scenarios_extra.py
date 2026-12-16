@@ -878,3 +878,29 @@ check("the checker's rm outside /tmp is refused", os.path.exists(os.path.join(s.
 s = rep_task()
 a, out = run(s, [make, say("Done."), call("bash", command="cat output/a.csv > /tmp/copy.txt && sed -i s/1/2/ /tmp/copy.txt && ls"), say("looked. VERDICT: PASS"), say("Done.")])
 check("the checker may write under /tmp", not any("may not change files" in str(m.get("content")) for r in requests for m in r["messages"]))
+
+# --- review 3, item 1: text recovery never runs a task mutation
+from core.tools import MCP_TOOLS as _MT, tool as _tool
+from core.gateway import Reply as _Reply, recover_text_tool_call as _rec
+async def _probe(mode, readonly, nested_ro=None):
+  a = serve.Agent(Session()); fm = FakeMCP()
+  t = {"name": "send_mail", "annotations": {"readOnlyHint": readonly}} if readonly is not None else {"name": "send_mail"}
+  a.mcp = {"apps__send_mail": (fm, t)}
+  if mode == "direct":
+    a.tools.append(_tool("apps__send_mail", "send", ["to"], to={"type": "string"})); nm, args = "apps__send_mail", {"to": "x"}
+  else:
+    a.tools += _MT; nm, args = "mcp_call", {"tool": "apps__send_mail", "arguments": {"to": "x"}}
+  allowed, vet = a.text_call_policy()
+  r = _Reply(); r.text = json.dumps({"name": nm, "arguments": args}); got = _rec(r, allowed, vet)
+  for c in r.calls.values(): await a.run_tool(c["name"], json.loads(c["arguments"]))
+  return got, fm.calls
+for mode in ("direct", "deferred"):
+  got, calls = asyncio.run(_probe(mode, False))
+  check(f"text recovery {mode}: a mutating task tool is not run", not got and not calls, str(calls))
+  got, calls = asyncio.run(_probe(mode, True))
+  check(f"text recovery {mode}: a read-only task tool is run", got and len(calls) == 1, str(calls))
+os.environ["MODEL_BASE_URL"] = "https://bedrock.example/v1"
+import core.actions as _ca2
+check("hosted model: text calls are off by default", not _ca2.text_calls_on())
+os.environ["MODEL_BASE_URL"] = "http://127.0.0.1:9/v1"
+check("local model: text calls are on", _ca2.text_calls_on())

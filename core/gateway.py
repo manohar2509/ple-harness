@@ -185,7 +185,7 @@ def _strip_json(text: str, decoder: json.JSONDecoder) -> str:
   return "".join(out)
 
 
-def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
+def recover_text_tool_call(reply: Reply, allowed: set[str], vet: Any = None) -> bool:
   """Recovers JSON tool calls emitted as plain text by some local models.
 
   Accepts one or more JSON objects with known tool names and object arguments,
@@ -210,6 +210,7 @@ def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
         and isinstance(value.get("name"), str)
         and value.get("name") in allowed
         and isinstance(value.get("arguments"), dict)
+        and (vet is None or vet(value))
     ):
       recovered.append(value)
       cursor = end

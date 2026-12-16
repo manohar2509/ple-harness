@@ -22,8 +22,8 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
-from core.actions import Actions, is_read_only
+from config import TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
 from core.gateway import CutOff, Gateway, OutOfTime, recover_text_tool_call
@@ -174,13 +174,9 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
           raise
         await self.session.log(f"model call failed for good: {str(exc)[:300]}")
         return await self.leave(reviewing, "" if reviewing else self.session.final_message)
-      if not reply.calls:
-        allowed = {tool["function"]["name"] for tool in self.tools}
-        allowed.update(
-            n for n, (_, t) in self.mcp.items()
-            if not TEXT_CALLS_STRICT or is_read_only(t)
-        )
-        recover_text_tool_call(reply, allowed)
+      if not reply.calls and text_calls_on():
+        allowed, vet = self.text_call_policy()
+        recover_text_tool_call(reply, allowed, vet)
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
