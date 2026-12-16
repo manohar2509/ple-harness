@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import ARTIFACT_HASH, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import ARTIFACT_HASH, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -143,6 +143,13 @@ class Review:
       The message that sends the findings back to the worker, or an empty string
       if there are none.
     """
+    if REVIEW_SKIP_EMPTY and not self.session.mcp_servers:
+      try:
+        if not await self.changed_files():
+          await self.session.log("checker: skipped, no file was created or changed")
+          return ""
+      except taskbridge.TaskError:
+        pass
     state, text = await self.review_once()
     if REVIEW_TYPED and state == "UNKNOWN":
       left = self.session.time_left()

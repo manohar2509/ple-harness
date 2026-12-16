@@ -501,6 +501,10 @@ NOTES_PATH = "/tmp/ple_work/notes.md"
 NOTES_HEAD = "Your notes on the work so far"
 NOTES_CHARS = int(os.environ.get("NOTES_CHARS", "30000"))
 PIN_SHARE = float(os.environ.get("PIN_SHARE", "0.35"))
+# the finish gates cost model calls, so: the empty-list prompt is for a workspace
+# that has documents to take requirements from, and a task that created or changed
+# no file (and has no application tools) gets no review (0: both always)
+REVIEW_SKIP_EMPTY = os.environ.get("REVIEW_SKIP_EMPTY", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

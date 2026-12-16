@@ -328,19 +328,19 @@ class Tools:
     )
 
   async def text_copy(self, path: str) -> str:
-    """Returns the scan's text copy of `path`, or "" if there is none."""
+    """Returns the scan's text copy of `path`, or "" if there is none.
+
+    The scan's own list says which files have a copy, so this asks the container
+    nothing.
+    """
+    if not self.intake:
+      return ""
     full = self.path(path)
     rel = posixpath.relpath(full, self.session.workdir)
+    have = {d["path"] for d in self.intake.docs}
     for name in (rel, rel[:-4] if rel.endswith(".txt") else None):
-      if not name or name.startswith(".."):
-        continue
-      copy = f"{TEXT_DIR}/{name}.txt"
-      try:
-        found = await self.session.exec(f"[ -e {shlex.quote(copy)} ] && echo yes", 15)
-      except taskbridge.TaskError:
-        return ""
-      if "yes" in found.get("output", ""):
-        return copy
+      if name and not name.startswith("..") and name in have:
+        return f"{TEXT_DIR}/{name}.txt"
     return ""
 
   async def read_file(

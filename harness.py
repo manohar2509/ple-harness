@@ -246,6 +246,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             and not reviewing
             and LEDGER
             and LEDGER_REQUIRED
+            and self.intake
+            and self.intake.docs
             and not self.ledger
             and not self.ledger_asked
             and self.tool_calls_run > 0
