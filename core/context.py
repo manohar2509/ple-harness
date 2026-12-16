@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import openai
 import taskbridge
-from config import COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import COMPACT_POINTER, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -50,6 +51,35 @@ class Context:
     return (
         f"{clip(text)}\n[full output saved to {path}; search it with grep or"
         " sed -n instead of running the command again]"
+    )
+
+  async def stub(self, text: str) -> str:
+    """Returns the short form of an old tool result, with where all of it is kept.
+
+    A result the guard already saved keeps its path. Any other is saved now, so
+    nothing is lost to the cut. The wording never tells the model to run a tool
+    again, which would repeat anything the tool changed.
+    """
+    if not COMPACT_POINTER:
+      return (
+          text[:400]
+          + "\n[... removed to save context; run the tool again if needed ...]"
+      )
+    match = re.search(r"\[full output saved to (\S+?);", text)
+    path = match.group(1) if match else None
+    if not path:
+      self.saved_outputs += 1
+      path = f"{OUTPUT_DIR}/{self.saved_outputs:04d}.txt"
+      try:
+        await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
+        await self.session.write_file(path, text.encode("utf-8", "replace"))
+      except taskbridge.TaskError:
+        path = None
+    return (
+        text[:400]
+        + f"\n[... {len(text)} characters cut to save context"
+        + (f"; the whole result is in {path}: read it with grep or sed -n" if path else "")
+        + ". Do not run the tool again to get it back: a call that changed something would change it twice.]"
     )
 
   def estimate_prompt_tokens(self) -> int:
@@ -210,11 +240,7 @@ class Context:
         if stop_at and left <= stop_at:
           break
         left -= (len(m["content"]) - 400) // 4
-        m["content"] = (
-            m["content"][:400]
-            + "\n[... removed to save context; run the tool again if needed"
-            " ...]"
-        )
+        m["content"] = await self.stub(m["content"])
         count += 1
       if count:
         old[:count] = []

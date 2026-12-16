@@ -1029,3 +1029,16 @@ class BigServer(FakeMCP):
 a, fm, s = mcp_agent(); fm = BigServer(); a.mcp["mail__send_mail"] = (fm, {"name": "send_mail"})
 go(a, "mail__send_mail", {"to": "a"}); r = go(a, "mail__send_mail", {"to": "a"})
 check("stage: an oversized reply to a mutation is not replayed", r.startswith("not run:") and len(fm.calls) == 1, r[:80])
+
+# --- small group B: the compaction stub keeps a pointer
+s = Session(); a = serve.Agent(s)
+stub = asyncio.run(a.stub("x" * 5000))
+path = re.search(r"in (/tmp/ple_out/\d+\.txt)", stub)
+check("stub: an unsaved result is saved and the stub names it", bool(path) and os.path.exists(path.group(1)) and open(path.group(1)).read() == "x" * 5000, stub[-200:])
+check("stub: it does not say to run the tool again", "run the tool again if needed" not in stub and "Do not run the tool again" in stub)
+guarded = asyncio.run(a.guard("y" * 90000))
+stub2 = asyncio.run(a.stub(guarded))
+check("stub: a result the guard saved keeps its path", re.search(r"full output saved to (\S+?);", guarded).group(1) in stub2, stub2[-160:])
+setg("COMPACT_POINTER", False)
+check("COMPACT_POINTER=0: the old stub", "run the tool again if needed" in asyncio.run(a.stub("z" * 900)))
+setg("COMPACT_POINTER", True)
