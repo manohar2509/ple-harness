@@ -165,6 +165,38 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     )
 
 
+def schema_problems(schema: Any, args: Any) -> list[str]:
+  """Returns what is wrong with `args` against a tool's input schema (the top level)."""
+  if not isinstance(args, dict):
+    return ["the arguments must be an object"]
+  if not isinstance(schema, dict):
+    return []
+  props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+  out = [f"missing required {k!r}" for k in schema.get("required") or [] if k not in args]
+  kinds = {
+      "string": str, "boolean": bool, "array": list, "object": dict,
+      "integer": int, "number": (int, float),
+  }
+  for key, value in args.items():
+    spec = props.get(key)
+    if spec is None:
+      if props and schema.get("additionalProperties") is False:
+        out.append(f"unknown argument {key!r}")
+      continue
+    if not isinstance(spec, dict):
+      continue
+    want = spec.get("type")
+    wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
+    if wants and value is not None and not any(
+        isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
+        for w in wants
+    ):
+      out.append(f"{key!r} must be {' or '.join(wants)}, not {type(value).__name__}")
+    elif isinstance(spec.get("enum"), list) and value not in spec["enum"]:
+      out.append(f"{key!r} must be one of {spec['enum'][:12]}")
+  return out[:6]
+
+
 def unique_name(name: str, taken: Any) -> str:
   """Truncates `name` to 64 chars and appends `_2`, `_3`, ... if in `taken`.
 

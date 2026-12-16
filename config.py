@@ -617,6 +617,15 @@ REVIEW_MCP = os.environ.get("REVIEW_MCP", "1") != "0"
 # final state brings a new serious fault the kept one did not have (0: off)
 INCUMBENT = os.environ.get("INCUMBENT", "1") != "0"
 INCUMBENT_TAR = "/tmp/ple_work/incumbent.tar"
+# mcp_find ranks by weighted term frequency and inverse document frequency (BM25) over
+# the name, original name, title, description, parameter names (required ones count
+# more), their descriptions and enums (0: counting the query words found); a call
+# is checked against the tool's own schema before it is sent; a long catalog is
+# described as groups with examples, not as every name
+RANK_BM25 = os.environ.get("RANK_BM25", "1") != "0"
+MCP_VALIDATE = os.environ.get("MCP_VALIDATE", "1") != "0"
+CATALOG_BOUNDED = os.environ.get("CATALOG_BOUNDED", "1") != "0"
+CATALOG_MAX_NAMES = int(os.environ.get("CATALOG_MAX_NAMES", "80"))
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

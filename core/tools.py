@@ -19,16 +19,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import posixpath
 import re
 import shlex
 import taskbridge
 from typing import Any
-from config import CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
-from core.util import clip, encode_image, parse_region, unique_name
+from core.util import schema_problems, clip, encode_image, parse_region, unique_name
 
 
 def tool(
@@ -278,6 +279,14 @@ class Tools:
         server, t = self.mcp[name]
         if self.reserve is not None and not is_read_only(t):
           return f"error: {name} may change something, and the checker only reads"
+        if MCP_VALIDATE:
+          problems = schema_problems(t.get("inputSchema"), args)
+          if problems:
+            # nothing was sent: this is a refusal, not an unknown outcome
+            return (
+                f"error: {name} was not called, its arguments do not fit its schema: "
+                + "; ".join(problems) + ". Ask mcp_find for the schema."
+            )
         out = await self.guard(await self.run_mcp(name, t, server, args))
         await self.show_mcp_images(name, server)
         return out
@@ -653,6 +662,21 @@ class Tools:
     servers: dict[str, list[str]] = {}
     for name, (server, _) in self.mcp.items():
       servers.setdefault(server.name, []).append(name)
+    if CATALOG_BOUNDED and len(self.mcp) > CATALOG_MAX_NAMES:
+      lines = []
+      for s, names in servers.items():
+        groups: dict[str, list[str]] = {}
+        for n in names:
+          rest = n[len(s) + 2:] if n.startswith(s + "__") else n
+          groups.setdefault(re.split(r"[_-]", rest)[0] or rest, []).append(n)
+        shown = "; ".join(
+            f"{g}_* ({len(v)}: {', '.join(x[len(s) + 2:] for x in v[:3])}"
+            + (", ..." if len(v) > 3 else "") + ")"
+            for g, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:30]
+        )
+        lines.append(f"{s}: {len(names)} tools in {len(groups)} groups: {shown}")
+      lines.append("Call mcp_find with * to list the names, or with words to see a tool's parameters.")
+      return MCP_CATALOG.format(catalog="\n".join(lines))
     return MCP_CATALOG.format(
         catalog="\n".join(
             f"{s}: {', '.join(names)}" for s, names in servers.items()
@@ -704,15 +728,59 @@ class Tools:
 
     qwords = words_of(query)
 
+    def terms(text: str) -> list[str]:
+      # camelCase and snake_case split, a plural folded to its singular
+      text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+      out = []
+      for w in re.split(r"[^A-Za-z0-9]+", text.lower()):
+        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+          w = w[:-1]
+        if w:
+          out.append(w)
+      return out
+
+    index = {}
+    for name, (_, t) in self.mcp.items():
+      schema = t.get("inputSchema") or {}
+      props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+      required = set(schema.get("required") or [])
+      weighted: dict[str, float] = {}
+      def add(text, weight):
+        for w in terms(str(text)):
+          weighted[w] = weighted.get(w, 0.0) + weight
+      add(name, 3); add(t.get("name") or "", 3); add(t.get("title") or "", 3)
+      add(t.get("description") or "", 1)
+      for key, spec in props.items():
+        add(key, 2 if key in required else 1)
+        if isinstance(spec, dict):
+          add(spec.get("description") or "", 0.5)
+          add(" ".join(str(v) for v in (spec.get("enum") or [])[:30]), 1)
+      index[name] = (weighted, sum(weighted.values()))
+    if RANK_BM25:
+      docs = len(index)
+      average = (sum(n for _, n in index.values()) / docs) or 1.0
+      df: dict[str, int] = {}
+      for weighted, _ in index.values():
+        for w in weighted:
+          df[w] = df.get(w, 0) + 1
+    qterms = terms(query)
+
     def score(item):
       name, (_, t) = item
-      head, body = facts(name, t)
-      hw, bw = words_of(head), words_of(body)
-      return (
-          (query == name or query == t.get("name")) * 100
-          + sum(w in hw for w in qwords) * 3
-          + sum(w in bw for w in qwords)
-      )
+      exact = (query == name or query == t.get("name")) * 100
+      if not RANK_BM25:
+        head, body = facts(name, t)
+        hw, bw = words_of(head), words_of(body)
+        return exact + sum(w in hw for w in qwords) * 3 + sum(w in bw for w in qwords)
+      weighted, length = index[name]
+      k1, b, total = 1.2, 0.5, 0.0
+      for w in set(qterms):
+        tf = weighted.get(w, 0.0)
+        if not tf:
+          continue
+        idf = math.log(1 + (docs - df[w] + 0.5) / (df[w] + 0.5))
+        total += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length / average))
+      return exact + total
 
     ranked = [(item, score(item)) for item in self.mcp.items()]
     ranked = [pair for pair in sorted(ranked, key=lambda p: -p[1]) if pair[1] > 0]

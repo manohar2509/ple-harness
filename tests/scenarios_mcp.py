@@ -118,3 +118,43 @@ a, out = run(s, [call("office__send_mail", to="a"), say("Sent."), say("looked. V
 rev = [r for r in requests if r["messages"][0]["role"] == "system" and "independent engineering checker" in r["messages"][0]["content"]]
 check("REVIEW_MCP=0: the reviewer has no task tools", rev and not any(t["function"]["name"].startswith("office__") for t in rev[0]["tools"]))
 setg("REVIEW_MCP", True); setg("CHECK_ROUNDS", 0)
+
+# --- ranked search, argument validation, a bounded catalog
+def spec(name, desc="", props=None, required=(), title=""):
+  return {"name": name, "title": title, "description": desc, "inputSchema": {"type": "object", "properties": props or {}, "required": list(required)}}
+noise = [spec(f"misc_{i}", "this tool also mentions recipient and email and send in passing " * 3) for i in range(12)]
+tools = noise + [spec("emailSend", "dispatch a message", {"recipient": {"type": "string"}, "body": {"type": "string"}}, ["recipient"], "Send an email"),
+                 spec("calendar_add", "put an event on the calendar", {"when": {"type": "string"}}, ["when"])]
+w = MCPWorld(tools); a, s, text = connect(w)
+top = a.find_mcp2("send email to a recipient").split("\n\n")[0]
+check("rank: the tool whose name, title and required parameter match comes first", "office__emailSend" in top.split("\n")[1], top[:160])
+check("rank: a camelCase name is found by its words", "office__emailSend" in a.find_mcp2("email send").split("\n")[1])
+check("rank: a plural query finds the singular", "office__calendar_add" in a.find_mcp2("events").split("\n")[1] or "office__calendar_add" in a.find_mcp2("events"))
+setg("RANK_BM25", False)
+old = a.find_mcp2("send email to a recipient").split("\n")[1]
+setg("RANK_BM25", True)
+check("RANK_BM25=0: the old counting is still there", old.startswith("[matches") is False and old.startswith("office__"), old[:80])
+# validation before dispatch
+st = [spec("set_cell", "write", {"cell": {"type": "string"}, "value": {"type": "number"}, "mode": {"type": "string", "enum": ["raw", "formula"]}, "force": {"type": "boolean"}}, ["cell", "value"])]
+w = MCPWorld(st); a, s, text = connect(w)
+bad = [({"cell": "A1"}, "missing required 'value'"), ({"cell": "A1", "value": "12"}, "must be number"), ({"cell": "A1", "value": True}, "must be number"),
+       ({"cell": "A1", "value": 1, "mode": "weird"}, "must be one of"), ({"cell": "A1", "value": 1, "force": "yes"}, "must be boolean")]
+for args, want in bad:
+  r = asyncio.run(a.run_tool("office__set_cell", args)); check(f"validate: {want} is refused before sending", want in r and not w.calls, r[:120])
+r = asyncio.run(a.run_tool("mcp_call", {"tool": "office__set_cell", "arguments": {"cell": "A1"}}))
+check("validate: the same through mcp_call", "missing required" in r and not w.calls)
+check("validate: a valid call goes through", asyncio.run(a.run_tool("office__set_cell", {"cell": "A1", "value": 3.5, "mode": "raw", "force": False})) == "set_cell ok" and len(w.calls) == 1)
+check("validate: a refusal is not an unknown outcome and can be repeated", "unknown outcome" not in asyncio.run(a.run_tool("office__set_cell", {"cell": "A1"})))
+setg("MCP_VALIDATE", False)
+asyncio.run(a.run_tool("office__set_cell", {"cell": "A1"}))
+check("MCP_VALIDATE=0: an incomplete call is sent", len(w.calls) == 2)
+setg("MCP_VALIDATE", True)
+# a long catalog is described by groups
+big = [spec(f"{g}_{i}", f"{g} thing {i}") for g in ("docs", "sheets", "email", "cad") for i in range(60)]
+w = MCPWorld(big); a, s, text = connect(w)
+check("catalog: 240 tools are described as groups, not 240 names", "240 tools in 4 groups" in text and "docs_* (60" in text and len(text) < 2500 and "office__docs_59" not in text, f"{len(text)} {text[:200]}")
+check("catalog: the full names are still one * away", "office__docs_59" in a.find_mcp2("*") or "more" in a.find_mcp2("*"))
+setg("CATALOG_BOUNDED", False)
+w = MCPWorld(big); a, s, text2 = connect(w)
+check("CATALOG_BOUNDED=0: every name is listed", "office__docs_59" in text2 and len(text2) > 3500)
+setg("CATALOG_BOUNDED", True)
