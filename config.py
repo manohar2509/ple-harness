@@ -505,6 +505,11 @@ PIN_SHARE = float(os.environ.get("PIN_SHARE", "0.35"))
 # that has documents to take requirements from, and a task that created or changed
 # no file (and has no application tools) gets no review (0: both always)
 REVIEW_SKIP_EMPTY = os.environ.get("REVIEW_SKIP_EMPTY", "1") != "0"
+# the prefix of an answer cut at the output limit is dropped when a gate asks for a
+# whole new answer, and the text kept as the final answer is only that of a reply
+# without tool calls, never a remark made before a tool call (0: the old behaviour)
+HEAD_RESET = os.environ.get("HEAD_RESET", "1") != "0"
+FINAL_ONLY_ANSWERS = os.environ.get("FINAL_ONLY_ANSWERS", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

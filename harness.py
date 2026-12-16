@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only
 from core.budget import Budget
 from core.context import Context
@@ -147,7 +147,11 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       await self.scan_workspace()
     # head: the text of an answer cut off at the output limit
     nudges, head, announce_nudges = 0, "", 0
+    keep_head = False  # set only where the reply asked for is the rest of a cut answer
     while True:
+      if HEAD_RESET and not keep_head:
+        head = ""  # a gate asked for a whole new answer: no prefix of the old one
+      keep_head = False
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
@@ -184,7 +188,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if text and not reviewing:
+      if text and not reviewing and (not reply.calls or not FINAL_ONLY_ANSWERS):
         self.session.final_message = text
       if not reply.calls:
         if (
@@ -314,6 +318,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
           nudges, head = 0, head + reply.text
+          keep_head = True
           self.messages.append({
               "role": "user",
               "content": (
