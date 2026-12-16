@@ -519,6 +519,16 @@ ACTION_STRICT = os.environ.get("ACTION_STRICT", "1") != "0"
 MCP_EVIDENCE = os.environ.get("MCP_EVIDENCE", "1") != "0"
 # the size estimate of a request counts the tool definitions (0: messages only)
 COUNT_SCHEMAS = os.environ.get("COUNT_SCHEMAS", "1") != "0"
+# a repair after a review is checked on every exit (a deadline or a model failure
+# too), and the reviewer\'s bash may not change files outside /tmp (0: only the
+# normal exit checks, and the reviewer\'s bash is not restricted)
+EXIT_CHECK = os.environ.get("EXIT_CHECK", "1") != "0"
+REVIEW_BASH_GUARD = os.environ.get("REVIEW_BASH_GUARD", "1") != "0"
+REVIEW_WRITES = re.compile(
+    r"(?:^|[;&|\s(])(?:rm|mv|cp|rmdir|truncate|chmod|chown|ln|install|dd|patch|git\s+(?:checkout|reset|clean|apply))\b"
+    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)|\btee\b|>>?\s*(?!/dev/null|/tmp/|&)\S|\bpython3?\b.*\b(?:open\(|write|remove|unlink|rmtree|shutil)",
+    re.I,
+)
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

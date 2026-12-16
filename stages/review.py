@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import ARTIFACT_HASH, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -97,6 +97,30 @@ class Review:
     await self.put_back()
     self.session.final_message = self.review_answer
     return self.review_answer
+
+  async def leave(self, reviewing: bool, text: str, normal: bool = False) -> str:
+    """The one way out of the loop: a repair is checked, and the files verified.
+
+    Args:
+      reviewing: True in a reviewer, which has neither.
+      text: The answer the loop would return.
+      normal: True for the usual exit with a final answer.
+
+    Returns:
+      `text`, or the answer from before the review if its repair was undone.
+    """
+    if reviewing:
+      return text
+    if self.repairing and (EXIT_CHECK or normal):
+      try:
+        text = await self.check_repair(text)
+      except (taskbridge.TaskError, taskbridge.Cancelled):
+        self.repairing = False  # out of time: leave the files as they are
+    try:
+      await self.final_verification()
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      pass
+    return text
 
   async def put_back(self) -> None:
     """Restores the workspace to what `review` saved, and logs any damage."""

@@ -24,7 +24,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import MCP_EVIDENCE, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.util import encode_image, parse_region, unique_name
@@ -269,6 +269,11 @@ class Tools:
         target = posixpath.normpath(self.path(str(args.get("path", ""))))
         if name == "write_file" and not target.startswith("/tmp/"):
           return "error: the checker writes under /tmp only"
+        if name == "bash" and REVIEW_BASH_GUARD:
+          command = str(args.get("command", ""))
+          stripped = re.sub(r"(?:rm|mv|cp|tee|sed\s+-i\S*|install|ln|dd|truncate|chmod|touch|mkdir)\b[^;&|\n]*?/tmp/\S*", "", command)
+          if REVIEW_WRITES.search(command) and REVIEW_WRITES.search(stripped):
+            return "error: the checker may not change files outside /tmp; copy what you need to /tmp first"
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,

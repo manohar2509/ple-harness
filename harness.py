@@ -148,13 +148,13 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     # head: the text of an answer cut off at the output limit
     nudges, head, announce_nudges = 0, "", 0
     keep_head = False  # set only where the reply asked for is the rest of a cut answer
-    while True:
+    while True:  # every exit goes through self.leave
       if HEAD_RESET and not keep_head:
         head = ""  # a gate asked for a whole new answer: no prefix of the old one
       keep_head = False
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
-        return await self.finish("Time is almost up.")
+        return await self.leave(reviewing, await self.finish("Time is almost up."))
       try:
         reply = await self.complete(
             head=None if reviewing else head, effort=self.effort_once
@@ -162,18 +162,18 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         if not LENGTH_PERSIST or reply.calls or visible(reply.text):
           self.effort_once = None
       except OutOfTime:
-        return await self.finish(
+        return await self.leave(reviewing, await self.finish(
             "Time is almost up, and the model is not answering."
-        )
+        ))
       # what it streamed is the answer if the summary call fails too
       except CutOff:
-        return await self.finish("Time is almost up.")
+        return await self.leave(reviewing, await self.finish("Time is almost up."))
       except openai.OpenAIError as exc:
         # Before the first reply, fail: the evaluator then runs the task again.
         if not any(m["role"] == "assistant" for m in self.messages):
           raise
         await self.session.log(f"model call failed for good: {str(exc)[:300]}")
-        return "" if reviewing else self.session.final_message
+        return await self.leave(reviewing, "" if reviewing else self.session.final_message)
       if not reply.calls:
         allowed = {tool["function"]["name"] for tool in self.tools}
         allowed.update(
@@ -375,11 +375,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
               nudges = 0
               self.messages.append({"role": "user", "content": note})
               continue
-          if self.repairing and not reviewing:
-            text = await self.check_repair(text)
-          if not reviewing:
-            await self.final_verification()
-          return text or ("" if reviewing else self.session.final_message)
+          return await self.leave(reviewing, text or ("" if reviewing else self.session.final_message), True)
         nudges += 1  # only consecutive empty turns end the run
         if reply.finish == "length" and LENGTH_EFFORT and self.effort:
           # its output went to hidden reasoning: think less on the next call
