@@ -591,6 +591,9 @@ HARD_FAULT = re.compile(
     r"|error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|no file was created|formula without",
     re.I,
 )
+# an oversized, unreadable or missing reply, a cancel or a lost connection after a
+# task-tool call was sent is an unknown outcome, not a refusal (0: timeouts only)
+UNKNOWN_STAGE_ON = os.environ.get("UNKNOWN_STAGE", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

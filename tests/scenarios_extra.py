@@ -1017,3 +1017,15 @@ setg("FAULT_IDENTITY", False)
 out, back = rb(["style: odd spacing", "style: long line"], ["output/a.csv: the file is empty"])
 check("FAULT_IDENTITY=0: a smaller count is kept", out == "NEW" and not back)
 setg("FAULT_IDENTITY", True)
+
+# --- small group A: outcome by transport stage
+import core.errors as _er
+for txt in ("the MCP server's response is larger than the protocol carries", "MCPError: invalid json reply", "no reply received from the server", "request cancelled"):
+  check(f"stage: {txt[:40]!r} is an unknown outcome", _er.classify(txt) == "unknown outcome", _er.classify(txt))
+check("stage: a validation refusal is still permanent", _er.classify("invalid params: missing field 'to'") == "permanent")
+class BigServer(FakeMCP):
+  async def call(self, name, args):
+    self.calls.append((name, args)); raise RuntimeError("the MCP server's response is larger than the protocol carries")
+a, fm, s = mcp_agent(); fm = BigServer(); a.mcp["mail__send_mail"] = (fm, {"name": "send_mail"})
+go(a, "mail__send_mail", {"to": "a"}); r = go(a, "mail__send_mail", {"to": "a"})
+check("stage: an oversized reply to a mutation is not replayed", r.startswith("not run:") and len(fm.calls) == 1, r[:80])

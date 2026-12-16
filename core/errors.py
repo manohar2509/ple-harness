@@ -18,9 +18,19 @@ from __future__ import annotations
 
 import re
 
+from config import UNKNOWN_STAGE_ON
+
 # the request was sent and nothing came back: it may have run
 UNKNOWN = re.compile(
     r"timed? ?out|timeout|no answer|did not respond|deadline|HTTP 504|gateway time",
+    re.I,
+)
+# the request was sent, and what came back cannot be read or never came
+UNKNOWN_STAGE = re.compile(
+    r"larger than the protocol|response (?:is )?too large|too large to (?:carry|return)"
+    r"|(?:unparse?able|unparseable|malformed|invalid|empty|missing) (?:json|reply|response|body)"
+    r"|could not (?:parse|decode) (?:the )?(?:reply|response)|no (?:reply|response) (?:body|received)"
+    r"|cancell?ed",
     re.I,
 )
 # a temporary failure of the connection or the server
@@ -37,7 +47,7 @@ HINTS = {
 
 def classify(body: str) -> str:
   """Returns `permanent`, `transient` or `unknown outcome` for an error text."""
-  if UNKNOWN.search(body):
+  if UNKNOWN.search(body) or (UNKNOWN_STAGE_ON and UNKNOWN_STAGE.search(body)):
     return "unknown outcome"
   if TRANSIENT.search(body):
     return "transient"
