@@ -24,7 +24,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import MCP_EVIDENCE, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.util import encode_image, parse_region, unique_name
@@ -168,6 +168,7 @@ class MCPServer(taskbridge.MCPClient):
     super().__init__(session, spec["url"], client="custom-harness")
     self.name = spec["name"]
     self.tools: list[dict[str, Any]] = []
+    self.images: list[tuple[str, str]] = []  # (mime, base64) of the last result
 
   async def start(self) -> None:
     """Initializes the MCP session and fetches the server's tool list."""
@@ -185,6 +186,7 @@ class MCPServer(taskbridge.MCPClient):
       Formatted text output (prefixed with `error: ` if `isError` is set).
     """
     result = await self.call_tool(name, arguments)
+    self.images = []  # the images of this result, taken by the agent after the call
     parts = []
     content = (
         result.get("content") if isinstance(result.get("content"), list) else []
@@ -197,10 +199,25 @@ class MCPServer(taskbridge.MCPClient):
         parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
       elif kind == "resource_link":  # its uri, name and mimeType
         parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+      elif MCP_EVIDENCE and kind == "image" and isinstance(item.get("data"), str):
+        size = len(item["data"]) * 3 // 4
+        if size <= MAX_VIEW_BYTES:
+          self.images.append((str(item.get("mimeType") or ""), item["data"]))
+          parts.append(f"[image {item.get('mimeType', '')}, {size} bytes: shown to you after the tool results]")
+        else:
+          parts.append(f"[image {item.get('mimeType', '')}, {size} bytes: too large to show]")
+      elif MCP_EVIDENCE and kind == "audio":
+        parts.append(f"[audio {item.get('mimeType', '')}, {len(str(item.get('data', ''))) * 3 // 4} bytes: cannot be played]")
       else:
         parts.append(f"[{kind or 'unknown'} content not shown]")
-    if not parts and result.get("structuredContent") is not None:
-      parts.append(json.dumps(result["structuredContent"]))
+    structured = result.get("structuredContent")
+    if structured is not None:
+      shown = json.dumps(structured)
+      if not parts:
+        parts.append(shown)
+      elif MCP_EVIDENCE and shown not in "\n".join(parts):
+        # a text message beside a returned id or object: both are kept
+        parts.append("[structured result] " + shown[: TOOL_RESULT_CHARS // 2])
     text = "\n".join(parts) or "(no content)"
     return f"error: {text}" if result.get("isError") else text
 
@@ -241,7 +258,9 @@ class Tools:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return await self.guard(await self.run_mcp(name, t, server, args))
+        out = await self.guard(await self.run_mcp(name, t, server, args))
+        await self.show_mcp_images(name, server)
+        return out
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       if self.reserve is not None:
@@ -412,6 +431,20 @@ class Tools:
       )
       data += await self.session.read_file(part)
     return data
+
+  async def show_mcp_images(self, name: str, server: Any) -> None:
+    """Queues the images an MCP result carried, to follow the tool results."""
+    images, server.images = getattr(server, "images", []), []
+    for mime, data in images:
+      if VIEW_TOOL not in self.tools or len(self.pending_images) >= MAX_IMAGES:
+        break
+      try:
+        url, note = await asyncio.to_thread(
+            encode_image, base64.b64decode(data), 1, [0.0, 0.0, 1.0, 1.0]
+        )
+      except Exception:  # pylint: disable=broad-exception-caught
+        continue  # not an image the viewer can read
+      self.pending_images.append((f"{name} result ({note})", url))
 
   async def view_image(
       self, path: str, page: int = 1, region: Any = None
