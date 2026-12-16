@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import INSTRUCTION_ROUNDS, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
@@ -233,6 +233,26 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         ):
           self.unread_rounds += 1
           unread = self.intake.unread()
+          if INTAKE_IMAGES:
+            # the code shows the pictures itself: a model that is told to look often does not
+            seen = []
+            for d in [d for d in unread if intake.IMAGE_EXT.search(d["path"])][:3]:
+              try:
+                if not str(await self.view_image(d["path"])).startswith("error"):
+                  self.intake.opened.add(d["path"])
+                  seen.append(d["path"])
+              except (taskbridge.TaskError, ValueError, TypeError):
+                pass
+            if seen:
+              await self.session.log(f"unread documents: showed {len(seen)} image(s) itself")
+              unread = self.intake.unread()
+              if not unread:
+                self.messages.append({"role": "user", "content": (
+                    "These images were in the workspace and the task speaks of them: "
+                    + ", ".join(seen) + ". They are shown next. Compare your deliverables with them, correct"
+                    " anything they change, then answer again with a summary that is complete in itself.")})
+                self.attach_images()
+                continue
           if UNREAD_CYCLE:
             # a document shown before goes after the ones not shown yet
             unread = [d for d in unread if d["path"] not in self.shown_unread] + [
@@ -260,6 +280,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
                   " is complete in itself. Do not answer until you have."
               ),
           })
+          self.attach_images()
           continue
         if (
             reply.finish != "length"
