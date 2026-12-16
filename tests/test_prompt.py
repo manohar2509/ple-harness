@@ -85,8 +85,9 @@ new.opened |= {"project/schedules/loads.xlsx", "project/memo.pdf"}
 check("audit unread: nothing once they are read", agent.audit_unread() == "")
 
 # --- the inventory: every file by folder, output/ left out, bounded with counts per folder
-import subprocess, tempfile
-d = tempfile.mkdtemp()
+import atexit, shutil, subprocess, tempfile
+d = tempfile.mkdtemp(prefix="ple_test_")
+atexit.register(shutil.rmtree, d, True)
 for rel in ["task.md", "project/specs/a.pdf", "project/specs/b.pdf", "project/drawings/E-1.dxf", "library/std.pdf", "output/old.zip"]:
     os.makedirs(os.path.dirname(os.path.join(d, rel)) or d, exist_ok=True)
     open(os.path.join(d, rel), "w").write("x")

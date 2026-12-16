@@ -84,10 +84,15 @@ AUDIT_DEFAULT = serve.AUDIT
 def old_gates(): setg("AUDIT", False)
 def new_gates(): setg("AUDIT", AUDIT_DEFAULT)
 
+import atexit
+MADE = []  # the folders the scenarios make, removed when the run ends
+atexit.register(lambda: [shutil.rmtree(p, ignore_errors=True) for p in MADE])
+
 class Session:
   mcp_servers = []
   def __init__(self, instruction="do it", left=20000.0, env=None):
     self.workdir = os.path.realpath(tempfile.mkdtemp(prefix="ws_"))
+    MADE.append(self.workdir)
     self.instruction, self.left, self.limits, self.final_message = instruction, left, {}, ""
     self.logs, self.env = [], env
   def time_left(self): return self.left
@@ -228,7 +233,7 @@ a, out = run(s, [call("view_image", path="big.png"), say("ok")])
 check("file over 10 MB is read in parts", requests[1]["messages"][-1]["role"] == "user", f"{os.path.getsize(os.path.join(s.workdir,'big.png'))} bytes")
 
 # --- PDF plumbing with stand-in renderers (no real PDF library here)
-fake = tempfile.mkdtemp()
+fake = tempfile.mkdtemp(); MADE.append(fake)
 open(os.path.join(fake, "pymupdf.py"), "w").write('''
 from PIL import Image
 class Rect:

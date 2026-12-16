@@ -91,11 +91,16 @@ if tasks:
         check("dev tasks: wind's five files", wind[0]["count"] == 5 and len(wind[0]["members"]) == 5)
 
 # --- the checks themselves, in a workspace with a task folder inside it
+import atexit, shutil
+MADE = []  # the folders these tests make, removed when they end
+atexit.register(lambda: [shutil.rmtree(p, ignore_errors=True) for p in MADE])
+
 def workspace():
-    d = tempfile.mkdtemp()
+    d = tempfile.mkdtemp(prefix="ple_test_")
     task = os.path.join(d, "task")
     os.makedirs(os.path.join(task, "output"))
-    start = os.path.join(tempfile.mkdtemp(), "start")
+    MADE.extend([d, tempfile.mkdtemp(prefix="ple_test_")])
+    start = os.path.join(MADE[-1], "start")
     open(start, "w").close()
     os.utime(start, (time.time() - 10, time.time() - 10))
     return d, task, start

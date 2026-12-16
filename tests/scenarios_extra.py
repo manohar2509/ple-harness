@@ -1095,9 +1095,10 @@ _in.READ_CLIPPED = True
 # --- small group E: what the code checks did not inspect is UNKNOWN
 import checks as _ck, zipfile as _zf, time as _tm
 def run_ck(d, instruction=""):
-  st = tempfile.mkdtemp() + "/start"; open(st, "w").close(); _tm.sleep(1.1)
+  MADE.append(tempfile.mkdtemp()); st = MADE[-1] + "/start"; open(st, "w").close(); _tm.sleep(1.1)
   return d, st
-d = tempfile.mkdtemp(); st = tempfile.mkdtemp() + "/start"; open(st, "w").close(); _tm.sleep(1.1)
+MADE.extend([tempfile.mkdtemp(), tempfile.mkdtemp()])
+d = MADE[-2]; st = MADE[-1] + "/start"; open(st, "w").close(); _tm.sleep(1.1)
 os.makedirs(d + "/output")
 for i in range(105): open(d + f"/output/f{i:03d}.txt", "w").write("hello world\n")
 with _zf.ZipFile(d + "/output/big.zip", "w") as z:
