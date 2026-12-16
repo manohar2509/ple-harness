@@ -7,10 +7,12 @@ instruction, and the files from the workspace.
 """
 
 import json
+import math
 import os
 import posixpath
 import re
 import shlex
+from typing import Any
 
 TEXT_DIR = "/tmp/ple_work/text"
 # the index goes through a file: printed output is cut off for large workspaces
@@ -373,13 +375,44 @@ class Intake:
       self.key.append(self.docs[-1])
     self.other = [p for p in self.other if p not in images]
 
-  def __init__(self, output: str, key_docs: int = 8):
+  def __init__(self, output: str, key_docs: int = 8, rank_chars: int = 0,
+               reference: tuple[int, Any] | None = None, named: Any = ()):
+    """Reads the scan's index.
+
+    Args:
+      output: The scan's JSON index.
+      key_docs: How many ranked documents to track as key documents.
+      rank_chars: With a length, documents longer than it rank by their terms
+        per length (the score times sqrt(rank_chars / chars)); 0 ranks by the
+        raw score.
+      reference: (characters, folder pattern): a document longer than that, or
+        in a folder the pattern matches, is reference material, searched rather
+        than read whole. Key documents are then the best project documents, plus
+        a few reference ones to search; None treats every document alike.
+      named: File names or paths the task's text names: those documents come
+        first among the key documents, whatever their score.
+    """
     data = json.loads(output.strip().splitlines()[-1])
     self.docs = data["docs"]
     self.other = data["other"]
     self.scanned = data.get("scanned", [])
-    ranked = sorted(self.docs, key=lambda d: -d["score"])
-    self.key = [d for d in ranked if d["score"] > 0][:key_docs]
+    wanted = {str(n).lower().lstrip("./") for n in named if n}
+    bases = {posixpath.basename(n) for n in wanted}
+    for d in self.docs:
+      low = d["path"].lower()
+      d["named"] = bool(wanted) and (low in wanted or posixpath.basename(low) in bases
+                                     or any(low.endswith("/" + n) for n in wanted if "/" in n))
+      chars = max(int(d.get("chars") or 0), 1)
+      d["rank"] = d["score"] * (min(1.0, math.sqrt(rank_chars / chars)) if rank_chars else 1.0)
+      d["reference"] = bool(reference) and (chars > reference[0] or bool(reference[1].search(d["path"])))
+    ranked = sorted(self.docs, key=lambda d: (not d["named"], -d["rank"]))
+    relevant = lambda d: d["score"] > 0 or d["named"]
+    if reference:
+      project = [d for d in ranked if relevant(d) and not d["reference"]][:key_docs]
+      references = [d for d in ranked if relevant(d) and d["reference"]][:max(2, key_docs // 3)]
+      self.key = project + references
+    else:
+      self.key = [d for d in ranked if relevant(d)][:key_docs]
     self.opened: set[str] = set()
     self.covered: dict[str, list[tuple[int, int]]] = {}  # merged line intervals, bounded by reads
     self.inspected: set[str] = set()  # excerpts/searches, not whole-source coverage
@@ -387,14 +420,18 @@ class Intake:
 
   def note(self, limit: int = 18000) -> str:
     """Returns the message that tells the model what is in the workspace."""
+    # a key document already shown whole (the preflight's task.md) is named, not quoted again
     hits = "\n".join(
-        f"- {d['path']} (mentions {', '.join(d['hits'][:6])}){CUT_NOTE * bool(d.get('cut'))}. Matching lines:\n"
+        ("- [reference: search it] " if d.get("reference") else "- ")
+        + f"{d['path']} (mentions {', '.join(d['hits'][:6])}){CUT_NOTE * bool(d.get('cut'))}. Matching lines:\n"
         f"{d['passage']}"
-        for d in self.key
+        for d in self.key if d["path"] not in self.opened
     )
+    shown = [d["path"] for d in self.key if d["path"] in self.opened]
+    reference = any(d.get("reference") for d in self.key)
     seen = {d["path"] for d in self.key}
     copies = sum(len(d["copies"]) for d in self.docs)
-    rest = [
+    rest = [f"- {p} (shown in full above)" for p in shown] + [
         f"- ({copies} further files are identical copies of these)"
     ] * bool(copies) + [
         f"- {d['path']}: {d['title']}{CUT_NOTE * bool(d.get('cut'))}" for d in self.docs if d["path"] not in seen
@@ -411,9 +448,15 @@ class Intake:
         f"A scan of the workspace read {len(self.docs)} documents. A text copy of"
         f" each is at {TEXT_DIR}/<path>.txt; search them all with grep -rni before"
         " concluding that something is absent.\n\nDocuments that mention the"
-        " task's terms most. Read each one that bears on the question, in full,"
-        " before you decide anything; the same label can mean different things in"
-        f" different documents:\n{hits or '- (none)'}\n\nOther files:\n"
+        + (" task's terms most. Read each project document that bears on the question,"
+           " in full, before you decide anything; search the reference documents (standards,"
+           " codes, long regulations) for the clauses you need rather than reading them"
+           " whole. The same label can mean different things in different documents"
+           if reference else
+           " task's terms most. Read each one that bears on the question, in full,"
+           " before you decide anything; the same label can mean different things in"
+           " different documents")
+        + f":\n{hits or '- (none)'}\n\nOther files:\n"
         + "\n".join(rest)
     )
     return note if len(note) <= limit else note[:limit] + "\n[list truncated]"
@@ -528,4 +571,5 @@ class Intake:
     return f"{TEXT_DIR}/{doc['path']}.txt"
 
   def unread(self) -> list[dict]:
-    return [d for d in self.key if d["path"] not in self.opened]
+    """The key documents not yet read; reference documents are searched, not read, so they are left out."""
+    return [d for d in self.key if d["path"] not in self.opened and not d.get("reference")]

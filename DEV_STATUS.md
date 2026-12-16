@@ -26,6 +26,43 @@ competition-ready entry.
 - The workspace's detailed report and evidence are next to this repository:
   `../HARNESS_REAL_RUN_REVIEW.md` and `../review-evidence-2026-12-16/`.
 
+## 2026-12-17: fixes from the run-14 review
+
+`../HARNESS_DEEP_REVIEW_2026-12-17.md` traced run 14 (mean 0.033, five tasks) to
+causes in the harness. All of its fixes (D1 to D13) are in. Most have a switch
+whose `0` restores the earlier behaviour (README, "From the review of run 14");
+the few that have none only take effect with a task folder or fix a plain error
+(a final-answer line is removed only when it names the missing file's whole path
+and most of the summary stays; an unknown tool's error lists the tools):
+- **Task folder (D1).** The folder the instruction names ("You are working in
+  `/filesystem/<task>`") is where bash starts and relative paths, outputs, claims
+  and checks resolve. Run 14 wrote and checked `/filesystem/output/...` instead.
+- **No finish checks before work (D2).** An answer before any tool ran gets a
+  short nudge (3 at most), not source pastes.
+- **Inventory and reading (D3, D5).** The preflight lists every file by folder;
+  long standards and library folders are searched, not demanded as unread;
+  ranking is length-aware; files shown whole count as read.
+- **Content checks (D7).** Zip members against the task's list and count,
+  placeholder values, `UNRESOLVED` markers, near-empty reports; notes for repeated
+  rows and for "one row per X" tables that miss items a source table lists.
+  Replayed on the saved run-14 outputs they flag the lv zip (4 of 5 members
+  missing, the schedule nested under `output/`, 32 identical rows, invented
+  circuit IDs), the wind placeholders and stub PDF, the division near-empty
+  specifications and cooling's 1 of 8 circuits. Runs 9, 12, 13, base29 and abl2A
+  show no false alarms.
+- **Prompt (D8).** Plan, read, search, compute; never invent;
+  `UNRESOLVED(...)` until derived; scratch in `/tmp/ple_work/scratch`.
+- **One completion audit (D9)** in place of the separate finish gates; at most 3
+  rounds, ended by 2 answers in a row with no tool; honest final status.
+- **Reviewer (D10), requirement list (D11), tool calls (D12), vision (D13).**
+  Reviewer one effort level up with the zip list and audit findings; the list is
+  seeded from the task's asks and its open rows are not faults; lenient JSON
+  strings and a tool list for an unknown tool; unviewed images named.
+
+Not yet measured: no paid run has used these changes. They remove failures the
+harness itself caused; whether the model then produces correct engineering
+values is still open, and the final model is not chosen.
+
 ## Implemented safeguards
 
 - Exact task-local archives for projected results and removed history, bounded
@@ -42,9 +79,9 @@ competition-ready entry.
 
 ## Verification and its limits
 
-`tests/run_all.py` serializes nine suites. Both the default fixture profile and
-`PROFILE=production` pass the 467 scripted scenarios and focused adversarial
-tests in the review snapshot. The final validation receipt records exact source
+`tests/run_all.py` serializes eleven suites. Both the default fixture profile and
+`PROFILE=production` pass the 501 scripted scenarios and focused adversarial
+tests (2026-12-17). The final validation receipt records exact source
 hashes and any subsequent finalization tests. Fake models establish control-flow
 properties; they do not establish engineering quality or real MCP success.
 
@@ -53,8 +90,8 @@ and imported with networking disabled and a read-only filesystem under the
 competition CPU/memory limits. This is not a completed `kit check` or a new paid
 benchmark run.
 
-No paid inference was started by this review. The local spend estimate was about
-$53.38 against the current $57 development ceiling. Unknown prices and interrupted
+No paid inference was started by this review. The local spend estimate is about
+$54.68 against the current $57 development ceiling (`spend.py`). Unknown prices and interrupted
 runs make that an estimate, not a billing guarantee. Reconcile costs and build
 readiness before another paid run.
 

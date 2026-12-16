@@ -22,6 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
+from config import AUDIT, AUDIT_ROUNDS, AUDIT_STALL, FOLDER_NOTE, LEDGER_SEED, START_ROUNDS, TASK_ROOT
 from config import CLAIM_ROUNDS, EARLY_ROUNDS, EARLY_SHARE, EMPTY_PERSIST, EMPTY_TIME_SHARE, INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
@@ -106,6 +107,13 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.review_faults: list[str] | None = None  # the faults themselves
     self.review_baseline: int | None = None  # faults when the review began
     self.review_answer = ""  # the worker's answer when the review began
+    self.task_root = ""  # the task folder, when the instruction names one (see find_task_root)
+    self.start_rounds = 0  # replies sent back because no tool had run yet
+    self.audit_rounds = 0  # completion audits sent
+    self.audit_stalls = 0  # audits answered without running a tool
+    self.audit_calls_at = -1  # tool_calls_run when the last audit was sent
+    self.audit_open: list[str] = []  # the deficits the last audit found
+    self.audit_noted: set[str] = set()  # the check notes already sent (each is sent once)
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -119,10 +127,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         else await self.connect_mcp(read_only=reviewing)
     )
     self.mcp_note = mcp
+    if not reviewing and TASK_ROOT:
+      await self.find_task_root()
     if not reviewing and (CHECK_ROUNDS or CODE_CHECK_ROUNDS):
       try:
         await self.session.exec(
-            f"mkdir -p /tmp/ple_work && touch {START_MARK}", 30
+            f"mkdir -p /tmp/ple_work/scratch && touch {START_MARK}", 30
         )
         if START_MANIFEST_ON:
           await self.session.exec(checks.manifest_command(self.session.workdir), 120)
@@ -142,7 +152,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         {
             "role": "system",
             "content": SYSTEM.format(
-                workdir=self.session.workdir,
+                workdir=self.root(),
+                folder_note=FOLDER_NOTE if TASK_ROOT else "",
                 mcp=mcp,
                 vision=VISION_HINT if VIEW_IMAGES else "",
                 ledger=LEDGER_HINT if LEDGER else "",
@@ -161,6 +172,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       await self.preflight_task_files()
       await self.preflight_named()
       await self.scan_workspace()
+      if LEDGER and LEDGER_SEED and AUDIT:
+        await self.seed_ledger()
     # head: the text of an answer cut off at the output limit
     nudges, head, announce_nudges = 0, "", 0
     keep_head = False  # set only where the reply asked for is the rest of a cut answer
@@ -203,6 +216,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
           # Log rejection metadata only; the model sees detailed parse errors in its tool result.
           await self.session.log(
               f"tool call {call['name']} rejected: invalid arguments, {len(raw)} chars, finish {reply.finish}"
+              f" ({str(parsed)[:160]})"
           )
           self.event("bad_arguments", name=call["name"], chars=len(raw), finish=reply.finish)
       if reply.text or reply.calls:
@@ -230,9 +244,46 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
           })
           continue
         if (
+            START_ROUNDS
+            and not reviewing
+            and self.tool_calls_run == 0
+            and reply.finish != "length"
+            and visible(reply.text)
+            and self.start_rounds < START_ROUNDS
+        ):
+          # nothing has been read or written yet: no finish check has anything to look at
+          self.start_rounds += 1
+          nudges, head = 0, ""
+          await self.session.log(f"start: an answer before any tool ran, sent back ({self.start_rounds} of {START_ROUNDS})")
+          self.messages.append({"role": "user", "content": (
+              "No tool has run yet, so nothing is done: no file has been read or written. Start now with a tool"
+              " call, for example bash to list the task folder (find . -type f | sort | head -300) or read_file"
+              " on the task's instruction file, and keep working with tools until the deliverables exist."
+              " Answer without a tool call only when the work is complete."
+          )})
+          continue
+        if (
+            AUDIT
+            and not reviewing
+            and reply.finish != "length"
+            and visible(reply.text)
+            # after work started, or once the start nudges are spent (or off)
+            and (self.tool_calls_run > 0 or self.start_rounds >= START_ROUNDS)
+            and self.audit_rounds < AUDIT_ROUNDS
+            and self.audit_stalls < AUDIT_STALL
+        ):
+          note = await self.audit_note(text)
+          if note:
+            nudges, head = 0, ""
+            self.messages.append({"role": "user", "content": note})
+            self.attach_images()
+            continue
+        if (
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
+            and (self.tool_calls_run > 0 or not START_ROUNDS)
             and self.intake
             and self.unread_rounds < UNREAD_ROUNDS
             and self.intake.unread()
@@ -247,6 +298,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             and not reviewing
             and LEDGER
             and LEDGER_REQUIRED
+            and not AUDIT
             and self.intake
             and self.intake.docs
             and not self.ledger
@@ -274,6 +326,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and not self.ledger_checked
             and self.open_requirements()
         ):
@@ -295,6 +348,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and LEDGER_FRESH
             and self.ledger
             and not self.ledger_fresh_done
@@ -317,6 +371,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and OUTPUT_CHECK
             and not self.outputs_checked
         ):
@@ -351,6 +406,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and self.code_check_rounds < CODE_CHECK_ROUNDS
         ):
           faults = await self.code_faults()
@@ -371,6 +427,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and self.early_rounds < EARLY_ROUNDS
             and self.time_total
             and left is not None
@@ -392,6 +449,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and not AUDIT
             and self.tool_calls_run > 0
             and self.instruction_rounds < INSTRUCTION_ROUNDS
         ):
@@ -403,7 +461,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             self.messages.append({"role": "user", "content": note})
             continue
         if visible(reply.text) and not reviewing and reply.finish != "length":
-          if self.claim_rounds < CLAIM_ROUNDS:
+          if self.claim_rounds < CLAIM_ROUNDS and not AUDIT:
             claim_note = await self.final_claim_note(text)
             if claim_note:
               self.claim_rounds += 1

@@ -16,7 +16,8 @@ a, out = run(s, [say("Done."),
                  say("Looks right. VERDICT: PASS")])
 logs = " | ".join(s.logs)
 check("flow: scan ran", "workspace scan" in logs, logs[:120])
-check("flow: unread gate fired", "unread documents" in logs)
+check("flow: unread gate fired", bool(re.search(r"audit: round 1, [^|]*unread 1", logs)) if serve.AUDIT else "unread documents" in logs,
+      re.findall(r"audit: round[^|]*", logs))
 check("flow: code check fault sent back", "code checks: 1 fault" in logs)
 check("flow: review ran and answer kept", out == "Finished again." and len(requests) == 8, f"{len(requests)} requests")
 setg("CHECK_ROUNDS", 0); setg("LEDGER_REQUIRED", _ledger_was)
@@ -155,7 +156,7 @@ setg("REVIEW_BACKUP_MB", 500)
 setg("CHECK_ROUNDS", 0)
 
 # --- item 6: a repair that adds faults is rolled back
-setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0)
+setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); old_gates()
 def rep_task(): return Session("Write `output/a.csv`.")
 make = call("bash", command="mkdir -p output && sleep 1; echo 1,2 > output/a.csv")
 s = rep_task()
@@ -172,7 +173,7 @@ s = rep_task()
 a, out = run(s, [make, say("Done."), say("a.csv is wrong. VERDICT: FIX"), call("bash", command="echo -n > output/a.csv"), say("Repaired.")])
 check("REPAIR_GUARD=0 keeps the repair", out == "Repaired." and open(os.path.join(s.workdir, "output", "a.csv")).read() == "")
 setg("REPAIR_GUARD", True)
-setg("CHECK_ROUNDS", 0); setg("CODE_CHECK_ROUNDS", 2)
+setg("CHECK_ROUNDS", 0); setg("CODE_CHECK_ROUNDS", 2); new_gates()
 
 # --- item 7: the spreadsheet hint in the prompt
 a, out = run(Session(), [say("ok")])
@@ -415,6 +416,7 @@ def user_text():
 from stages.quality import Quality as _Q
 class _Fake(_Q):
   tool_calls_run = 1
+  def root(self): return self.session.workdir
 for _inst, _name in (("Add a wall with the tools.", "none named"),):
   s = Session(_inst); s.mcp_servers = ["x"]
   _f = _Fake(); _f.session = s
@@ -464,13 +466,14 @@ check("text call: TEXT_CALLS_STRICT=0 runs it as before", ok)
 _g.TEXT_CALLS_STRICT = _old
 
 # --- an empty requirement list at the finish is sent back once
-setg("UNREAD_ROUNDS", 0)
+setg("UNREAD_ROUNDS", 0); old_gates()
 def withdoc(s):
   open(os.path.join(s.workdir, "spec.txt"), "w").write("The report limit is 40 mm.\n"); return s
 setg("LEDGER_REQUIRED", True)
 a, out = run(withdoc(Session("Write the report.")), [call("bash", command="echo 1 > r.txt"), say("Done."), call("record_requirements", items=[{"requirement": "r.txt exists", "source": "task", "clause": "1"}]), call("bash", command="echo ok"), say("Checked."), say("Final.")])
 check("empty list: asked once to record requirements", "You have not recorded the task's requirements" in user_text(), user_text()[-200:])
 check("empty list: the run then ends on its summary", out in ("Checked.", "Final."), out)
+new_gates()
 a, out = run(withdoc(Session("Write the report.")), [call("bash", command="echo 1 > r.txt"), say("Done.")])
 a2 = [r for r in requests if "You have not recorded" in json.dumps(r["messages"])]
 check("empty list: asked in the first answer round", len(a2) == 1 and out != "Done." or len(requests) >= 3, f"{len(requests)} {out!r}")
@@ -577,7 +580,7 @@ check("read_file: a binary file points to its text copy", "/tmp/ple_work/text/pl
 check("read_file: a missing .pdf.txt points to the text copy", "/tmp/ple_work/text/plan.docx.txt" in r[2], r[2][:140])
 
 # --- P0 batch 2: a repair that left a fault gets one look; no tar hint; wrap-up effort
-setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0)
+setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); old_gates()
 s = rep_task()
 a, out = run(s, [make, say("Done."), say("a.csv is wrong. VERDICT: FIX"), call("bash", command="echo -n > output/a.csv"), say("Repaired."),
                  call("bash", command="echo 3,4 > output/a.csv"), say("Fixed after the recheck.")])
@@ -590,7 +593,7 @@ s = rep_task()
 a, out = run(s, [make, say("Done."), say("a.csv is wrong. VERDICT: FIX"), say("Repaired.")])
 check("REVIEW_NO_TAR=0 shows the old text", any("tar -xPf" in str(m.get("content")) for r in requests for m in r["messages"]))
 setg("REVIEW_NO_TAR", True)
-setg("CHECK_ROUNDS", 0)
+setg("CHECK_ROUNDS", 0); new_gates()
 
 # --- P0 batch 3: intake, source check, named outputs
 from core.util import named_outputs as _no
@@ -633,7 +636,7 @@ check("SOURCE_AUTHORITY=0: no authority flag", "superseded" not in requests[1]["
 setg("SOURCE_AUTHORITY", True)
 
 # --- the unread gate shows a different document each round
-setg("UNREAD_ROUNDS", 2)
+setg("UNREAD_ROUNDS", 2); old_gates()
 sU = Session("Check the Zephyr rating and the Quartz rating.")
 open(os.path.join(sU.workdir, "a_zephyr.txt"), "w").write("Zephyr rating is 5\n")
 open(os.path.join(sU.workdir, "b_quartz.txt"), "w").write("Quartz rating is 7\n")
@@ -644,7 +647,7 @@ for s_ in starts:
   f_ = re.search(r"Source evidence from (\S+?):", s_).group(1)
   if f_ not in firsts: firsts.append(f_)
 check("unread gate: the second round shows another document", len(set(firsts)) >= 2, str(firsts))
-setg("UNREAD_ROUNDS", 0)
+setg("UNREAD_ROUNDS", 0); new_gates()
 
 # --- one reading of the usage
 from core.util import usage_counts as _uc
@@ -739,7 +742,7 @@ its = _ri(native)
 check("Responses: a native call is not replayed twice", [i.get("type") for i in its].count("function_call") == 1, str(its))
 
 # --- C08: no stale prefix, no commentary as the final answer
-setg("CODE_CHECK_ROUNDS", 1)
+setg("CODE_CHECK_ROUNDS", 1); old_gates()
 cut = lambda t: (lambda body: ("textlen", t))
 s = Session()
 a, out = run(s, [call("bash", command="echo TODO > a.txt"), cut("PARTONE "), say("PARTTWO."), say("FRESH answer.")])
@@ -748,7 +751,7 @@ a, out = run(Session(), [call("bash", command="echo TODO > b.txt"), cut("PARTONE
 setg("HEAD_RESET", False)
 a, out = run(Session(), [call("bash", command="echo TODO > c.txt"), cut("PARTONE "), say("PARTTWO."), say("FRESH answer.")])
 check("HEAD_RESET=0 keeps the old stitching", "PARTONE" in out, repr(out))
-setg("HEAD_RESET", True)
+setg("HEAD_RESET", True); new_gates()
 a, out = run(Session(), [cut("PARTONE "), say("PARTTWO.")])
 check("a continuation after a cut is still stitched once", out == "PARTONE PARTTWO.", repr(out))
 setg("CODE_CHECK_ROUNDS", 0)
@@ -1134,7 +1137,7 @@ check("a turn's late result is shown short with the file that holds it", len(sh)
 # --- design: the incumbent
 # a review sends the worker back; its repair is the later state. REPAIR_GUARD is off so
 # the incumbent alone decides.
-setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); setg("INCUMBENT", True); setg("REPAIR_GUARD", False); setg("REPAIR_RECHECK", False)
+setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); setg("INCUMBENT", True); setg("REPAIR_GUARD", False); setg("REPAIR_RECHECK", False); old_gates()
 def inc_task(): return Session("Write `output/a.csv`.")
 good = call("bash", command="mkdir -p output && sleep 1; echo 1,2 > output/a.csv")
 fix = say("the numbers need a second look. VERDICT: FIX")
@@ -1154,10 +1157,10 @@ setg("CHECK_ROUNDS", 0)
 s = inc_task()
 a, out = run(s, [call("bash", command="mkdir -p output && sleep 1; echo -n > output/a.csv"), say("Only a bad version.")])
 check("incumbent: with no passing state nothing is put back", out == "Only a bad version." and not any("put back" in l and "incumbent" in l for l in s.logs))
-setg("REPAIR_GUARD", True); setg("REPAIR_RECHECK", True); setg("INCUMBENT", False)
+setg("REPAIR_GUARD", True); setg("REPAIR_RECHECK", True); setg("INCUMBENT", False); new_gates()
 
 # --- C10: the requirement list is looked at again when files changed after it
-setg("LEDGER_REQUIRED", False); setg("LEDGER_FRESH", True); setg("CHECK_ROUNDS", 0); setg("CODE_CHECK_ROUNDS", 0)
+setg("LEDGER_REQUIRED", False); setg("LEDGER_FRESH", True); setg("CHECK_ROUNDS", 0); setg("CODE_CHECK_ROUNDS", 0); old_gates()
 items = [{"requirement": "r.txt is 1", "source": "task instruction", "status": "met", "value": "1", "evidence": "r.txt reopened: 1"}]
 s = Session("Write r.txt containing 1.")
 a, out = run(s, [call("bash", command="echo 1 > r.txt"), call("record_requirements", items=items), call("bash", command="sleep 1; echo 2 > r.txt"), say("Done."), say("Rechecked.")])
@@ -1169,7 +1172,7 @@ setg("LEDGER_FRESH", False)
 s = Session("Write r.txt containing 1.")
 a, out = run(s, [call("bash", command="echo 1 > r.txt"), call("record_requirements", items=items), call("bash", command="sleep 1; echo 2 > r.txt"), say("Done.")])
 check("LEDGER_FRESH=0: no second look", out == "Done." and "changed after you last updated" not in user_text())
-setg("LEDGER_FRESH", True)
+setg("LEDGER_FRESH", True); new_gates()
 
 # --- C20: telemetry says what happened
 setg("CHECK_ROUNDS", 0)
@@ -1337,6 +1340,7 @@ check("args: the repaired call ran in a run", any("hi" in str(m.get("content")) 
 
 # --- instruction check
 from core.util import instruction_asks as _ia
+old_gates()
 long_task = ("I need the error and the acceptance criterion. Tell me whether the model passed. "
              "State the largest prediction that would pass. Save the memo as `output/memo.md`. The weather was fine that day.")
 asks = _ia(long_task)
@@ -1356,9 +1360,10 @@ check("INSTRUCTION_ROUNDS=0: no check", out == "Done." and len(requests) == 2)
 setg("INSTRUCTION_ROUNDS", 1)
 s = Session(long_task, left=300.0); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
 check("instruction: with little time left it is skipped", out == "Done.", f"{len(requests)}")
+new_gates()
 
 # --- the code shows an image the task asks about
-_ur = serve.UNREAD_ROUNDS; setg("UNREAD_ROUNDS", 6); setg("INTAKE_IMAGES", True)
+_ur = serve.UNREAD_ROUNDS; setg("UNREAD_ROUNDS", 6); setg("INTAKE_IMAGES", True); old_gates()
 s = Session("Check the spec against the drawing and then write `output/a.csv` with the result. Say what you found. Tell me the limit.")
 os.makedirs(os.path.join(s.workdir, "Geometry"))
 open(os.path.join(s.workdir, "Geometry", "assembly_drawing.png"), "wb").write(_b64.b64decode(_png64))
@@ -1368,9 +1373,10 @@ has_image = any(image_parts_ for image_parts_ in [m for m in a.messages if isins
 check("images: the code showed the drawing to the model itself", has_image and any("showed 1 image" in l for l in s.logs), " | ".join(s.logs)[:600])
 check("images: it counts as opened", not any("assembly_drawing.png" in d["path"] for d in a.intake.unread()))
 setg("UNREAD_ROUNDS", _ur)
+new_gates()
 
 # --- a picture that cannot be shown is named once as not viewed, not asked for again and again
-setg("UNREAD_ROUNDS", 6)
+setg("UNREAD_ROUNDS", 6); old_gates()
 s = Session("Check the spec against the drawing and then write `output/a.csv` with the result. Say what you found. Tell me the limit.")
 os.makedirs(os.path.join(s.workdir, "Geometry"))
 open(os.path.join(s.workdir, "Geometry", "assembly_drawing.png"), "wb").write(_b64.b64decode(_png64))
@@ -1379,6 +1385,7 @@ a, out = run(s, [call("read_file", path="spec.txt"), call("bash", command="mkdir
 check("images: one that cannot be shown stops the unread rounds", a.unread_rounds <= 1, str(a.unread_rounds) + " | " + " | ".join(s.logs)[-700:])
 check("images: it is kept as not viewed", any("assembly_drawing.png" in p for p in getattr(a, "vision_unknown_paths", [])), str(getattr(a, "vision_unknown_paths", None)))
 setg("UNREAD_ROUNDS", _ur)
+new_gates()
 
 # --- the reviewer's python: reading and /tmp writes pass, changes to the task's files do not
 py = serve.Agent.python_writes_outside_tmp
@@ -1434,7 +1441,7 @@ a, out = run(s, [say(""), say(""), say(""), say(""), call("bash", command="echo 
 check("empty turns: with the old limit the run ends on them", a.tool_calls_run == 0, str(a.tool_calls_run))
 
 # --- an answer given within a small share of the time is sent back once
-setg("EARLY_ROUNDS", 1)
+setg("EARLY_ROUNDS", 1); old_gates()
 s = Session("Write `output/a.csv` with the numbers for each circuit.")
 a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done."), say("Done after the check.")])
 check("early finish: sent back once", sum("early finish" in l for l in s.logs) == 1 and a.early_rounds == 1, " | ".join(s.logs)[-300:])
@@ -1442,10 +1449,11 @@ setg("EARLY_ROUNDS", 0)
 s = Session("Write `output/a.csv` with the numbers for each circuit.")
 a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done.")])
 check("early finish: off with EARLY_ROUNDS=0", not any("early finish" in l for l in s.logs))
+new_gates()
 
 # --- the unread gate shows a long document in parts and counts it read at its end
 _uc2, _ur2, _pg = serve.UNREAD_CHARS, serve.UNREAD_ROUNDS, serve.UNREAD_PAGING
-setg("UNREAD_CHARS", 500); setg("UNREAD_ROUNDS", 6); setg("UNREAD_PAGING", True)
+setg("UNREAD_CHARS", 500); setg("UNREAD_ROUNDS", 6); setg("UNREAD_PAGING", True); old_gates()
 s = Session("Check the Zephyr rating.")
 open(os.path.join(s.workdir, "big_zephyr.txt"), "w").write("Zephyr rating is 5.\n" + ("filler line about other matters. " * 150) + "\nEND-OF-DOC\n")
 a, out = run(s, [call("bash", command="echo 1"), say("Done."), say("Done 2."), say("Done 3."), say("Done 4."), say("Done 5."), say("Done 6."), say("Done 7.")])
@@ -1458,4 +1466,4 @@ s = Session("Check the Zephyr rating.")
 open(os.path.join(s.workdir, "big_zephyr.txt"), "w").write("Zephyr rating is 5.\n" + ("filler line about other matters. " * 150) + "\nEND-OF-DOC\n")
 a, out = run(s, [call("bash", command="echo 1"), say("Done."), say("Done 2."), say("Done 3."), say("Done 4.")])
 check("unread paging: off, the document stays unread as before", any("big_zephyr" in d["path"] for d in a.intake.unread()))
-setg("UNREAD_CHARS", _uc2); setg("UNREAD_ROUNDS", _ur2); setg("UNREAD_PAGING", _pg)
+setg("UNREAD_CHARS", _uc2); setg("UNREAD_ROUNDS", _ur2); setg("UNREAD_PAGING", _pg); new_gates()

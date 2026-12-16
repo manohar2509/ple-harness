@@ -111,8 +111,10 @@ in the source (text, DOCX, XLSX, PDF with a text layer), and mismatches are
 reported back. Evidence marked met is bound to source/output bytes and becomes
 stale when those change. Source matching does not establish compliance. The
 internal list is repeated after history is summarized; a delivered register is
-generated only when the task requests one. Open entries go back before the first
-final answer is taken.
+generated only when the task requests one. With `LEDGER_SEED` (default on) the
+list starts with the task's own asks as rows T01, T02, ..., all open; the model
+marks each met with its evidence. Open rows are named in the completion audit and
+are not counted as faults (`FAULTS_CONTENT_ONLY`).
 
 ### Independent check
 After the first final answer a second agent with a fresh context checks the
@@ -123,13 +125,45 @@ and answer versions. Review starts only with a complete recoverable snapshot;
 restores are verified. A repair that adds serious faults can be rolled back to
 a saved incumbent. These are consistency safeguards, not a proof of compliance.
 If it finds problems, they go back to the worker to confirm and fix. It may use
-half of the remaining time, and is skipped when little is left.
+half of the remaining time, and is skipped when little is left. It runs one
+reasoning-effort level above the worker (`REVIEW_EFFORT`, default `auto`: low
+becomes medium, medium becomes high), is given the members each zip is to hold
+and what the last completion audit still found, and is asked for the command and
+output behind each finding. The fault score that judges a repair counts the code
+checks' faults and missing outputs, not open requirement rows.
+
+### Task folder
+Many tasks say "You are working in `/filesystem/<task>`" while the evaluator starts
+every command in `/filesystem`, and the grader collects `output/` from the task
+folder. With `TASK_ROOT` (default on) the harness takes that folder from the
+instruction when it exists: bash commands start in it, relative paths in the file
+tools resolve against it, and the scan, the output check, the claim check and the
+code checks use it; the system prompt names it. An instruction without such a
+sentence changes nothing.
 
 ### Finishing
-A reply that announces further work is sent back. So is a first final answer
-when a file the instruction asks for (under `output/` or `submission/`, or named
-after "save as" or "named") does not exist. The system prompt tells the model to
-keep scratch files in `/tmp`, because graders read workspace files.
+A reply that announces further work is sent back. An answer before any tool has
+run is sent back up to `START_ROUNDS` (3) times. After that, every answer without a
+tool call goes through the completion audit (`AUDIT`, default on). Code finds what
+is still wrong and sends it in one message:
+- required outputs that do not exist, and where a file of that name was written
+  instead (for example the working directory's `output/` rather than the task's);
+- faults in the files (a zip's missing members, placeholder values, `UNRESOLVED`
+  markers, near-empty reports, unreadable files);
+- files the answer claims that do not exist;
+- notes worth a look, each sent once (rows that repeat one another, items a source
+  table lists that a "one row per X" table lacks);
+- in the first two rounds, key project documents not yet read (a short one whole);
+- in the first round, the task's own asks.
+
+With nothing found the answer stands. There are at most `AUDIT_ROUNDS` (3) rounds,
+and two answers in a row that run no tool end them (`AUDIT_STALL`); the final
+answer then says what is still open. A summary line that claims a missing file is
+removed only when most of the summary remains; the missing file is named. The
+separate gates the audit replaces (unread documents, requirement list, output
+check, code checks, early finish, instruction check, claim check) run only with
+`AUDIT=0`. The system prompt tells the model to keep its scripts in
+`/tmp/ple_work/scratch`, because graders read workspace files.
 
 ## Configuring the model
 
@@ -187,9 +221,18 @@ uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks
 
 Before the first model call `intake.py` writes a text copy of every document under `/tmp/ple_work/text`, ranks the documents by the task's own terms, and reminds the model once about ranked documents it never opened. The reviewer gets the same list. `INTAKE=0` turns it off.
 
+Documents over `REFERENCE_CHARS` (60,000) characters, or in a folder such as `library/`, `standards/`, `codes/`, `criteria/` or `references/` (`REFERENCE_FOLDERS`), are reference material (`REFERENCE_DOCS`, default on): the note says to search them rather than read them whole, and they are not asked for as unread. The key list holds the best project documents plus a few reference ones. With `RANK_NORM` (default on) a document longer than `RANK_NORM_CHARS` (20,000) ranks by its score times the square root of `RANK_NORM_CHARS` over its length, so a long standard does not outrank the project's own memo, and the documents the task names come first. The preflight lists every file by folder (`INVENTORY_FULL`, up to `INVENTORY_CHARS`, 14,000, then a count per folder), and a file it showed whole counts as read and is not quoted again; a `task.md` whose text the instruction already holds (whatever its spacing) is not repeated. A name in backticks that is not a file is skipped without a failed read.
+
 ## Deliverable checks
 
 Before the work is accepted `checks.py` opens every file the task created or changed and reports unreadable or empty files, leftover placeholders, spreadsheet error values and out-of-date copies inside a zip. Faults go back to the model up to `CODE_CHECK_ROUNDS` times (default 2; 0 turns it off). It also reads files by type (xlsx, docx, pdf, csv, zip, IFC, DXF, a register CSV); the limits are `CHECK_MAX_FILES`, `CHECK_MAX_MB` and `CHECK_MAX_MEMBERS` below. There are no unit checks.
+
+`CONTENT_CHECKS` (default on) adds checks driven by the instruction and the file contents:
+- the members a zip the task lists is to hold, read from the numbered items, headings or table around the zip's sentence and checked against the count the task states. A member the zip lacks, a member inside a folder when the task wants the archive root, and (for "exactly these") extra files are reported; a list the code is unsure of gives notes, not faults;
+- placeholder values where a value belongs ("(computed)", "(value from ...)", "(see ...)", "TBC", "nan", "PLACEHOLDER", "dummy data") and `UNRESOLVED(...)` markers, which the prompt tells the model to write in place of a value it cannot derive yet;
+- a PDF or DOCX with under 300 characters of text (a fault) or under 1,500 (a note).
+
+Notes, not faults: a table whose rows repeat one another, drawing text rows that differ only in their first word, and for a "one row per X" table, the X IDs a source table (CSV or XLSX in the task folder) lists that the output lacks, or output IDs that appear nowhere in a source column of the same name. Paths in the report are relative to the task folder.
 
 ## Code layout
 
@@ -208,7 +251,7 @@ concern, so the code reads `self` as before:
 | `core/util.py` | pure helpers |
 | `stages/intake.py` | workspace scan, unread-document tracking |
 | `stages/ledger.py` | requirement ledger and its source check |
-| `stages/quality.py` | gates on the final answer (missing outputs, code checks) |
+| `stages/quality.py` | the completion audit and the gates on the final answer (missing outputs, code checks, claims) |
 | `stages/review.py` | the independent reviewer, repair rollback, incumbent |
 | `stages/snapshot.py` | workspace save and restore around a review |
 | `core/actions.py` | log of changing task-tool calls, tool error classes, text-call policy |
@@ -288,6 +331,12 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 For Claude models the cache mark goes on the last text part of the system prompt and newest message, never on an image part. If an endpoint refuses `cache_control`, marking stops for the rest of the run.
 
 `local/submission.qwen.yaml` holds the settings for the 32k-window Qwen server used in development (copy it over `submission.yaml` for a Qwen run). `local/submission.bedrock.yaml` is the same for gpt-oss-120b on a Bedrock endpoint. `submission.yaml` itself is for the declared `google-cloud/<id>` model; a local run of it needs `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` pointing at your own server, because `--model-base-url` only works with openai-compatible models.
+
+### From the review of run 14 (2026-12-17)
+
+Each is on by default; `0` restores the earlier behaviour.
+`TASK_ROOT`: the task folder (see Task folder). `START_ROUNDS` (3): an answer before any tool ran is sent back. `AUDIT`, `AUDIT_ROUNDS` (3), `AUDIT_STALL` (2), `AUDIT_UNREAD_ROUNDS` (2): the completion audit (see Finishing). `CONTENT_CHECKS`: the content checks (see Deliverable checks). `REFERENCE_DOCS`, `RANK_NORM`, `INVENTORY_FULL`: the scan's reference documents, length-aware ranking and full inventory (see Workspace scan). `LEDGER_SEED`: the requirement list starts with the task's asks. `FAULTS_CONTENT_ONLY`: open requirement rows are not faults. `REVIEW_EFFORT` (`auto`; a level name sets it, `same` keeps the worker's). `ARGS_LENIENT`: tool-call arguments with a raw newline or tab inside a string are read (`json.loads(strict=False)`), and a rejected call's log line gives the parse error. An unknown tool's error lists the tools. When the endpoint has no vision, the final answer names the source images that were not viewed.
+The system prompt now says: plan the deliverables, read the project documents and search the reference ones, compute every number with code from the sources, never invent a value or a row, and write `UNRESOLVED(<what is missing>)` until a value is derived; an early package may hold those markers, never invented values; before the end every marker is replaced by a derived value or a stated assumption. The lines that said to limit discovery and not to reread the instructions are gone.
 
 ### Empty turns, early finish and long documents (found on runs of other dev tasks)
 

@@ -23,7 +23,9 @@ import re
 import shlex
 import taskbridge
 from config import INSTRUCTION_MIN_ASKS, INSTRUCTION_MIN_SEC, UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
+from config import AUDIT, AUDIT_ROUNDS, AUDIT_STALL, AUDIT_UNREAD_ROUNDS, CONTENT_CHECKS, HARD_FAULT, LEDGER_PATH, SCRATCH_DIR
 from core.util import instruction_asks, named_outputs
+import intake as intake_scan
 
 
 class Quality:
@@ -37,10 +39,11 @@ class Quality:
   async def missing_outputs(self) -> list[str]:
     """Returns the files the instruction asks for that exist nowhere."""
     self.output_check_unknown = ""
-    paths = named_outputs(self.session.instruction)
+    self.misplaced = {}
+    paths = self.required_outputs()
     if not paths:
       return []
-    root = shlex.quote(self.session.workdir)
+    root = shlex.quote(self.root())
     mark = shlex.quote(START_MARK)
     # a same-named file elsewhere counts only if it was written during the task,
     # so a template that shipped with the task does not hide a missing file
@@ -63,7 +66,26 @@ class Quality:
       self.output_check_unknown = "output existence check did not complete"
       return []
     lines = set(result.get("output", "").splitlines())
-    return [p for p in paths if p in lines]
+    missing = [p for p in paths if p in lines]
+    if missing:
+      await self.find_misplaced(missing)
+    return missing
+
+  async def find_misplaced(self, missing: list[str]) -> None:
+    """Records, for each missing output, a file of its name written elsewhere during the task."""
+    places = " ".join(shlex.quote(p) for p in dict.fromkeys([self.session.workdir, self.root(), SCRATCH_DIR]))
+    script = "; ".join(
+        f"f=$(find {places} -type f -name {shlex.quote(posixpath.basename(p))} -newer {shlex.quote(START_MARK)}"
+        f" -not -path {shlex.quote(self.path(p))} -print -quit 2>/dev/null); [ -n \"$f\" ] && echo {shlex.quote(p)}\"\t$f\""
+        for p in missing[:12])
+    try:
+      result = await self.session.exec(script + "; true", self.gate_timeout(60))
+    except taskbridge.TaskError:
+      return
+    for line in result.get("output", "").splitlines():
+      wanted, _, found = line.partition("\t")
+      if wanted in missing and found:
+        self.misplaced[wanted] = found
 
   def instruction_note(self) -> str:
     """Returns the instruction's own asks as a list to check the deliverable against, or "".
@@ -98,6 +120,8 @@ class Quality:
           checks.command(
               self.session.workdir, START_MARK, self.session.instruction,
               REGISTER_AUDIT,
+              self.root() if self.root() != self.session.workdir else "",
+              CONTENT_CHECKS,
           ), self.gate_timeout(300)
       )
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
@@ -110,6 +134,9 @@ class Quality:
       return []
     self.absence_in_outputs = any(f.startswith("ABSENCE_REVIEW: ") for f in faults)
     faults = [f for f in faults if not f.startswith("ABSENCE_REVIEW: ")]
+    # what is worth a look but is not a fault (rows that repeat one another, a short report)
+    self.check_notes = [f[len("CHECK: "):] for f in faults if f.startswith("CHECK: ")]
+    faults = [f for f in faults if not f.startswith("CHECK: ")]
     # what the checks could not look at is said, not counted as a fault
     self.unchecked = [f for f in faults if f.startswith("UNKNOWN: ")]
     if UNCHECKED_UNKNOWN:
@@ -124,7 +151,8 @@ class Quality:
         or re.search(r"\b(?:outputs?|submission)/", instruction)
     ):
       faults = [f for f in faults if f != checks.NO_FILES]
-    await self.session.log(f"code checks: {len(faults)} fault(s)")
+    await self.session.log(f"code checks: {len(faults)} fault(s)"
+                           + (f", {len(self.check_notes)} note(s)" if self.check_notes else ""))
     return faults
 
   async def final_claim_note(self, text: str) -> str:
@@ -172,7 +200,7 @@ print(json.dumps([p for p in paths if not exists(p)]))
 '''
       try:
         result = await self.session.exec(
-            "python3 -c " + shlex.quote(script) + " " + shlex.quote(self.session.workdir)
+            "python3 -c " + shlex.quote(script) + " " + shlex.quote(self.root())
             + " " + shlex.quote(json.dumps(paths)), self.gate_timeout(60))
         if result.get("timed_out") or result.get("exit_code", 0) != 0:
           raise ValueError("existence check did not complete")
@@ -200,18 +228,120 @@ print(json.dumps([p for p in paths if not exists(p)]))
           + ("No completed source search has been observed. " if not receipt else "A completed search was observed, but it does not by itself prove absence. ")
           + "Before asserting that a record, identifier, file or evidence is absent, search the permitted source tree or application with relevant identifiers and synonyms. In the deliverable, state the scope searched, terms and result, and limit the conclusion to that scope. A failed tool, unreadable source, incomplete extraction or no match in one file is not proof of absence. If a complete search is impossible, say the evidence remains unestablished."
       )
+    self.claim_problems = problems
     if not problems:
       return ""
     return "\n".join(problems) + "\nCheck the current deliverables. Create required missing files, or correct the final answer to state accurately what exists and what remains unverified. Do not turn an unknown check into a completion claim."
+
+  def output_lines(self, missing: list[str]) -> list[str]:
+    """One line per missing output, saying where a file of its name was written instead."""
+    lines = []
+    for p in missing:
+      where = self.path(p) if "/" in p.strip("/") else p
+      line = f"{p} does not exist" + (f" at {where}" if where != p else "")
+      found = getattr(self, "misplaced", {}).get(p)
+      if found:
+        line += (f". A file of that name was written at {found}, where it is not collected: write or move it to"
+                 f" {where}, and build any zip from there")
+      lines.append(line)
+    return lines
+
+  async def audit_note(self, text: str) -> str:
+    """The completion audit: what the code finds unfinished, in one message, or "" to accept the answer.
+
+    It lists only what the code checked: missing or misplaced outputs, faults in
+    the files (zip members, placeholders and UNRESOLVED markers among them),
+    claims of files that do not exist, notes worth a look, and, in the first
+    AUDIT_UNREAD_ROUNDS rounds, the key project documents not read yet. The
+    task's own asks go with the first round. Two answers in a row that ran no
+    tool end it (the harness counts the rounds).
+    """
+    if self.tool_calls_run == self.audit_calls_at:
+      self.audit_stalls += 1
+      if self.audit_stalls >= AUDIT_STALL:
+        await self.session.log(f"audit: stopped, {self.audit_stalls} answers in a row ran no tool")
+        return ""
+    else:
+      self.audit_stalls = 0
+    round_ = self.audit_rounds + 1
+    missing = await self.missing_outputs() if OUTPUT_CHECK else []
+    faults = await self.code_faults()
+    await self.final_claim_note(text)
+    claims = [p for p in getattr(self, "claim_problems", []) if not p.startswith("UNKNOWN")]
+    # a note is sent once: it asks for a look, and the model may find the file right
+    sent = getattr(self, "audit_noted", set())
+    notes = [n for n in getattr(self, "check_notes", []) if n not in sent]
+    unread = self.audit_unread() if round_ <= AUDIT_UNREAD_ROUNDS else ""
+    unread_count = len(self.intake.unread()) if unread and self.intake else 0
+    if not (missing or faults or claims or notes or unread):
+      await self.session.log(f"audit: nothing to fix after {self.audit_rounds} round(s); the answer stands")
+      return ""
+    self.audit_rounds = round_
+    self.audit_calls_at = self.tool_calls_run
+    self.audit_noted = sent | set(notes[:10])
+    parts = [
+        f"Completion audit (round {round_} of at most {AUDIT_ROUNDS}): the automatic checks of your files found"
+        " what is listed below. Fix each item in the files with your tools now; an answer without a tool call"
+        " changes nothing. Then answer again with your final summary."
+    ]
+    if missing:
+      parts.append("Deliverables not in place:\n" + "\n".join(f"- {line}" for line in self.output_lines(missing)))
+    if faults:
+      parts.append("Faults in the files:\n" + "\n".join(f"- {f}" for f in faults[:25]))
+    if claims:
+      parts.append("Your answer:\n" + "\n".join(f"- {c}" for c in claims))
+    if notes:
+      parts.append("Worth checking (not faults; fix them only if they are wrong):\n" + "\n".join(f"- {n}" for n in notes[:10]))
+    if unread:
+      parts.append(unread + await self.audit_unread_excerpt())
+    open_ids = [k for k in self.open_requirements() if not k.startswith("T")] if self.ledger else []
+    task_open = [k for k in self.open_requirements() if k.startswith("T")] if self.ledger else []
+    if round_ == 1:
+      left = self.session.time_left()
+      asks = instruction_asks(self.session.instruction)
+      if len(asks) >= INSTRUCTION_MIN_ASKS and (left is None or left >= INSTRUCTION_MIN_SEC):
+        seeded = any(k.startswith("T") for k in self.ledger)
+        parts.append(
+            "The task's own asks" + (" (T01, T02, ... in the requirement list)" if seeded else "")
+            + ": check each against the deliverable itself, not your memory of it, and fix what is missing or"
+            + " wrong" + (", then mark it met with record_requirements" if seeded else "") + ":\n"
+            + "\n".join(f"{('T%02d. ' % i) if seeded else f'{i}. '}{a}" for i, a in enumerate(asks, 1)))
+    elif task_open or open_ids:
+      parts.append(f"Requirement list ({LEDGER_PATH}): {len(task_open) + len(open_ids)} rows not yet marked met"
+                   f" ({', '.join((task_open + open_ids)[:30])}); update them as you check each against the files.")
+    await self.session.log(
+        f"audit: round {round_}, {len(missing)} missing output(s), {len(faults)} fault(s), {len(claims)} claim"
+        f" problem(s), {len(notes)} note(s), unread {unread_count}")
+    self.audit_open = self.output_lines(missing) + [f for f in faults if HARD_FAULT.search(f)]
+    return "\n\n".join(parts)
+
+  async def open_gaps(self, exclude: list[str] = ()) -> list[str]:
+    """The serious deficits the checks find at the end, for an honest final status."""
+    missing = [p for p in (await self.missing_outputs() if OUTPUT_CHECK else []) if p not in exclude]
+    faults = [f for f in await self.code_faults() if HARD_FAULT.search(f)]
+    gaps = self.output_lines(missing) + faults
+    return [g if len(g) <= 220 else g[:217] + "..." for g in gaps[:6]]
 
   async def settle_final_claims(self, text: str) -> str:
     """Leaves truthful file status even when bounded repair nudges are exhausted."""
     await self.final_claim_note(text)
     missing = getattr(self, "final_claim_missing", [])
     if missing:
-      lines = [line for line in text.splitlines() if not any(path in line for path in missing)]
+      # A line goes only if it names a missing file by that whole path (not a
+      # longer path that contains it), and the summary is never emptied that way:
+      # when most of it would go, it stays whole and the status follows it.
+      lines = text.splitlines()
+      claimed = [line for line in lines if any(
+          re.search(r"(?<![\w/.-])" + re.escape(path) + r"(?![\w/-])", line) for path in missing)]
+      body = [line for line in lines if line.strip()]
+      if claimed and len(claimed) * 2 <= len(body):
+        lines = [line for line in lines if line not in claimed]
       text = "\n".join(lines).strip()
       text += ("\n\n" if text else "") + "Incomplete deliverables. These output files do not exist: " + ", ".join(missing) + "."
+    if AUDIT and getattr(self, "audit_rounds", 0):
+      gaps = await self.open_gaps(exclude=missing)
+      if gaps:
+        text += ("\n\n" if text else "") + "Open issues the automatic checks still find: " + "; ".join(gaps) + "."
     if getattr(self, "final_claim_unknown", False) or getattr(self, "output_check_unknown", ""):
       text += ("\n\n" if text else "") + "Output file existence could not be verified."
     if getattr(self, "code_check_unknown", ""):
@@ -220,7 +350,17 @@ print(json.dumps([p for p in paths if not exists(p)]))
       text += ("\n\n" if text else "") + "Some application evidence could not be preserved; those results remain unverified."
     if getattr(self, "unchecked", []):
       text += ("\n\n" if text else "") + "Automatic checks did not inspect all candidate files or archive members; the omitted contents remain unverified."
-    if getattr(self, "vision_unavailable", False) or getattr(self, "vision_unknown_paths", []):
+    images = list(getattr(self, "vision_unknown_paths", []))
+    if getattr(self, "vision_unavailable", False) and getattr(self, "intake", None):
+      # only the pictures among the key sources: the others were never evidence for this task
+      images += [d["path"] for d in self.intake.key
+                 if intake_scan.IMAGE_EXT.search(d["path"]) and d["path"] not in images]
+    if images:
+      text += ("\n\n" if text else "") + (
+          "Visual source evidence could not be fully inspected (source images not viewed: "
+          + ", ".join(images[:8]) + (", ..." if len(images) > 8 else "")
+          + "); conclusions depending on them remain unverified.")
+    elif getattr(self, "vision_unavailable", False) and not getattr(self, "intake", None):
       text += ("\n\n" if text else "") + "Visual source evidence could not be fully inspected; conclusions depending on it remain unverified."
     if getattr(self, "final_requirement_unverified", []):
       text += ("\n\n" if text else "") + "Some recorded requirement evidence is missing, stale, or unverified; full compliance has not been confirmed."

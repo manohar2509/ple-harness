@@ -30,7 +30,7 @@ from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATAL
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
-from core.util import schema_problems, clip, encode_image, parse_region, unique_name, parse_arguments
+from core.util import schema_problems, clip, encode_image, named_outputs, parse_region, unique_name, parse_arguments
 
 
 def tool(
@@ -391,7 +391,11 @@ class Tools:
           "record_requirements": self.record_requirements,
       }.get(name)
       if not handler:
-        return f"error: there is no tool named {name}"
+        offered = [t["function"]["name"] for t in self.tools if t.get("function", {}).get("name")]
+        return (
+            f"error: there is no tool named {name}; the tools are: {', '.join(offered[:40])}"
+            + (" (run shell commands such as ls through bash)" if "bash" in offered else "")
+        )
       result = await handler(**args)
       inspected = name in ("read_file", "view_image") and not result.startswith("error: ")
       if name == "bash" and result.startswith("exit code 0\n") and not result.endswith("\n(no output)"):
@@ -424,11 +428,20 @@ class Tools:
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
 
+  def root(self) -> str:
+    """The task folder: where bash starts and relative paths resolve.
+
+    It is the evaluator's working directory unless the instruction names a task
+    folder inside it ("You are working in `/filesystem/<task>`"); see
+    `find_task_root`.
+    """
+    return getattr(self, "task_root", "") or self.session.workdir
+
   def path(self, path: str) -> str:
-    """Resolves `path` relative to `self.session.workdir` if not absolute.
+    """Resolves `path` relative to the task folder (`root()`) if not absolute.
 
     Args:
-      path: Absolute or workdir-relative file path.
+      path: Absolute or task-folder-relative file path.
 
     Returns:
       The resolved container path string.
@@ -437,8 +450,26 @@ class Tools:
     return posixpath.normpath(
         path
         if path.startswith("/")
-        else posixpath.join(self.session.workdir, path)
+        else posixpath.join(self.root(), path)
     )
+
+  def required_outputs(self) -> list[str]:
+    """The files the instruction asks for, resolved against the task folder.
+
+    In the evaluator's own folder the names are kept as the instruction writes
+    them. In a named task folder a relative name is resolved to its absolute
+    path, and a name that resolves to a path the instruction also gives in full
+    is listed once. A bare file name stays bare: it is looked for anywhere.
+    """
+    names = named_outputs(self.session.instruction)
+    if self.root() == self.session.workdir:
+      return names
+    out: list[str] = []
+    for name in names:
+      full = name if "/" not in name.strip("/") else self.path(name)
+      if full not in out:
+        out.append(full)
+    return out
 
   @staticmethod
   def shell_part(command: str) -> str:
@@ -599,6 +630,10 @@ class Tools:
     left = self.session.time_left()
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
+    if self.root() != self.session.workdir:
+      # the evaluator starts every command in its own folder; the task's
+      # relative paths (output/...) belong to the task folder
+      command = f"cd -- {shlex.quote(self.root())} 2>/dev/null\n{command}"
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
@@ -630,7 +665,7 @@ class Tools:
     if not self.intake:
       return ""
     full = self.path(path)
-    rel = posixpath.relpath(full, self.session.workdir)
+    rel = posixpath.relpath(full, self.intake.root or self.session.workdir)
     have = {d["path"] for d in self.intake.docs}
     for name in (rel, rel[:-4] if rel.endswith(".txt") else None):
       if name and not name.startswith("..") and name in have:

@@ -24,7 +24,23 @@ import taskbridge
 from stages import snapshot
 from typing import Any
 from config import LEDGER_PATH, EMPTY_FALLBACK, SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import AUDIT, CONTENT_CHECKS, FAULTS_CONTENT_ONLY, FOLDER_NOTE, REVIEW_EFFORT, TASK_ROOT
 from core.util import clip, named_outputs, visible
+import checks
+
+
+LEVELS = ("minimal", "low", "medium", "high")
+
+
+def review_effort(worker: str) -> str:
+  """The reviewer's reasoning effort: REVIEW_EFFORT by name, the worker's, or one level above it."""
+  if REVIEW_EFFORT in ("same", ""):
+    return ""
+  if REVIEW_EFFORT != "auto":
+    return REVIEW_EFFORT
+  if worker in LEVELS[:-1]:
+    return LEVELS[LEVELS.index(worker) + 1]
+  return ""  # high, max or none: as the worker
 
 
 def weight(fault: str) -> int:
@@ -51,6 +67,22 @@ class Review:
         and self.tool_calls_run > 0
         and (left is None or left >= CHECK_MIN_SEC)
     )
+
+  def review_checklist(self) -> str:
+    """What the checker should look at first: the zips' lists and what the code checks still find."""
+    lines = []
+    if CONTENT_CHECKS:
+      for spec in checks.archive_specs(self.session.instruction):
+        if spec["members"]:
+          lines.append(f"- {spec['zip']} is to hold: {', '.join(spec['members'][:12])}"
+                       + (" (exactly these)" if spec.get("exact") else "")
+                       + (" at the archive root" if spec.get("root") else ""))
+    if AUDIT and getattr(self, "audit_open", None):
+      lines += [f"- still open at the last completion audit: {item}" for item in self.audit_open[:8]]
+    if getattr(self, "check_notes", None):
+      lines += [f"- worth checking: {n}" for n in self.check_notes[:6]]
+    return ("\n\nWhat the task's output specification and the automatic checks say (confirm each yourself):\n"
+            + "\n".join(lines)) if lines else ""
 
   async def changed_files(self) -> list[str]:
     """Returns the workspace files created or changed during the task."""
@@ -92,7 +124,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
 '''
       command = "python3 -c " + shlex.quote(script) + " " + " ".join(shlex.quote(str(v)) for v in (
           self.session.workdir, START_MARK, "/tmp/ple_work/start_manifest.json", HASH_FILES,
-          json.dumps(named_outputs(self.session.instruction))))
+          json.dumps(self.required_outputs())))
     else:
       command = (
           f"find {root} -type f -newer {START_MARK} 2>/dev/null | head -200"
@@ -120,7 +152,8 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
         else int((left - self.finish_margin) / 60)
     )
     system = REVIEW_SYSTEM.format(
-        workdir=self.session.workdir,
+        workdir=self.root(),
+        folder_note=FOLDER_NOTE if TASK_ROOT else "",
         vision=", view_image" if VIEW_IMAGES else "",
         verify=(
             (
@@ -151,6 +184,9 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
       ]
       if getattr(self, "code_check_unknown", "") or getattr(self, "output_check_unknown", ""):
         return None
+      if FAULTS_CONTENT_ONLY:
+        # open rows of the requirement list are reported in the audit, not counted as faults
+        return faults
       await self.refresh_requirement_evidence()
       open_ids = set(self.open_requirements())
       faults += [f"missing verification for hard requirement {key}"
@@ -255,7 +291,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
       missing = set(await self.missing_outputs())
     except taskbridge.TaskError:
       return ""
-    done = [p for p in named_outputs(self.session.instruction) if p not in missing]
+    done = [p for p in self.required_outputs() if p not in missing]
     if getattr(self, "output_check_unknown", ""):
       return "Work ended. Output existence could not be verified."
     if not done:
@@ -462,7 +498,11 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     )
     try:
       reviewer = type(self)(self.session)
+      reviewer.task_root = self.task_root
       reviewer.saved_outputs = 1000  # leave the worker's saved outputs alone
+      effort = review_effort(self.effort.get("reasoning_effort", ""))
+      if effort:
+        reviewer.effort = {"reasoning_effort": effort}
       left = self.session.time_left()
       reviewer.reserve = 0 if left is None else left / 2
       reviewer.tools = [
@@ -479,6 +519,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
               + "\n".join(self.unchecked[:10])
               if self.unchecked else ""
           )
+          + self.review_checklist()
       )
       await self.session.log("checker: started")
       report = await reviewer.run()

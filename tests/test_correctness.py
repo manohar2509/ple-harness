@@ -319,10 +319,12 @@ class Correctness(unittest.TestCase):
     self.run_async(self.agent.record_requirements([{
         "requirement": "Pressure", "source": "spec.txt", "value": "5 kPa", "kind": "hard",
         "status": "met", "evidence": "output/calcs.csv reopened: 4 kPa <= 5 kPa"}]))
-    self.run_async(self.agent.consider_incumbent("Checked 4 kPa candidate."))
-    self.assertIsNotNone(self.agent.incumbent)
-    output.write_text("pressure_kPa\n999\n")
-    result = self.run_async(self.agent.settle_incumbent("New candidate."))
+    # the requirement list's open hard rows count as faults here (FAULTS_CONTENT_ONLY=0)
+    with patch.object(review, "FAULTS_CONTENT_ONLY", False):
+      self.run_async(self.agent.consider_incumbent("Checked 4 kPa candidate."))
+      self.assertIsNotNone(self.agent.incumbent)
+      output.write_text("pressure_kPa\n999\n")
+      result = self.run_async(self.agent.settle_incumbent("New candidate."))
     self.assertEqual("Checked 4 kPa candidate.", result)
     self.assertEqual("pressure_kPa\n4\n", output.read_text())
     self.assertEqual("met", self.agent.ledger["R001"]["status"])

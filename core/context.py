@@ -253,6 +253,21 @@ class Context:
     self.messages.append({"role": "user", "content": content})
     self.pending_images = []
 
+  def unseen_image_labels(self) -> list[str]:
+    """The files of the images sent since the model last answered, which it has not seen."""
+    last = max((n for n, m in enumerate(self.messages) if m["role"] == "assistant"), default=-1)
+    root = (getattr(getattr(self, "intake", None), "root", "") or self.session.workdir).rstrip("/") + "/"
+    labels = []
+    for m in self.messages[last + 1:]:
+      for n in image_parts(m):
+        if n:
+          label = m["content"][n - 1].get("text", "")
+          label = posixpath.normpath(re.sub(r", page \d+$", "", label.rsplit(" (", 1)[0]))
+          label = label[len(root):] if label.startswith(root) else label  # as the scan names it
+          if label and label != "." and label not in labels:
+            labels.append(label)
+    return labels
+
   def drop_old_images(self, keep: int, end: int | None = None) -> int:
     """Replaces all but the newest `keep` images (before `end`) with a note."""
     held = [(m, n) for m in self.messages[:end] for n in image_parts(m)]
@@ -275,7 +290,7 @@ class Context:
         label = re.sub(r", page \d+$", "", label.rsplit(" (", 1)[0])
         label = posixpath.normpath(label)
         for doc in source_index.docs:
-          if label in (doc["path"], posixpath.join(self.session.workdir, doc["path"])):
+          if label in (doc["path"], posixpath.join(getattr(source_index, "root", "") or self.session.workdir, doc["path"])):
             source_index.opened.discard(doc["path"])
     for m, n in old:
       m["content"][n] = {"type": "text", "text": IMAGE_GONE}
@@ -297,6 +312,7 @@ class Context:
     Returns:
       `True` if images were removed, so the call can be retried.
     """
+    unseen_labels = self.unseen_image_labels()
     if (
         CONTEXT_FULL.search(error)
         or not IMAGE_ERROR.search(error)
@@ -315,10 +331,10 @@ class Context:
     self.tools = [t for t in self.tools if t.get("function", {}).get("name") != "view_image"]
     self.vision_unavailable = True
     source_index = getattr(self, "intake", None)
-    self.vision_unknown_paths = (
+    self.vision_unknown_paths = list(dict.fromkeys((
         [d["path"] for d in source_index.unread() if re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp|pdf)$", d["path"], re.I)]
         if source_index else []
-    )
+    ) + unseen_labels))
     self.messages.append({
         "role": "user",
         "content": (
@@ -519,7 +535,7 @@ class Context:
 
   def deliverables_note(self) -> str:
     """Returns the files the task asks to be written, listed by code after a compaction."""
-    names = named_outputs(self.session.instruction)
+    names = self.required_outputs() if hasattr(self, "required_outputs") else named_outputs(self.session.instruction)
     text = ("\n\nFiles the task asks to be written: " + ", ".join(names[:12])) if names and COMPACT_TX else ""
     if getattr(self, "vision_unavailable", False):
       text += "\n\nVision is unavailable. Disclose any image-dependent checks you could not complete."

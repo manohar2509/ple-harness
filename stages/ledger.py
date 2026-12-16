@@ -24,7 +24,7 @@ from typing import Any
 from config import SOURCE_TYPED, LEDGER_EVIDENCE, LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_AUTHORITY, SOURCE_CHECK, SOURCE_PAGES
 from intake import TEXT_DIR
 from core.tools import tool
-from core.util import clip, named_outputs
+from core.util import clip, instruction_asks, named_outputs
 
 
 LEDGER_TOOL = tool(
@@ -127,6 +127,26 @@ finally:
 
 class Ledger:
   """The requirement ledger and its check against the source files."""
+
+  async def seed_ledger(self) -> None:
+    """Starts the requirement list with the task's own asks, T01, T02, ..., all open.
+
+    The model marks each met (with evidence) or n/a as it checks it against the
+    deliverables; open rows are reported in the completion audit, never counted
+    as faults.
+    """
+    if self.ledger:
+      return
+    asks = instruction_asks(self.session.instruction)
+    if not asks:
+      return
+    for i, ask in enumerate(asks, 1):
+      self.ledger[f"T{i:02d}"] = {"status": "open", "kind": "task", "source": "task instruction", "requirement": ask}
+    try:
+      await self.session.write_file(LEDGER_PATH, json.dumps([{"id": k, **v} for k, v in self.ledger.items()], indent=1))
+    except taskbridge.TaskError:
+      pass
+    await self.session.log(f"requirement list: started with the task's {len(asks)} asks")
 
   async def record_requirements(self, items: Any) -> str:
     """Adds or updates requirements, and looks them up in their sources.
@@ -297,7 +317,7 @@ print(json.dumps(out))
       await self.session.write_file(checker_path, 'CHECK_SCRIPT = ' + repr(SOURCE_CHECK) + '\nTRUSTED = ' + repr(trusted) + '\n' + SOURCE_WRAPPER)
       result = await self.session.exec(
           f"cd /tmp && python3 {checker_path} {asked}"
-          f" {shlex.quote(self.session.workdir)} {'1' if SOURCE_PAGES else '0'}"
+          f" {shlex.quote(self.root())} {'1' if SOURCE_PAGES else '0'}"
           f" {shlex.quote(TEXT_DIR)} {'1' if SOURCE_AUTHORITY else '0'} {'1' if SOURCE_TYPED else '0'}",
           120,
       )
@@ -358,13 +378,13 @@ print(json.dumps(out))
     """Returns the workspace files written after the requirement list was last saved."""
     try:
       result = await self.session.exec(
-          f"[ -f {LEDGER_PATH} ] && find {shlex.quote(self.session.workdir)} -type f -newer {LEDGER_PATH}"
+          f"[ -f {LEDGER_PATH} ] && find {shlex.quote(self.root())} -type f -newer {LEDGER_PATH}"
           " -not -path '*/input/*' -not -path '*/.git/*' 2>/dev/null | head -20",
           self.gate_timeout(60),
       )
     except taskbridge.TaskError:
       return []
-    root = self.session.workdir.rstrip("/") + "/"
+    root = self.root().rstrip("/") + "/"
     return [p[len(root):] if p.startswith(root) else p for p in result.get("output", "").splitlines() if p]
 
   def open_requirements(self) -> list[str]:

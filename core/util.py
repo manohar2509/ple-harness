@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import ARGS_REPAIR, ASK_WORDS, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import ARGS_LENIENT, ARGS_REPAIR, ASK_WORDS, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -147,7 +147,10 @@ def _json_arguments(raw: str) -> Any:
       out[key] = value
     return out
 
-  parsed = json.loads(raw, parse_constant=reject, object_pairs_hook=object_pairs)
+  # strict=False: a raw newline or tab inside a string, as some models write them, is
+  # read as that character; the arguments are sent back re-encoded, so the
+  # conversation stays valid JSON
+  parsed = json.loads(raw, parse_constant=reject, object_pairs_hook=object_pairs, strict=not ARGS_LENIENT)
   # Escaped unpaired surrogates are accepted by json.loads but cannot be sent
   # faithfully as UTF-8. Replacing them would change a path, ID or document.
   json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")

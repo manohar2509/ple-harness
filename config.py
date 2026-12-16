@@ -286,9 +286,10 @@ OUTPUT_DIR = "/tmp/ple_out"
 # turns with tool calls after which the model is told to have a first draft on disk (0: never)
 DRAFT_AFTER_CALLS = int(os.environ.get("DRAFT_AFTER_CALLS", "25"))
 DRAFT_NOTE = (
-    "\n[Checkpoint: unless a complete first version of every deliverable the task"
-    " asks for is already on disk, write it now with what you know, then improve"
-    " it.]"
+    "\n[Checkpoint: unless every deliverable the task asks for is already on disk in its"
+    " required format and structure, write it now: the values you have derived, and"
+    " UNRESOLVED(<what is missing>) where a value still needs a source, never an invented"
+    " one. Then keep improving it.]"
 )
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # with a deadline, the most retries of one call (about an hour at the longest wait)
@@ -417,27 +418,35 @@ OUTPUT_CHECK = os.environ.get("OUTPUT_CHECK", "1") != "0"
 OUTPUT_MUST_BE_NEW = os.environ.get("OUTPUT_MUST_BE_NEW", "1") != "0"
 UNREAD_CHARS = int(os.environ.get("UNREAD_CHARS", "5000"))
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash \
+(each command starts in {workdir}{folder_note}), read_file, write_file and edit_file. The container has no internet \
+access.{mcp}
 
 How to work:
 - Follow the task's file-order instructions literally. If it names an instruction
-  file such as task.md, read it before creating deliverables; if it does not name
-  one, do not invent a path. Then inventory the project files and inspect the
-  governing sources and templates. Do not copy templates blindly: preserve
-  their names only when the task requires those exact names.
-{vision}{ledger}{sheets}- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- Keep your own scripts, notes and intermediate files in /tmp/ple_work. The grader reads every file you create \
-or change in the workspace as part of your answer, so leave only deliverables there.
-- For file-heavy tasks, limit initial discovery to the required instruction file, a file inventory, the templates, and the governing sources needed for the first calculation. Then start writing the requested deliverables; do not wait until every source has been explored.
-- If the task sets an early-submission milestone, create a valid initial package by the stated step limit. Prioritize the required files and a real, supportable first pass over optional inspection. Improve that package as you learn more.
+  file such as task.md, read it first; if it does not name one, do not invent a path.
+- Plan before you write: list every deliverable the task asks for and what each must hold (files, sheets,
+  columns, one row per what, the members of a zip). Then read the project documents that govern the work
+  (specifications, schedules, drawings, memos, RFI responses, templates) and search the reference documents
+  (standards, codes, manuals) for the clauses you need rather than reading them whole. Where documents
+  conflict, decide which one governs and say why. Use templates for their structure; keep their names only
+  when the task requires those exact names.
+{vision}{ledger}{sheets}- Compute every number with code from values found in the sources, check units, and keep the \
+source of each value. Never invent a value, a row or a result. While a value cannot be derived yet, write \
+UNRESOLVED(<what is missing>) in its place and come back to it.
+- Keep your own scripts, notes and intermediate files in /tmp/ple_work/scratch. The grader reads every file you \
+create or change in the task folder as part of your answer, so leave only deliverables there.
+- If the task sets an early-submission milestone, meet it: write every required file in its required format and \
+structure, with the values derived so far and UNRESOLVED markers for the rest, then improve it in place. There is \
+no reward for finishing early: use the time to read, compute and check.
 - Do not repeat a failed command or API experiment with minor variations more than twice. After a second failure, switch to documented usage, inspect the relevant source or help, or record the limitation and continue with other deliverables.
-- After each useful source read, capture its governing values and decision in the work product or concise notes. Do not reread the task instructions unless you need a specific requirement.
+- After each useful source read, capture its governing values and decision in the work product or concise notes.
 - Before a negative conclusion (no record, no identifier, no test, or no evidence), search the relevant file inventory, extracted text and available application records. State the scope, terms and result of the search. A failed tool call, empty extraction or unread image leaves the question unverified; it does not prove absence.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
-substantive first version early, then improve it. Never use placeholder bytes, empty templates, TODOs, or a file \
-that only has the right name as a substitute for the requested work.
+- Write each deliverable exactly where, under the name and in the format the task asks for; a zip holds the files \
+the task lists, at the place in the archive it says (at the root unless told otherwise). Never use placeholder \
+bytes, empty templates, TODOs, sample or copied rows, or a file that only has the right name as a substitute for \
+the requested work.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
@@ -446,9 +455,11 @@ container, so they are real files of that format.
   it with the actual value found in the task files or tool results.
 - When a task asks you to use a tool's returned value, copy the value from the
   tool result exactly; do not substitute the tool's name or description.
-- Before you finish, open every deliverable again, verify its contents and format, and fix any errors. Do not \
-  report future steps for work that the task requires you to do now. Keep using tools until the requested work is \
-  complete or the task deadline is reached.
+- Before you finish, open every deliverable again, check it against the task item by item, and fix any errors. \
+  Replace every UNRESOLVED marker with the derived value or, where the sources cannot give one, a stated engineering \
+  assumption recorded as such in the deliverable: a marker left in a numeric cell can make a whole package invalid. \
+  Do not report future steps for work that the task requires you to do now. Keep using tools until the requested \
+  work is complete or the task deadline is reached.
 {tool_errors}- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool. That answer is graded together with your files, so write it \
@@ -694,6 +705,64 @@ UNREAD_PAGING = os.environ.get("UNREAD_PAGING", "1") != "0"
 INSTRUCTION_ROUNDS = int(os.environ.get("INSTRUCTION_ROUNDS", "1"))
 INSTRUCTION_MIN_ASKS = int(os.environ.get("INSTRUCTION_MIN_ASKS", "3"))
 INSTRUCTION_MIN_SEC = int(os.environ.get("INSTRUCTION_MIN_SEC", "600"))
+# The task folder. A task whose instruction says "You are working in `/filesystem/<task>`"
+# keeps its documents and its output/ there, while the evaluator starts every command in
+# its own working directory above it. With this on, bash starts in the task folder and
+# every relative path (tools, output checks, claims, the scan) resolves against it
+# (0: everything resolves against the evaluator's directory, as before).
+TASK_ROOT = os.environ.get("TASK_ROOT", "1") != "0"
+FOLDER_NOTE = ", the task folder; the task's relative paths, such as output/..., are relative to it"
+# where the model keeps its own scripts and notes (outside the task folder, apart from the harness's files)
+SCRATCH_DIR = "/tmp/ple_work/scratch"
+# Before any tool has run, a reply without a tool call is sent back with a nudge to start,
+# START_ROUNDS times, and no finish check runs on it (0: the finish checks run as before).
+START_ROUNDS = int(os.environ.get("START_ROUNDS", "3"))
+# One completion audit replaces the separate finish checks (unread documents, the
+# requirement list, missing outputs, code checks, early finish, the task's asks, claims).
+# It runs when the model answers without a tool call after work has started, and lists
+# only deficits the code found: missing or misplaced outputs, zip members, placeholders
+# and UNRESOLVED markers, faults, claims of files that do not exist, and (in the first
+# rounds) key project documents not yet read; the task's own asks go with the first round.
+# No deficit: the answer is accepted (the review follows if it is on). It is sent at most
+# AUDIT_ROUNDS times, and stops early after AUDIT_STALL answers that ran no tool
+# (0: the separate gates, as before).
+AUDIT = os.environ.get("AUDIT", "1") != "0"
+AUDIT_ROUNDS = int(os.environ.get("AUDIT_ROUNDS", "3"))
+AUDIT_STALL = int(os.environ.get("AUDIT_STALL", "2"))
+AUDIT_UNREAD_ROUNDS = int(os.environ.get("AUDIT_UNREAD_ROUNDS", "2"))
+# A long document (over REFERENCE_CHARS characters of text) or one in a folder of
+# standards, codes, criteria or references is reference material: the model searches it
+# for the clauses it needs rather than reading it whole, so the unread checks leave it out
+# (0: every key document must be read).
+REFERENCE_DOCS = os.environ.get("REFERENCE_DOCS", "1") != "0"
+REFERENCE_CHARS = int(os.environ.get("REFERENCE_CHARS", "60000"))
+REFERENCE_FOLDERS = re.compile(
+    r"(?:^|/)(?:library|libraries|standards?|codes?|criteria|references?|regulations?|cfr|"
+    r"manuals?|handbooks?|guides?|guidance|public[_ -]?(?:docs|documents|standards))(?:/|$)", re.I)
+# Documents are ranked by the task's terms per length: a 500k-character regulation that
+# mentions every term ranks below a short project document about the task (0: raw sum).
+RANK_NORM = os.environ.get("RANK_NORM", "1") != "0"
+RANK_NORM_CHARS = int(os.environ.get("RANK_NORM_CHARS", "20000"))
+# The preflight lists every task file, grouped by folder (0: two folder levels, one path a line).
+INVENTORY_FULL = os.environ.get("INVENTORY_FULL", "1") != "0"
+INVENTORY_CHARS = int(os.environ.get("INVENTORY_CHARS", "14000"))
+# Content checks: the members of a zip the task lists (missing, nested, extra), more
+# placeholder forms ("(computed)", "(value from ...)", UNRESOLVED markers), and, as notes
+# to check rather than faults, tables whose rows repeat one another and near-empty
+# reports (0: the older checks only).
+CONTENT_CHECKS = os.environ.get("CONTENT_CHECKS", "1") != "0"
+# The requirement list starts with the task's own asks (T01, T02, ...), for the model to
+# mark as it checks them; open rows are reported, never counted as faults (0: it starts empty).
+LEDGER_SEED = os.environ.get("LEDGER_SEED", "1") != "0"
+# The faults that guard a repair and the incumbent are the code checks and the missing
+# outputs only, not open rows of the requirement list (0: open hard rows count too).
+FAULTS_CONTENT_ONLY = os.environ.get("FAULTS_CONTENT_ONLY", "1") != "0"
+# The reviewer's reasoning effort: "auto" is one level above the worker's (low -> medium,
+# medium -> high), "same" is the worker's, or a level by name.
+REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT", "auto")
+# Tool-call arguments may hold raw control characters (a newline or tab inside a string),
+# as some models write them (0: strict JSON, such a call is rejected).
+ARGS_LENIENT = os.environ.get("ARGS_LENIENT", "1") != "0"
 ASK_WORDS = re.compile(
     r"\b(?:need|needs|tell|state|give|include|settle|report|list|confirm|show|explain|say|provide|identify|decide|"
     r"whether|what|which|how|must|should|has to|have to|required?|want|wants|compute|calculate|compare|record|name|"
@@ -728,8 +797,9 @@ to run it.
 {catalog}"""
 
 REVIEW_SYSTEM = """You are an independent engineering checker reviewing work another engineer delivered for the task \
-below. Your tools act in the task container: bash (it starts in {workdir}), read_file, write_file (under /tmp only)\
-{vision}. Do not change, create or delete anything in the workspace: put your own scripts under /tmp/ple_check.
+below. Your tools act in the task container: bash (each command starts in {workdir}{folder_note}), read_file, \
+write_file (under /tmp only){vision}. Do not change, create or delete anything in the workspace: put your own scripts \
+under /tmp/ple_check.
 
 Check the work against the task and its source documents, not against the worker's own claims or code:
 - Read the task's requirements and the governing documents yourself, and note which document governs where they differ.
@@ -739,8 +809,10 @@ Check the work against the task and its source documents, not against the worker
 packaged file (zip) holds the current versions.
 - Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.
 - Look for placeholders, missing rows, unit errors, and values taken from superseded or wrong documents.
-{verify}Report only problems you have confirmed, each with the evidence, the source and what would fix it, most serious \
-first; no remarks on style. You have about {minutes} minutes. End your answer, given without a tool call, with \
+- Look for values that were invented rather than derived: rows that repeat one another, round numbers with no \
+source, and UNRESOLVED markers left in place.
+{verify}Report only problems you have confirmed, each with the evidence (the command you ran and the output that \
+shows it), the source and what would fix it, most serious first; no remarks on style. You have about {minutes} minutes. End your answer, given without a tool call, with \
 "VERDICT: PASS" if nothing needs fixing, or "VERDICT: FIX" if something does."""
 
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \

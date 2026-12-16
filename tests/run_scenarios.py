@@ -68,11 +68,21 @@ if os.environ.get("PROFILE") != "production":
   setg("INCUMBENT", False)
   setg("COMPACT_TX", False)
   setg("UNREAD_PAGING", False)
+  # recorded before the completion audit: the separate finish gates
+  setg("AUDIT", False)
+  setg("FAULTS_CONTENT_ONLY", False)
 
 # scripted runs finish within a second, so they would always meet the early-finish round and the long empty-turn
-# run; the scenarios for those two set them on themselves
+# run; the scenarios for those two set them on themselves. Most scripted runs also answer without any tool,
+# which the start nudge would always meet; its scenarios set it on themselves (scenarios_audit.py).
 setg("EARLY_ROUNDS", 0)
 setg("EMPTY_PERSIST", 2)
+setg("START_ROUNDS", 0)
+# The completion audit replaces the separate finish gates (unread, requirement list, output, code
+# checks, early finish, instruction, claims). The scenarios of those gates run with it off.
+AUDIT_DEFAULT = serve.AUDIT
+def old_gates(): setg("AUDIT", False)
+def new_gates(): setg("AUDIT", AUDIT_DEFAULT)
 
 class Session:
   mcp_servers = []
@@ -146,10 +156,12 @@ legit = ["Memo issued. Recommended next steps for the owner are listed in sectio
 check("legitimate final answers accepted", not any(serve.ANNOUNCES_WORK.search(t) for t in legit))
 check("announcements of work caught", all(serve.ANNOUNCES_WORK.search(t) for t in
       ["Next, I will write the workbook.", "Let me start by reading the files.", "I'll now create the report.", "Let's begin."]))
+old_gates()  # the separate output gate (the completion audit's own scenarios are in scenarios_audit.py)
 a, out = run(Session("Write `output/a.csv` and save it as report.docx."),
              [say("All done."), call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done, a.csv only.")])
 nudge = requests[1]["messages"][-1]["content"]
 check("missing deliverables are pointed out once", "output/a.csv" in nudge and "report.docx" in nudge and out == "Done, a.csv only.", nudge[:90])
+new_gates()
 a, out = run(Session("Write `output/a.csv`."), [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done.")])
 check("no nudge when the file exists", len(requests) == 2 and out == "Done.")
 sys_prompt = requests[0]["messages"][0]["content"]
@@ -250,6 +262,7 @@ setg("CACHE_MARK", False)
 
 # --- requirement list
 import zipfile
+old_gates()
 s = Session()
 open(os.path.join(s.workdir, "crit.md"), "w").write("4.2.1 Minimum headroom is 2,600 mm.\nTable 7-3 clearance 460 mm.\n")
 with zipfile.ZipFile(os.path.join(s.workdir, "spec.docx"), "w") as z:
@@ -270,6 +283,7 @@ check("list follows the notes", "R001 | met | hard | crit.md | 4.2.1 | headroom 
 async def again():
   await a.record_requirements([items[0]]); return len(a.ledger)
 check("recording the same requirement updates it", asyncio.run(again()) == 4)
+new_gates()
 
 # --- checker
 setg("CHECK_ROUNDS", 1)
@@ -306,6 +320,7 @@ for k, v in sorted(found.items()):
 
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_extra.py")).read())
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_mcp.py")).read())
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_audit.py")).read())
 print(f"\n{sum(results)}/{len(results)} passed")
 if os.environ.get("GOLDEN_OUT"):
   json.dump(GOLD, open(os.environ["GOLDEN_OUT"], "w"), indent=1, sort_keys=True)
