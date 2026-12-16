@@ -33,11 +33,26 @@ def unxml(data):
     data = re.sub(r"</(w:tc|c)>", " | ", data)
     return html.unescape(re.sub(r"<[^>]+>", "", data))
 
+def notes(page):
+    """Returns the text of a page's comments and markups, which get_text skips."""
+    if not RICH:
+        return ""
+    try:
+        found = []
+        for a in page.annots() or []:
+            info = a.info or {}
+            text = " ".join((info.get("content") or "").split())
+            if text:
+                found.append(f"[annotation by {info.get('title') or 'unknown'}] {text}")
+        return ("\n" + "\n".join(found[:40])) if found else ""
+    except Exception:
+        return ""
+
 def pdf(path):
     try:
         import fitz
         with fitz.open(path) as doc:
-            return "\n".join(f"[page {i + 1}]\n{p.get_text()}" for i, p in enumerate(doc))
+            return "\n".join(f"[page {i + 1}]\n{p.get_text()}{notes(p)}" for i, p in enumerate(doc))
     except ImportError:
         return subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
                               text=True, timeout=60, check=True).stdout
@@ -161,7 +176,7 @@ def text_of(path):
         return head + (body.get_content() if body else "")
     if ext in PLAIN and os.path.getsize(path) < 5_000_000:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(LIMIT)
+            return f.read(LIMIT + 1)
     return None
 
 docs, other, scanned, seen = [], [], [], {}
@@ -183,6 +198,7 @@ for folder, dirs, files in os.walk(root):
         if text is None or not text.strip():
             other.append(rel)
             continue
+        cut = RICH and len(text) > LIMIT
         text = text[:LIMIT]
         digest = hashlib.sha1(text.encode()).hexdigest()
         if digest in seen:
@@ -195,7 +211,7 @@ for folder, dirs, files in os.walk(root):
         lines = [" ".join(l.split()) for l in text.splitlines()]
         lines = [l for l in lines if len(l) > 3 and not l.startswith("[")]
         low = text.lower()
-        docs.append({"path": rel, "copies": [], "chars": len(text), "title": (lines or [""])[0][:90],
+        docs.append({"path": rel, "copies": [], "chars": len(text), "cut": bool(cut), "title": (lines or [""])[0][:90],
                      "hits": [t for t in terms if t.lower() in low],
                      "lines": lines})
         seen[digest] = docs[-1]
@@ -277,6 +293,9 @@ READ_COMMAND = re.compile(
 LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
 
+CUT_NOTE = " [the text copy stops at 400,000 characters; the original is longer: read the rest from it]"
+
+
 class Intake:
   """What the scan found, and which of those documents the model has opened."""
 
@@ -292,7 +311,7 @@ class Intake:
   def note(self, limit: int = 18000) -> str:
     """Returns the message that tells the model what is in the workspace."""
     hits = "\n".join(
-        f"- {d['path']} (mentions {', '.join(d['hits'][:6])}). Matching lines:\n"
+        f"- {d['path']} (mentions {', '.join(d['hits'][:6])}){CUT_NOTE * bool(d.get('cut'))}. Matching lines:\n"
         f"{d['passage']}"
         for d in self.key
     )
@@ -301,7 +320,7 @@ class Intake:
     rest = [
         f"- ({copies} further files are identical copies of these)"
     ] * bool(copies) + [
-        f"- {d['path']}: {d['title']}" for d in self.docs if d["path"] not in seen
+        f"- {d['path']}: {d['title']}{CUT_NOTE * bool(d.get('cut'))}" for d in self.docs if d["path"] not in seen
     ] + [
         f"- {p} (no text: look at it if it matters)"
         for p in self.other
