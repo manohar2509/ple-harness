@@ -605,6 +605,11 @@ INCOMPLETE = "[incomplete output"
 # files and zip members the code checks did not inspect are reported UNKNOWN (logged,
 # and given to the reviewer), not passed over in silence (0: not reported)
 UNCHECKED_UNKNOWN = os.environ.get("UNCHECKED_UNKNOWN", "1") != "0"
+# the next request is sized as the last measured count plus what was added since,
+# for compaction and for the room left for output; the tool results of one turn
+# beyond TURN_RESULT_CHARS are kept on disk and shown short (0: the last count only)
+NEXT_BUDGET = os.environ.get("NEXT_BUDGET", "1") != "0"
+TURN_RESULT_CHARS = int(os.environ.get("TURN_RESULT_CHARS", "120000"))
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

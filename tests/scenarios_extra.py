@@ -1103,3 +1103,17 @@ setg("UNCHECKED_UNKNOWN", False)
 faults = asyncio.run(a.code_faults())
 check("UNCHECKED_UNKNOWN=0: they stay in the fault list", any(f.startswith("UNKNOWN") for f in faults))
 setg("UNCHECKED_UNKNOWN", True)
+
+# --- small group G: the next request is sized with what was added since the last count
+a = serve.Agent(Session()); a.context_window = 131072; a.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
+a.prompt_tokens = 80000; a.measured_at = len(a.messages)
+check("next: with nothing added it is the measured count", a.next_tokens() == 80000, str(a.next_tokens()))
+for i in range(8): a.messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": "r" * 30000})
+check("next: eight 30k results since the count are added", a.next_tokens() > 130000 and a.prompt_tokens == 80000, str(a.next_tokens()))
+check("next: it is over the compaction line though the last count was not", a.next_tokens() > a.compact_at() > a.prompt_tokens)
+check("next: the output request shrinks to the real room", a.output_limit() < a.output_ceiling or a.room() < 0, f"{a.output_limit()} {a.room()}")
+setg("NEXT_BUDGET", False)
+check("NEXT_BUDGET=0: the last count only", a.next_tokens() >= 80000 and a.room() > 40000, f"{a.room()}")
+setg("NEXT_BUDGET", True)
+sh = asyncio.run(a.stub("w" * 20000, 4000))
+check("a turn's late result is shown short with the file that holds it", len(sh) < 4700 and "ple_out" in sh, sh[-140:])

@@ -21,7 +21,7 @@ import json
 import re
 import openai
 import taskbridge
-from config import CLIP_MARK, COMPACT_POINTER, INCOMPLETE, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import NEXT_BUDGET, CLIP_MARK, COMPACT_POINTER, INCOMPLETE, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -59,7 +59,24 @@ class Context:
         + "; search it with grep or sed -n instead of running the command again]"
     )
 
-  async def stub(self, text: str) -> str:
+  def next_tokens(self) -> int:
+    """Returns the size of the next request: the last measured count plus what was added since.
+
+    The endpoint's count of the last request does not include the tool results
+    and notes appended after it, so a trigger that reads it alone runs late.
+    """
+    now = self.estimate_prompt_tokens()
+    at = getattr(self, "measured_at", None)
+    if not NEXT_BUDGET or at is None or at > len(self.messages):
+      return max(now, self.prompt_tokens)
+    added = sum(
+        len(json.dumps({k: v for k, v in m.items() if k != "output_items"})) // 4
+        for m in self.messages[at:]
+        if not image_parts(m)
+    ) + IMAGE_TOKENS * sum(len(image_parts(m)) for m in self.messages[at:])
+    return max(now, self.prompt_tokens + added)
+
+  async def stub(self, text: str, head: int = 400) -> str:
     """Returns the short form of an old tool result, with where all of it is kept.
 
     A result the guard already saved keeps its path. Any other is saved now, so
@@ -82,7 +99,7 @@ class Context:
       except taskbridge.TaskError:
         path = None
     return (
-        text[:400]
+        text[:head]
         + f"\n[... {len(text)} characters cut to save context"
         + (f"; the whole result is in {path}: read it with grep or sed -n" if path else "")
         + ". Do not run the tool again to get it back: a call that changed something would change it twice.]"
@@ -125,7 +142,7 @@ class Context:
       unknown.
     """
     return (
-        self.context_window - self.prompt_tokens - CONTEXT_MARGIN
+        self.context_window - (self.next_tokens() if NEXT_BUDGET else self.prompt_tokens) - CONTEXT_MARGIN
         if self.context_window
         else None
     )

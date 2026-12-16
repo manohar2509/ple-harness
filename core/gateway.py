@@ -766,8 +766,10 @@ class Gateway:
     """
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
+      self.measured_at = None
       return
     self.prompt_tokens = usage_counts(reply.usage)[0]
+    self.measured_at = len(self.messages)  # what is added after this is not in the count
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:

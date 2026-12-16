@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
@@ -397,6 +397,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         })
         continue
       nudges, head = 0, ""
+      turn_chars = 0  # the tool results this turn has added
       for call, args in zip(reply.calls.values(), arguments):
         if self.intake and not STRICT_READS:
           self.intake.saw(call["arguments"])
@@ -415,6 +416,11 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
               f" Your reply hit the {self.max_output}-token output limit; write"
               " large files in parts."
           )
+        if NEXT_BUDGET and TURN_RESULT_CHARS and isinstance(result, str):
+          if turn_chars + len(result) > TURN_RESULT_CHARS and len(result) > 4000:
+            # this turn's results are over their share of the window: the rest is kept on disk
+            result = await self.stub(result, 4000)
+          turn_chars += len(result)
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
@@ -427,5 +433,5 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
           left = max(left - self.finish_margin, 0)
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       self.attach_images()
-      if self.prompt_tokens > self.compact_at():
+      if (self.next_tokens() if NEXT_BUDGET else self.prompt_tokens) > self.compact_at():
         await self.compact()
