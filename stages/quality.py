@@ -56,8 +56,7 @@ class Quality:
 
   async def code_faults(self) -> list[str]:
     """Returns the faults the code checks find in the created files."""
-    # a task done through its application tools may rightly write no file
-    if self.tool_calls_run == 0 or self.session.mcp_servers:
+    if self.tool_calls_run == 0:
       return []
     try:
       await self.session.exec(
@@ -69,8 +68,13 @@ class Quality:
     except (taskbridge.TaskError, ValueError) as exc:
       await self.session.log(f"code checks skipped: {str(exc)[:300]}")
       return []
-    # writing no file is a fault only where the task names a folder for them
-    if not re.search(r"\boutput/", self.session.instruction):
+    # writing no file is a fault only where the task names a file or a folder
+    # for them (a task done through its application tools may write none)
+    instruction = self.session.instruction
+    if not (
+        named_outputs(instruction)
+        or re.search(r"\b(?:outputs?|submission)/", instruction)
+    ):
       faults = [f for f in faults if f != checks.NO_FILES]
     await self.session.log(f"code checks: {len(faults)} fault(s)")
     return faults
