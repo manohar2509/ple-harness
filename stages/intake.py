@@ -22,7 +22,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_RICH, INTAKE, PREFLIGHT_NAMED
+from config import INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED
 from core.util import named_outputs
 
 
@@ -72,7 +72,9 @@ class Intake:
             f"{inventory[:12_000]}"
         ),
     })
-    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
+        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+    ):
       self.pinned = len(self.messages)
     await self.session.log(f"preflight read {task_file}; inventoried task files")
 
@@ -119,7 +121,9 @@ class Intake:
         "content": "Files the task names, read before you start:\n"
         + "\n".join(f"\n### {p}\n{t}" for p, t in found),
     })
-    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
+        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+    ):
       self.pinned = len(self.messages)
     await self.session.log(f"preflight read {len(found)} named file(s)")
 
@@ -141,7 +145,9 @@ class Intake:
       await self.session.log(f"workspace scan skipped: {str(exc)[:300]}")
       return
     self.messages.append({"role": "user", "content": self.intake.note()})
-    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4:
+    if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
+        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+    ):
       self.pinned = len(self.messages)
     await self.session.log(
         f"workspace scan: {len(self.intake.docs)} documents,"

@@ -493,6 +493,14 @@ USAGE_UNIFIED = os.environ.get("USAGE_UNIFIED", "1") != "0"
 # the code checks audit a delivered register CSV: each row's document must be a
 # real, current file in the workspace that holds its clause and value
 REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
+# compaction keeps the notes of each round whole (never summarizing them again), saves
+# them to a file, and the head that is never compacted stays within PIN_SHARE of the
+# compaction threshold (0: the old single replaced notes, and any head size)
+NOTES_KEEP = os.environ.get("NOTES_KEEP", "1") != "0"
+NOTES_PATH = "/tmp/ple_work/notes.md"
+NOTES_HEAD = "Your notes on the work so far"
+NOTES_CHARS = int(os.environ.get("NOTES_CHARS", "30000"))
+PIN_SHARE = float(os.environ.get("PIN_SHARE", "0.35"))
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

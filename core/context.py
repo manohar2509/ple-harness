@@ -20,7 +20,7 @@ import asyncio
 import json
 import openai
 import taskbridge
-from config import SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -236,10 +236,14 @@ class Context:
       cut -= 1
     if cut < self.pinned + 8:  # too few turns to be worth a notes call
       return await give_up()
+    held = self.messages[:cut]
+    if NOTES_KEEP and self.notes_texts and self.messages[self.pinned]["content"].startswith(NOTES_HEAD):
+      # the earlier notes are kept as they are, not summarized again
+      held = self.messages[: self.pinned] + self.messages[self.pinned + 1 : cut]
     try:
       notes = await self.complete(
           "none",
-          messages=self.messages[:cut]
+          messages=held
           + [{"role": "user", "content": SUMMARY_PROMPT}],
           effort=SIDE_EFFORT or None,
       )
@@ -268,13 +272,25 @@ class Context:
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     await cut_old()
+    saved = ""
+    if NOTES_KEEP:
+      self.notes_texts.append(text)
+      text = self.joined_notes()
+      saved = f"; all of them are saved in {NOTES_PATH}"
+      try:
+        await self.session.write_file(
+            NOTES_PATH,
+            "\n\n".join(f"## Notes {i + 1}\n{t}" for i, t in enumerate(self.notes_texts)),
+        )
+      except taskbridge.TaskError:
+        saved = ""
     self.messages = (
         self.messages[: self.pinned]
         + [{
             "role": "user",
             "content": (
-                "Your notes on the work so far (earlier "
-                "turns were removed to save context):\n"
+                NOTES_HEAD + " (earlier "
+                f"turns were removed to save context{saved}):\n"
                 + text
                 + self.ledger_note()
             ),
@@ -286,6 +302,23 @@ class Context:
     )
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
+
+  def joined_notes(self) -> str:
+    """Returns the notes of every compaction, the newest whole, within a limit."""
+    room, parts = NOTES_CHARS, []
+    for i in range(len(self.notes_texts) - 1, -1, -1):
+      t = self.notes_texts[i]
+      if len(t) > room:
+        if room < 1500:
+          break
+        t = t[:room] + "\n[cut]"
+      parts.append(f"[notes {i + 1} of {len(self.notes_texts)}]\n{t}")
+      room -= len(t)
+    return "\n\n".join(reversed(parts))
+
+  def can_pin(self, size: int) -> bool:
+    """Whether the head of the conversation may grow to `size` characters."""
+    return size // 4 <= self.compact_at() * (PIN_SHARE if PIN_SHARE else 1)
 
   def cut_unread(self) -> bool:
     """Truncates unread tool results as a last resort when context is full.

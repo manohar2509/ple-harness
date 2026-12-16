@@ -80,6 +80,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.half_time_noted = False
     # messages at the head of the conversation that compaction never removes
     self.pinned = 2
+    self.notes_texts: list[str] = []  # the notes of each compaction, kept whole
     self.intake = None  # what the workspace scan found
     self.unread_rounds = 0
     self.code_check_rounds = 0
