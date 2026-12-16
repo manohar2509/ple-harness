@@ -54,6 +54,13 @@ def setg(name, value):
       setattr(m, name, value)
 setg("RETRY_WAITS", (0.01, 0.01))
 setg("CHECK_ROUNDS", 0)
+# The first scripted runs were recorded before the ledger gate and the reviewer's shell
+# guard existed, and some of them have the reviewer change files to prove the restore.
+# They run with both off; every later scenario sets the flags it needs itself.
+# PROFILE=production leaves the harness defaults (those old runs then differ).
+if os.environ.get("PROFILE") != "production":
+  setg("LEDGER_REQUIRED", False)
+  setg("REVIEW_BASH_GUARD", False)
 
 class Session:
   mcp_servers = []

@@ -9,9 +9,9 @@ python3 tests/test_checks.py        # checks.py on small generated files
 python3 tests/test_intake.py        # intake.py (needs pypdf, python-docx, openpyxl for some cases)
 ```
 
-`run_scenarios.py` sets `LEDGER_REQUIRED=0` itself only if you pass it in the
-environment: the first runs were recorded without that gate, so run it as
-`LEDGER_REQUIRED=0 python3 tests/run_scenarios.py` to match them. The reviewer's
-shell guard is also off there: `REVIEW_BASH_GUARD=0`. Scenarios for a flag set
-it themselves. `GOLDEN_OUT=file.json` writes every request and answer, to compare
-two versions of the harness.
+`run_scenarios.py` needs no environment variables. The first scripted runs were
+recorded before the ledger gate and the reviewer's shell guard existed, so it
+starts with `LEDGER_REQUIRED` and `REVIEW_BASH_GUARD` off; every later scenario
+sets the flags it needs. `PROFILE=production` leaves the harness defaults on
+instead (the oldest runs then differ, by design). `GOLDEN_OUT=file.json` writes
+every request and answer, to compare two versions of the harness.
