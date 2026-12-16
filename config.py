@@ -602,6 +602,9 @@ COMPACT_POINTER = os.environ.get("COMPACT_POINTER", "1") != "0"
 # guard whole to be saved (0: the old notes, and the 15k and 30k slices)
 CLIP_MARK = os.environ.get("CLIP_MARK", "1") != "0"
 INCOMPLETE = "[incomplete output"
+# files and zip members the code checks did not inspect are reported UNKNOWN (logged,
+# and given to the reviewer), not passed over in silence (0: not reported)
+UNCHECKED_UNKNOWN = os.environ.get("UNCHECKED_UNKNOWN", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

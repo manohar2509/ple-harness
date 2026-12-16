@@ -379,8 +379,13 @@ by_name = {}
 for path in changed:
     by_name.setdefault(os.path.basename(path), []).append(path)
 named_first = lambda p: (0 if any(p.endswith("/" + n) or os.path.basename(p) == os.path.basename(n) for n in named) else 1, p)
-for path in sorted(changed + [p for p in untouched if os.path.getsize(p)], key=named_first)[:100]:
+ordered = sorted(changed + [p for p in untouched if os.path.getsize(p)], key=named_first)
+unknown = []
+if len(ordered) > 100:
+    unknown.append("UNKNOWN: %d files were not inspected (only the first 100 are): %s" % (len(ordered) - 100, ", ".join(os.path.relpath(p, root) for p in ordered[100:104])))
+for path in ordered[:100]:
     if os.path.getsize(path) > 50_000_000:
+        unknown.append("UNKNOWN: %s is over 50 MB and was not inspected" % os.path.relpath(path, root))
         continue
     with open(path, "rb") as f:
         data = f.read()
@@ -389,7 +394,10 @@ for path in sorted(changed + [p for p in untouched if os.path.getsize(p)], key=n
         continue
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
-        members = [i for i in z.infolist() if not i.is_dir()][:200]
+        everyone = [i for i in z.infolist() if not i.is_dir()]
+        members = everyone[:200]
+        if len(everyone) > 200:
+            unknown.append("UNKNOWN: %s has %d files and only the first 200 were inspected" % (os.path.relpath(path, root), len(everyone)))
         for info in members:
             try:
                 inside = z.read(info)
@@ -410,7 +418,7 @@ for path in sorted(changed + [p for p in untouched if os.path.getsize(p)], key=n
 
 if not changed:
     problems.append("no file was created or changed in the workspace")
-print(json.dumps(problems[:40]))
+print(json.dumps(problems[:40] + unknown[:10]))
 '''
 
 

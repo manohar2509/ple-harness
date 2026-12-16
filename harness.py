@@ -76,6 +76,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.cache_off = False
     self.saved_outputs = 0
     self.tool_calls_run = 0
+    self.unchecked: list[str] = []  # what the code checks did not look at
     self.tools_ok = 0  # the calls that did not fail
     self.tools_used = 0  # every tool call this agent made, a reviewer's too
     self.half_time_noted = False

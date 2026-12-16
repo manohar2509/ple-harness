@@ -1078,3 +1078,28 @@ _in.READ_CLIPPED = False
 it.saw(json.dumps({"path": "a/spec.txt", "start_line": 1, "end_line": 400}), "read_file", "[lines 1-400 of 400]\nx\n[clipped: 30000 of 300000 characters shown; full output saved to /tmp/ple_out/1.txt; s", True)
 check("READ_CLIPPED=0: the header counts", it.opened == {"a/spec.txt"})
 _in.READ_CLIPPED = True
+
+# --- small group E: what the code checks did not inspect is UNKNOWN
+import checks as _ck, zipfile as _zf, time as _tm
+def run_ck(d, instruction=""):
+  st = tempfile.mkdtemp() + "/start"; open(st, "w").close(); _tm.sleep(1.1)
+  return d, st
+d = tempfile.mkdtemp(); st = tempfile.mkdtemp() + "/start"; open(st, "w").close(); _tm.sleep(1.1)
+os.makedirs(d + "/output")
+for i in range(105): open(d + f"/output/f{i:03d}.txt", "w").write("hello world\n")
+with _zf.ZipFile(d + "/output/big.zip", "w") as z:
+  for i in range(210): z.writestr(f"m{i}.txt", "fine text\n")
+subprocess.run(_ck.command(d, st, ""), shell=True)
+rep = _ck.parse(open(_ck.REPORT_PATH, "rb").read())
+unk = [r for r in rep if r.startswith("UNKNOWN: ")]
+check("unchecked: files past the first 100 are reported UNKNOWN", any("were not inspected (only the first 100" in u for u in unk), str(unk)[:300])
+check("unchecked: zip members past 200 are reported UNKNOWN", any("only the first 200 were inspected" in u for u in unk), str(unk)[:300])
+s = Session("Write `output/f000.txt`."); a = serve.Agent(s); a.tool_calls_run = 1
+for i in range(105): open(os.path.join(s.workdir, f"o{i:03d}.txt"), "w").write("hello\n")
+_tm.sleep(0.2)
+faults = asyncio.run(a.code_faults())
+check("unchecked: UNKNOWN lines are not counted as faults", not any(f.startswith("UNKNOWN") for f in faults) and any(u.startswith("UNKNOWN") for u in a.unchecked), f"{faults[:2]} {a.unchecked[:1]}")
+setg("UNCHECKED_UNKNOWN", False)
+faults = asyncio.run(a.code_faults())
+check("UNCHECKED_UNKNOWN=0: they stay in the fault list", any(f.startswith("UNKNOWN") for f in faults))
+setg("UNCHECKED_UNKNOWN", True)

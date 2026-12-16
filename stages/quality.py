@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
+from config import UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
 from core.util import named_outputs
 
 
@@ -76,6 +76,12 @@ class Quality:
     except (taskbridge.TaskError, ValueError) as exc:
       await self.session.log(f"code checks skipped: {str(exc)[:300]}")
       return []
+    # what the checks could not look at is said, not counted as a fault
+    self.unchecked = [f for f in faults if f.startswith("UNKNOWN: ")]
+    if UNCHECKED_UNKNOWN:
+      faults = [f for f in faults if f not in self.unchecked]
+      for line in self.unchecked:
+        await self.session.log(f"code checks: {line}")
     # writing no file is a fault only where the task names a file or a folder
     # for them (a task done through its application tools may write none)
     instruction = self.session.instruction

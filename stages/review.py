@@ -287,6 +287,11 @@ class Review:
           + "\n\nThe worker's final answer (graded with the files):\n"
           + clip(worker_said, 8000)
           + (f"\n\n{self.intake.note()}" if self.intake else "")
+          + (
+              "\n\nThe automatic checks could not inspect these, so look at them yourself:\n"
+              + "\n".join(self.unchecked[:10])
+              if self.unchecked else ""
+          )
       )
       await self.session.log("checker: started")
       report = await reviewer.run()
