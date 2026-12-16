@@ -25,6 +25,9 @@ from email import policy
 
 root, out, terms = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 RICH = len(sys.argv) > 4 and sys.argv[4] == "1"
+SAFE = len(sys.argv) > 5 and sys.argv[5] == "1"  # whole-text identity, and a quota on the copies
+QUOTA = int(sys.argv[6]) if len(sys.argv) > 6 else 10**12
+written = 0
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 PLAIN = {".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".html", ".log", ".ics"}
 LIMIT = 400_000
@@ -212,11 +215,19 @@ for folder, dirs, files in os.walk(root):
         full = text[:COPY_LIMIT] if RICH else text[:LIMIT]
         if cut:
             full += f"\n[TRUNCATED at {COPY_LIMIT} characters: the original is longer]\n"
+        whole = text
         text = text[:LIMIT]
-        digest = hashlib.sha1(text.encode()).hexdigest()
+        # two documents alike in their first LIMIT characters are not copies if they differ later
+        digest = hashlib.sha1((whole if SAFE else text).encode("utf-8", "replace")).hexdigest()
         if digest in seen:
             seen[digest]["copies"].append(rel)
             continue
+        if SAFE and written + len(full) > QUOTA:
+            room = max(QUOTA - written, 20_000)
+            if len(full) > room:
+                full = full[:room] + "\n[TRUNCATED: the copies of the documents reached their size limit]\n"
+                cut = True
+        written += len(full)
         copy = os.path.join(out, rel + ".txt")
         os.makedirs(os.path.dirname(copy), exist_ok=True)
         with open(copy, "w", encoding="utf-8") as f:
@@ -296,7 +307,7 @@ def command(workdir: str, instruction: str, rich: bool = True) -> str:
   """Returns the shell command that runs the scan in the task container."""
   args = " ".join(
       shlex.quote(a)
-      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction)), "1" if rich else "0")
+      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction)), "1" if rich else "0", "1" if DEDUP_SAFE else "0", str(COPY_QUOTA))
   )
   return (
       f"mkdir -p {TEXT_DIR} && python3 - {args} > {INDEX_PATH}"
@@ -313,6 +324,8 @@ LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
 TERMS_NO_HEADINGS = os.environ.get("TERMS_NO_HEADINGS", "1") != "0"
 READ_CLIPPED = os.environ.get("READ_CLIPPED", "1") != "0"
+DEDUP_SAFE = os.environ.get("DEDUP_SAFE", "1") != "0"
+COPY_QUOTA = int(os.environ.get("COPY_QUOTA", "400000000"))  # characters of text copies, all documents
 RECEIPTS = os.environ.get("READ_RECEIPTS", "1") != "0"
 CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
 

@@ -50,3 +50,20 @@ try:
     print(f"{sum(res)}/{len(res)}")
 except ImportError:
     print("no PyMuPDF here: scanned PDF test skipped")
+
+# --- two documents alike for the first 400k characters are not copies; the copies have a quota
+d3 = tempfile.mkdtemp(); body = "Allowable stress for the girder is stated here.\n" * 12000
+open(d3 + "/rev_a.txt", "w").write(body + "limit 12 MPa\n"); open(d3 + "/rev_b.txt", "w").write(body + "limit 9 MPa\n")
+def scan3(safe, quota=400_000_000):
+    old = (intake.DEDUP_SAFE, intake.COPY_QUOTA); intake.DEDUP_SAFE, intake.COPY_QUOTA = safe, quota
+    try: subprocess.run(intake.command(d3, "Check the girder limit", True), shell=True, check=True)
+    finally: intake.DEDUP_SAFE, intake.COPY_QUOTA = old
+    return json.load(open(intake.INDEX_PATH))
+idx = scan3(True)
+check("documents differing after 400k characters are both kept", len(idx["docs"]) == 2, str([d["path"] for d in idx["docs"]]))
+idx = scan3(False)
+check("DEDUP_SAFE=0: they merge as copies", len(idx["docs"]) == 1)
+idx = scan3(True, 100_000)
+sizes = [os.path.getsize(f"{intake.TEXT_DIR}/{d['path']}.txt") for d in idx["docs"]]
+check("the copies stop at the quota", sum(sizes) < 100_000 + 25_000 + 400, str(sizes))
+print(f"{sum(res)}/{len(res)}")
