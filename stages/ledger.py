@@ -20,7 +20,7 @@ import json
 import shlex
 import taskbridge
 from typing import Any
-from config import LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_CHECK, SOURCE_PAGES
+from config import LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_AUTHORITY, SOURCE_CHECK, SOURCE_PAGES
 from intake import TEXT_DIR
 from core.tools import tool
 from core.util import clip
@@ -131,7 +131,7 @@ class Ledger:
       result = await self.session.exec(
           f"cd /tmp && python3 -c {shlex.quote(SOURCE_CHECK)} {asked}"
           f" {shlex.quote(self.session.workdir)} {'1' if SOURCE_PAGES else '0'}"
-          f" {shlex.quote(TEXT_DIR)}",
+          f" {shlex.quote(TEXT_DIR)} {'1' if SOURCE_AUTHORITY else '0'}",
           120,
       )
       data = json.loads(result["output"].strip().splitlines()[-1])

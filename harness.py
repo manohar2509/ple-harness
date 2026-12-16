@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import EMPTY_GATES, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import EMPTY_GATES, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only
 from core.budget import Budget
 from core.context import Context
@@ -46,6 +46,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       self.tools.append(LEDGER_TOOL)
     self.ledger: dict[str, dict[str, str]] = {}
     self.ledger_checked = False
+    self.shown_unread: set[str] = set()  # unread documents already shown
     self.repair_rechecked = False  # the repair got one look for faults
     self.verdict: dict[str, str] = {}  # the last review: state and artifact hash
     self.ledger_asked = False  # the empty list was pointed out once
@@ -210,6 +211,11 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         ):
           self.unread_rounds += 1
           unread = self.intake.unread()
+          if UNREAD_CYCLE:
+            # a document shown before goes after the ones not shown yet
+            unread = [d for d in unread if d["path"] not in self.shown_unread] + [
+                d for d in unread if d["path"] in self.shown_unread]
+            self.shown_unread.add(unread[0]["path"])
           first = ""
           try:
             data = await self.session.read_file(self.intake.text_path(unread[0]))

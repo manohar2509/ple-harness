@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OUTPUT, TOOL_RESULT_CHARS
+from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -50,8 +50,17 @@ def named_outputs(instruction: str) -> list[str]:
   found: dict[str, str] = {}  # by file name: a long and a short path are one
   for match in NAMED_OUTPUT.finditer(instruction):
     path = match.group(1) or match.group(2)
+    if NAMED_OPTIONAL:
+      # the sentence that names the file
+      before = re.split(r"(?<=[.!?])\s+|\n", instruction[:match.start()])[-1]
+      after = re.split(r"(?<=[.!?])\s+|\n", instruction[match.end():])[0]
+      if OPTIONAL_NEAR.search(before + " " + match.group(0) + " " + after):
+        continue
     if not re.search(r"(^|/)(input|templates?)/", path):
-      found.setdefault(posixpath.basename(path), path)
+      name = posixpath.basename(path)
+      # the fuller path of one file is the one to use
+      if name not in found or len(path) > len(found[name]):
+        found[name] = path
   return list(found.values())
 
 

@@ -180,10 +180,16 @@ def text_of(path):
         return f.read(20_000_000).decode("utf-8", "replace")
 def plain(s):
     return re.sub(r"\s+", " ", re.sub(r"(?<=\d),(?=\d{3})", "", s)).lower()
-def has_clause(clause, numbers, text):
-    return not clause or clause in text or (bool(numbers) and all(n in text for n in numbers))
+strict = len(sys.argv) > 5 and sys.argv[5] == "1"
 def has_number(n, text):
     return bool(re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text))
+def has_clause(clause, numbers, text):
+    if strict:
+        # 3.2 is not in 13.25
+        return not clause or has_number(clause, text) or (bool(numbers) and all(has_number(n, text) for n in numbers))
+    return not clause or clause in text or (bool(numbers) and all(n in text for n in numbers))
+OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
+OLD_HEAD = re.compile(r"\b(?:superseded|cancell?ed|withdrawn|obsolete|void)\b", re.I)
 workdir, pages_on, copies = sys.argv[2], sys.argv[3] == "1", sys.argv[4]
 texts, errors, out = {}, [], []
 for item in json.load(open(sys.argv[1])):
@@ -206,6 +212,11 @@ for item in json.load(open(sys.argv[1])):
     text = plain(raw)
     if not text.strip():
         continue  # a drawing or a scan: nothing to look up
+    if strict:
+        why = OLD_PATH.search(os.path.relpath(path, workdir)) or OLD_HEAD.search(raw[:1500])
+        if why:
+            problems.append("the source looks superseded or archived ('" + why.group(0)
+                            + "'): a requirement taken from it may not govern")
     clause = plain(item.get("clause") or "")
     numbers = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
     values = re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
@@ -274,8 +285,17 @@ NAMED_OUTPUT = re.compile(
     re.I,
 )
 EMPTY_BINARY_WRITE = re.compile(
-    r"(?:\btouch\b[^\n;|&]*|\b(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?)"
+    r"(?:^|[;&|\n]\s*)(?:touch\b[^\n;|&]*"
+    r"|(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?"
+    r"|:\s*>\s*[^\n;|&]*?"
+    r"|cat\s*<<[^\n]*?>\s*[^\n;|&]*?)"
     r"\.(?:xlsx|pdf|docx|pptx|zip)\b",
+    re.I,
+)
+# a file the instruction names as optional, a default or something a program
+# writes is not a deliverable the task requires
+OPTIONAL_NEAR = re.compile(
+    r"optional|if present|if you want|may write|may also|default|writes? (?:it|them|this)?\s*(?:to|as)\b|when (?:it )?run|when executed|side file|not a gate",
     re.I,
 )
 UNRESOLVED_PLACEHOLDER = re.compile(r"^\s*<[^<>\n]{1,80}>\s*$")
@@ -458,6 +478,14 @@ READ_HINTS = os.environ.get("READ_HINTS", "1") != "0"
 # any rollback (0: the old text, and rollback at once)
 REVIEW_NO_TAR = os.environ.get("REVIEW_NO_TAR", "1") != "0"
 REPAIR_RECHECK = os.environ.get("REPAIR_RECHECK", "1") != "0"
+# the source check also rejects 3.2 matching inside 13.25 and flags a source that
+# is archived or marked superseded (0: the plain substring match)
+SOURCE_AUTHORITY = os.environ.get("SOURCE_AUTHORITY", "1") != "0"
+# named_outputs skips a file named as optional, a default or a side file, and
+# keeps the fullest path of a file (0: the first match by base name)
+NAMED_OPTIONAL = os.environ.get("NAMED_OPTIONAL", "1") != "0"
+# each unread-document round shows a document not shown before (0: the first)
+UNREAD_CYCLE = os.environ.get("UNREAD_CYCLE", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
