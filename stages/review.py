@@ -21,8 +21,8 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
-from core.util import clip
+from config import FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from core.util import clip, named_outputs
 
 
 class Review:
@@ -39,11 +39,25 @@ class Review:
 
   async def changed_files(self) -> list[str]:
     """Returns the workspace files created or changed during the task."""
-    result = await self.session.exec(
-        f"find {shlex.quote(self.session.workdir)} -type f -newer {START_MARK}"
-        " 2>/dev/null | head -200",
-        120,
-    )
+    root = shlex.quote(self.session.workdir)
+    if HASH_FULL:
+      # every file changed since the start, and every file in the declared
+      # output folders and named outputs whatever its time stamp
+      declared = " ".join(
+          shlex.quote(p if p.startswith("/") else f"{self.session.workdir}/{p}")
+          for p in named_outputs(self.session.instruction)
+      )
+      command = (
+          f"( find {root} -type f -newer {START_MARK} 2>/dev/null;"
+          f" find {root}/output {root}/submission -type f 2>/dev/null;"
+          f" for f in {declared or '/dev/null/none'}; do [ -f \"$f\" ] && echo \"$f\"; done"
+          f" ) | sort -u | head -{HASH_FILES}"
+      )
+    else:
+      command = (
+          f"find {root} -type f -newer {START_MARK} 2>/dev/null | head -200"
+      )
+    result = await self.session.exec(command, 120)
     return result.get("output", "").splitlines()
 
   async def review_messages(self, left: float | None) -> list[dict[str, Any]]:
@@ -69,6 +83,15 @@ class Review:
         {"role": "user", "content": self.session.instruction + self.extra_task},
     ]
 
+  async def fault_list(self) -> list[str] | None:
+    """Returns the faults the checks find now, or None if they could not run."""
+    try:
+      return list(await self.code_faults()) + [
+          f"missing output: {p}" for p in await self.missing_outputs()
+      ]
+    except (taskbridge.TaskError, ValueError):
+      return None
+
   async def fault_count(self) -> int:
     """Returns how many faults the code checks and missing outputs find now."""
     try:
@@ -89,10 +112,23 @@ class Review:
     before = self.review_baseline
     if before is None:
       return answer
-    after = await self.fault_count()
-    await self.session.log(f"checker: faults before the repair {before}, after {after}")
-    if after <= before:
-      return answer
+    if FAULT_IDENTITY and self.review_faults is not None:
+      now = await self.fault_list()
+      if now is None:
+        return answer  # the checks could not run: nothing to compare
+      new_hard = [f for f in now if f not in self.review_faults and HARD_FAULT.search(f)]
+      after = len(now)
+      await self.session.log(
+          f"checker: faults before the repair {before}, after {after}"
+          + (f"; new serious: {'; '.join(new_hard[:3])[:300]}" if new_hard else "")
+      )
+      if after <= before and not new_hard:
+        return answer
+    else:
+      after = await self.fault_count()
+      await self.session.log(f"checker: faults before the repair {before}, after {after}")
+      if after <= before:
+        return answer
     await self.session.log("checker: the repair made things worse; the files are put back")
     await self.put_back()
     self.session.final_message = self.review_answer
@@ -228,7 +264,11 @@ class Review:
     # the faults the work has now, to compare with after the worker's repair
     self.review_answer = worker_said
     artifacts = await self.artifact_hash(changed) if REVIEW_TYPED else ""
-    self.review_baseline = await self.fault_count() if REPAIR_GUARD else None
+    self.review_faults = await self.fault_list() if REPAIR_GUARD and FAULT_IDENTITY else None
+    self.review_baseline = (
+        len(self.review_faults) if self.review_faults is not None
+        else await self.fault_count() if REPAIR_GUARD else None
+    )
     await self.session.log(
         f"checker: saved {saved['saved']} of {saved['files']} files"
         + ("" if saved["whole"] else " (the changed ones only: the workspace is large)")

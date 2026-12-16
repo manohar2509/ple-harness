@@ -580,6 +580,17 @@ FIND_V2 = os.environ.get("FIND_V2", "1") != "0"
 OUTPUT_EXACT = os.environ.get("OUTPUT_EXACT", "1") != "0"
 OUTPUT_CLAUSES = os.environ.get("OUTPUT_CLAUSES", "1") != "0"
 LEDGER_EVIDENCE = os.environ.get("LEDGER_EVIDENCE", "1") != "0"
+# the review's hash covers every changed file and every declared output whatever
+# its time stamp (up to HASH_FILES); a repair is undone when it brings a new serious
+# fault even if the count falls (0: the old 200 changed files, count only)
+HASH_FULL = os.environ.get("HASH_FULL", "1") != "0"
+HASH_FILES = int(os.environ.get("HASH_FILES", "2000"))
+FAULT_IDENTITY = os.environ.get("FAULT_IDENTITY", "1") != "0"
+HARD_FAULT = re.compile(
+    r"empty|missing|no body|corrupt|cannot|could not|unreadable|not a valid|invalid"
+    r"|error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|no file was created|formula without",
+    re.I,
+)
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

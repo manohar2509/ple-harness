@@ -979,3 +979,41 @@ check("typed: a source with no text is UNKNOWN, not clean", "UNKNOWN" in src2("7
 setg("SOURCE_TYPED", False)
 check("SOURCE_TYPED=0: a source with no text is skipped", src2("7.1", "5 kPa") == "")
 setg("SOURCE_TYPED", True)
+
+# --- review 3, item 5: full output hash; rollback by identity and severity
+s = Session("Write `output/report.md`.")
+os.makedirs(os.path.join(s.workdir, "output"), exist_ok=True)
+for i in range(260): open(os.path.join(s.workdir, f"f{i:03d}.txt"), "w").write("x")
+a = serve.Agent(s)
+files = asyncio.run(a.changed_files())
+check("the changed-file list is not cut at 200", len(files) >= 260, str(len(files)))
+rp = os.path.join(s.workdir, "output", "report.md"); open(rp, "w").write("v1"); os.utime(rp, (1000, 1000))
+h1 = asyncio.run(a.artifact_hash(asyncio.run(a.changed_files())))
+open(rp, "w").write("v2"); os.utime(rp, (1000, 1000))
+h2 = asyncio.run(a.artifact_hash(asyncio.run(a.changed_files())))
+check("a declared output with an old time stamp is in the hash", h1 and h1 != h2, f"{h1} {h2}")
+setg("HASH_FULL", False)
+h3 = asyncio.run(a.artifact_hash(asyncio.run(a.changed_files())))
+open(rp, "w").write("v3"); os.utime(rp, (1000, 1000))
+h4 = asyncio.run(a.artifact_hash(asyncio.run(a.changed_files())))
+check("HASH_FULL=0: the old hash misses it", h3 == h4)
+setg("HASH_FULL", True)
+class FL(serve.Agent):
+  now = []
+  async def fault_list(self): return self.now
+  async def put_back(self): self.restored = True
+def rb(before, after):
+  a = FL(Session()); a.review_faults = before; a.review_baseline = len(before); a.now = after; a.review_answer = "OLD"; a.restored = False; a.repairing = True
+  out = asyncio.run(a.check_repair("NEW")); return out, a.restored
+out, back = rb(["style: odd spacing", "style: long line"], ["output/a.csv: the file is empty"])
+check("fewer faults but a new serious one: rolled back", out == "OLD" and back)
+out, back = rb(["style: odd spacing"], ["style: odd spacing", "style: long line"])
+check("more minor faults: rolled back", out == "OLD" and back)
+out, back = rb(["a.csv: the file is empty", "style: x"], ["style: x"])
+check("a serious fault fixed: kept", out == "NEW" and not back)
+out, back = rb(["a.csv: the file is empty"], ["a.csv: the file is empty"])
+check("the same fault still there: kept", out == "NEW" and not back)
+setg("FAULT_IDENTITY", False)
+out, back = rb(["style: odd spacing", "style: long line"], ["output/a.csv: the file is empty"])
+check("FAULT_IDENTITY=0: a smaller count is kept", out == "NEW" and not back)
+setg("FAULT_IDENTITY", True)

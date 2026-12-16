@@ -93,6 +93,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.effort_once: str | None = None  # effort for the next call only
     self.named_text = ""  # text of the files the instruction names
     self.repairing = False  # a reviewer's findings are being repaired
+    self.review_faults: list[str] | None = None  # the faults themselves
     self.review_baseline: int | None = None  # faults when the review began
     self.review_answer = ""  # the worker's answer when the review began
 
