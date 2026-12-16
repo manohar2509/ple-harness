@@ -27,6 +27,7 @@ from typing import Any
 from config import CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
+from core.actions import is_read_only
 from core.util import clip, encode_image, parse_region, unique_name
 
 
@@ -275,6 +276,8 @@ class Tools:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
+        if self.reserve is not None and not is_read_only(t):
+          return f"error: {name} may change something, and the checker only reads"
         out = await self.guard(await self.run_mcp(name, t, server, args))
         await self.show_mcp_images(name, server)
         return out
@@ -594,7 +597,7 @@ class Tools:
     )
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
-  async def connect_mcp(self) -> str:
+  async def connect_mcp(self, read_only: bool = False) -> str:
     """Connects to the task's MCP servers and registers their tools.
 
     Exposes a small set of MCP tools directly as OpenAI functions; for larger
@@ -617,6 +620,9 @@ class Tools:
       await self.session.log(
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
+    if read_only:
+      # a checker reads back what the worker did; it changes nothing
+      self.mcp = {n: v for n, v in self.mcp.items() if is_read_only(v[1])}
     if not self.mcp:
       return ""
     functions = [

@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip, named_outputs
 
 
@@ -71,13 +71,21 @@ class Review:
         workdir=self.session.workdir,
         vision=", view_image" if VIEW_IMAGES else "",
         verify=(
-            "- The task's application tools are not available to you: do not"
-            " report what only they could show.\n"
+            (
+                "- The task's own application tools are listed below, only those that read. Use them to read"
+                " back what the worker did (recipients, fields, status, saved objects) and check it against the"
+                " task; they cannot change anything.\n"
+                if REVIEW_MCP and self.mcp
+                else "- The task's application tools are not available to you: do not"
+                " report what only they could show.\n"
+            )
             if self.session.mcp_servers
             else ""
         ),
         minutes=minutes,
     )
+    if REVIEW_MCP and self.mcp:
+      system += self.mcp_note
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": self.session.instruction + self.extra_task},

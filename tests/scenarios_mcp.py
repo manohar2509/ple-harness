@@ -96,3 +96,25 @@ w = MCPWorld([{"name": "get_mail", "description": "read", "inputSchema": {"type"
 a, s, text = connect(w)
 asyncio.run(a.run_tool("office__get_mail", {})); asyncio.run(a.run_tool("office__get_mail", {}))
 check("mcp: a read is run again after a timeout", len(w.calls) == 2)
+
+# --- the reviewer reads the task's apps, and cannot change them
+_mail_tools = [
+  {"name": "send_mail", "description": "send", "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}},
+  {"name": "get_sent", "description": "list sent mail", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
+]
+setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); setg("REVIEW_MCP", True)
+w = MCPWorld(_mail_tools); s = MCPSession(w, instruction="Send the report to ana@example.com.")
+a, out = run(s, [call("office__send_mail", to="ana@example.com"), say("Sent."), call("office__get_sent"), say("Read back: one mail to ana. VERDICT: PASS"), say("Sent.")])
+rev = [r for r in requests if r["messages"][0]["role"] == "system" and "independent engineering checker" in r["messages"][0]["content"]]
+rtools = {t["function"]["name"] for t in rev[0]["tools"]} if rev else set()
+check("review mcp: the reviewer is offered the read-only task tool only", "office__get_sent" in rtools and "office__send_mail" not in rtools, str(sorted(rtools)))
+check("review mcp: its prompt says they only read", rev and "only those that read" in rev[0]["messages"][0]["content"])
+check("review mcp: it read back through the app", ("get_sent", {}) in w.calls and w.calls.count(("send_mail", {"to": "ana@example.com"})) == 1, str(w.calls))
+a = serve.Agent(MCPSession(MCPWorld(_mail_tools))); asyncio.run(a.connect_mcp()); a.reserve = 100.0
+check("review mcp: a mutating tool is refused to the checker", "only reads" in asyncio.run(a.run_tool("office__send_mail", {"to": "x"})))
+setg("REVIEW_MCP", False)
+w = MCPWorld(_mail_tools); s = MCPSession(w, instruction="Send the report.")
+a, out = run(s, [call("office__send_mail", to="a"), say("Sent."), say("looked. VERDICT: PASS"), say("Sent.")])
+rev = [r for r in requests if r["messages"][0]["role"] == "system" and "independent engineering checker" in r["messages"][0]["content"]]
+check("REVIEW_MCP=0: the reviewer has no task tools", rev and not any(t["function"]["name"].startswith("office__") for t in rev[0]["tools"]))
+setg("REVIEW_MCP", True); setg("CHECK_ROUNDS", 0)

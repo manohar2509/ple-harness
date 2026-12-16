@@ -610,6 +610,9 @@ UNCHECKED_UNKNOWN = os.environ.get("UNCHECKED_UNKNOWN", "1") != "0"
 # beyond TURN_RESULT_CHARS are kept on disk and shown short (0: the last count only)
 NEXT_BUDGET = os.environ.get("NEXT_BUDGET", "1") != "0"
 TURN_RESULT_CHARS = int(os.environ.get("TURN_RESULT_CHARS", "120000"))
+# the reviewer gets the task's read-only tools (read-only hint, or a name that
+# only reads) to read back what the worker did (0: no task tools for it)
+REVIEW_MCP = os.environ.get("REVIEW_MCP", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
