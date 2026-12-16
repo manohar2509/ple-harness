@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import itertools
 import email.utils
 import json
 import openai
@@ -162,6 +163,9 @@ class Reply:
     return drop_thinking(message, unless=signed)
 
 
+_TEXT_CALL_IDS = itertools.count(1)  # one id per recovered call, never reused
+
+
 def _strip_json(text: str, decoder: json.JSONDecoder) -> str:
   """Returns `text` without its JSON objects."""
   out, cursor = [], 0
@@ -203,6 +207,7 @@ def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
       continue
     if (
         isinstance(value, dict)
+        and isinstance(value.get("name"), str)
         and value.get("name") in allowed
         and isinstance(value.get("arguments"), dict)
     ):
@@ -220,7 +225,7 @@ def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
       return False
   for index, value in enumerate(recovered):
     reply.calls[index] = {
-        "id": f"text-tool-call-{index}",
+        "id": f"text-tool-call-{next(_TEXT_CALL_IDS)}",
         "name": value["name"],
         "arguments": json.dumps(value["arguments"], ensure_ascii=False),
         "extra": {},

@@ -400,6 +400,16 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "arguments": call["function"]["arguments"],
           }
         items.append(item)
+      # a call the harness recovered from text is in no output item
+      items += [
+          {
+              "type": "function_call",
+              "call_id": c["id"],
+              "name": c["function"]["name"],
+              "arguments": c["function"]["arguments"],
+          }
+          for c in calls
+      ]
     else:
       if m.get("content"):
         items.append({"role": "assistant", "content": m["content"]})
