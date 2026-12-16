@@ -312,6 +312,7 @@ LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
 
 TERMS_NO_HEADINGS = os.environ.get("TERMS_NO_HEADINGS", "1") != "0"
+RECEIPTS = os.environ.get("READ_RECEIPTS", "1") != "0"
 CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
 
 
@@ -326,6 +327,8 @@ class Intake:
     ranked = sorted(self.docs, key=lambda d: -d["score"])
     self.key = [d for d in ranked if d["score"] > 0][:key_docs]
     self.opened: set[str] = set()
+    self.covered: dict[str, set[int]] = {}  # lines read of a document, by slice
+    self.root = ""  # the workspace, set by the agent
 
   def note(self, limit: int = 18000) -> str:
     """Returns the message that tells the model what is in the workspace."""
@@ -379,9 +382,47 @@ class Intake:
         ok = False
       if not ok:
         return
-    for doc in self.docs:
-      if posixpath.basename(doc["path"]) in arguments:
-        self.opened.add(doc["path"])
+    if not RECEIPTS:
+      for doc in self.docs:
+        if posixpath.basename(doc["path"]) in arguments:
+          self.opened.add(doc["path"])
+      return
+    if strict and name == "read_file" and re.search(r"is a binary file|is an image \(", result[:200]):
+      return  # a notice that the file is binary shows nothing of it
+    span = re.match(r"\[lines (\d+)-(\d+) of (\d+)\]", result) if name == "read_file" else None
+    for doc in self.matches(arguments):
+      if span:
+        # a slice counts once the slices read cover half the file
+        first, last, total = (int(g) for g in span.groups())
+        done = self.covered.setdefault(doc["path"], set())
+        done.update(range(first, last + 1))
+        if total > 80 and len(done) * 2 < total:
+          continue
+      self.opened.add(doc["path"])
+
+  def matches(self, arguments: str) -> list[dict]:
+    """Returns the documents whose own path a call names, not just a same name."""
+    by_path = {d["path"]: d for d in self.docs}
+    by_name: dict[str, list[dict]] = {}
+    for d in self.docs:
+      by_name.setdefault(posixpath.basename(d["path"]), []).append(d)
+    found = {}
+    for token in re.findall(r"[\w./~@+-]+\.[A-Za-z0-9]{1,5}(?![\w])", arguments):
+      rel = None
+      if self.root and token.startswith(self.root + "/"):
+        rel = token[len(self.root) + 1:]
+      elif token.startswith(TEXT_DIR + "/"):
+        rel = token[len(TEXT_DIR) + 1:]
+        rel = rel[:-4] if rel.endswith(".txt") and rel[:-4] in by_path else rel
+      elif not token.startswith("/"):
+        rel = posixpath.normpath(token.removeprefix("./"))
+      if rel in by_path:
+        found[rel] = by_path[rel]
+      elif "/" not in token.strip("/") and len(by_name.get(posixpath.basename(token), [])) == 1:
+        # a bare name that only one document has
+        doc = by_name[posixpath.basename(token)][0]
+        found[doc["path"]] = doc
+    return list(found.values())
 
   def text_path(self, doc: dict) -> str:
     return f"{TEXT_DIR}/{doc['path']}.txt"

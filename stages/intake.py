@@ -141,6 +141,7 @@ class Intake:
       )
       data = await self.session.read_file(intake.INDEX_PATH)
       self.intake = intake.Intake(data.decode("utf-8", "replace"))
+      self.intake.root = self.session.workdir
     except (taskbridge.TaskError, ValueError, KeyError, IndexError) as exc:
       await self.session.log(f"workspace scan skipped: {str(exc)[:300]}")
       return
