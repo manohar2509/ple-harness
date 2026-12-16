@@ -1,13 +1,15 @@
 # Model setup and local runs
 
+> The Ollama sections below (qwen2.5-coder:14b, 8k context) are the original setup and are no longer used for development; see `local/submission.*.yaml` for the current Qwen and Bedrock configs.
+
 This repository uses two checked-in model configurations:
 
 - `main` is the competition-facing configuration and uses the sponsored
   `google-cloud/gpt-oss-120b` model.
-- `working` is for local development with Ollama and
-  `qwen2.5-coder:14b`.
+- `working` is for local development: Qwen3.6-35B (`local/submission.qwen.yaml`) or
+  gpt-oss-120b on Bedrock (`local/submission.bedrock.yaml`).
 
-Use `working` for local Qwen runs. `main` is configured for the sponsored model
+Use `working` for local runs. `main` is configured for the sponsored model
 selected for competition. The evaluator supplies the sponsored model endpoint
 and key for competition execution; do not commit a local API key.
 

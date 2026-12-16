@@ -1,22 +1,36 @@
-# custom-openai: full-featured custom harness on the OpenAI API
+# ple-harness: a task-completion agent harness for PLE
 
 > Competition requirements and submission checklist: [COMPETITION_BRIEF.md](COMPETITION_BRIEF.md).
 > Model setup for local, personal API, proxy, and competition models: [MODEL_SETUP.md](MODEL_SETUP.md).
+> Where development stands: [DEV_STATUS.md](DEV_STATUS.md).
 
-This is the full-featured custom-openai reference harness. It sends OpenAI Chat Completions requests (and uses the Responses API for OpenAI GPT-6 models) with `MODEL_BASE_URL`, `MODEL_API_KEY`, and `MODEL_NAME`. It runs with the PLE-sponsored `google-cloud/<id>` models and, for local experiments, OpenAI-compatible endpoints. See [MODEL_SETUP.md](MODEL_SETUP.md) for supported paths and setup commands. For Google's minimal sample harness, see [`minimal`](https://github.com/google-research/ple/tree/main/sample_submissions/minimal).
+An agent harness for Physical-Engineering's Last Exam (PLE). It serves the PLE
+task protocol (`taskbridge.py`), drives one model through tools that run in the
+task container, and adds code-enforced stages around the model: a workspace scan,
+a requirement ledger, deliverable checks, an independent reviewer, and rollbacks.
+What matters for the score is enforced by code, not left to optional model tools.
 
-This repository is adapted from Google's `google-research/ple`
-[`sample_submissions/custom-openai`](https://github.com/google-research/ple/tree/main/sample_submissions/custom-openai)
+It talks to the model through the OpenAI Chat Completions API (the Responses API
+for the models that need it) using `MODEL_BASE_URL`, `MODEL_API_KEY` and
+`MODEL_NAME`. A submission declares a `google-cloud/<id>` model in
+`submission.yaml` (currently the placeholder `google-cloud/gpt-oss-120b`; the final
+model is not chosen). Development runs use `openai-compatible/...` models through
+the files in `local/`.
+
+It began as Google's `google-research/ple` `sample_submissions/custom-openai`
 (PLE checkout commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`).
-`taskbridge.py` and `requirements.txt` match that sample; `serve.py` retains its
-agent loop, streaming, MCP discovery, context compaction, and protocol bridge,
-with local Qwen behavior and task-completion safeguards added here. See
-`git diff` against the upstream sample when rebasing onto a newer PLE commit.
+`taskbridge.py` and `requirements.txt` still match that sample; everything else
+has been reworked. The sample's agent loop, streaming, MCP discovery, compaction
+and deadline handling remain the base, and the stages and checks below are new.
 
-| File | Purpose |
+| Path | Purpose |
 |---|---|
-| `serve.py` | Agent loop, container and MCP tools, context compaction, and deadline management |
+| `serve.py` | Entry point (`solve`), the protocol server |
+| `harness.py`, `config.py`, `core/`, `stages/` | The agent, its settings and its stages (see Code layout) |
+| `intake.py`, `checks.py` | Scripts that run inside the task container: workspace scan, deliverable checks |
 | `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
+| `local/` | Development configs (`submission.qwen.yaml`, `submission.bedrock.yaml`) and `turn_summary.py` |
+| `tests/` | Offline scenario tests against a fake model and a fake task protocol (see `tests/README.md`) |
 | `requirements.txt` | Pinned `openai`, `websockets` and `pillow` dependencies |
 | `submission.yaml` | Model declaration, build command, and server startup command |
 
@@ -90,8 +104,9 @@ the first final answer is taken.
 
 ### Independent check
 After the first final answer a second agent with a fresh context checks the
-deliverables against the task and its sources. It has no application tools,
-writes only under `/tmp`, and any change it makes to workspace files is undone.
+deliverables against the task and its sources. It has no write tools for the task's applications (with `REVIEW_MCP` it gets their read-only tools),
+writes only under `/tmp` (`REVIEW_BASH_GUARD` refuses its shell writes elsewhere), and any change it makes to workspace files is undone.
+A PASS needs a successful inspection; a repair that leaves the files worse is rolled back, and the last state that passed the checks is kept as the incumbent.
 If it finds problems, they go back to the worker to confirm and fix. It may use
 half of the remaining time, and is skipped when little is left.
 
@@ -129,6 +144,9 @@ Optional settings under `env:` in `submission.yaml`:
 | `CHECK_ROUNDS` | `1` | Reviews of the work by a fresh checker (`0`: none) |
 | `CHECK_MIN_SEC` | `900` | No review with less than this left of the task |
 | `IMAGE_MAX_SIDE` | `2000` | Longest side, in pixels, of an image sent to the model |
+| `CODE_CHECK_ROUNDS` | `2` | Times the code checks' faults go back to the model (`0`: none) |
+
+Every other switch is listed under Switches below; each defaults to on and `0` restores the earlier behaviour. Tests: `python3 tests/run_scenarios.py` (no model, key or network needed).
 
 ## Debugging on your host
 
@@ -152,7 +170,7 @@ Before the first model call `intake.py` writes a text copy of every document und
 
 ## Deliverable checks
 
-Before the work is accepted `checks.py` opens every file the task created or changed and reports unreadable or empty files, leftover placeholders, spreadsheet error values and out-of-date copies inside a zip. Faults go back to the model up to `CODE_CHECK_ROUNDS` times (default 2; 0 turns it off). Skipped for tasks with application (MCP) servers. No unit or CAD checks yet.
+Before the work is accepted `checks.py` opens every file the task created or changed and reports unreadable or empty files, leftover placeholders, spreadsheet error values and out-of-date copies inside a zip. Faults go back to the model up to `CODE_CHECK_ROUNDS` times (default 2; 0 turns it off). It also reads files by type (xlsx, docx, pdf, csv, zip, IFC, DXF, a register CSV); the limits are `CHECK_MAX_FILES`, `CHECK_MAX_MB` and `CHECK_MAX_MEMBERS` below. There are no unit checks.
 
 ## Code layout
 
@@ -172,7 +190,13 @@ concern, so the code reads `self` as before:
 | `stages/intake.py` | workspace scan, unread-document tracking |
 | `stages/ledger.py` | requirement ledger and its source check |
 | `stages/quality.py` | gates on the final answer (missing outputs, code checks) |
-| `stages/review.py` | the independent reviewer |
+| `stages/review.py` | the independent reviewer, repair rollback, incumbent |
+| `stages/snapshot.py` | workspace save and restore around a review |
+| `core/actions.py` | log of changing task-tool calls, tool error classes, text-call policy |
+| `core/telemetry.py` | turn log and structured events |
+| `core/errors.py` | endpoint error handling |
+
+## Switches
 
 Each stage has an environment switch for ablations (all default to on):
 `INTAKE=0`, `UNREAD_ROUNDS=0`, `LEDGER=0`, `ANNOUNCE_ROUNDS=0`, `OUTPUT_CHECK=0`, `OUTPUT_MUST_BE_NEW=0` (a same-named file elsewhere then counts even if it shipped with the task),
@@ -223,7 +247,7 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 `COMPACT_POINTER` (default on): an old tool result cut during compaction is first saved in the task container, and its stub names the file; it never says to run the tool again, since that would repeat a change. `0` is the old stub.
 `CLIP_MARK` (default on): a clipped result says how many of its characters are shown and where the whole is saved; an output the evaluator itself cut (bash, or the large-file line fallback) is marked incomplete, and a saved copy of it says it is incomplete too; a task tool's structured or resource payload reaches the output guard whole (up to 5M characters) instead of being sliced at 15k or 30k. `0` restores the old notes and slices.
 `READ_CLIPPED` (default on): a read the output guard clipped is not credited for the part hidden: a whole read counts only if at least half was shown, and a slice counts only the share shown, whatever its header says. `0` trusts the header.
-`UNCHECKED_UNKNOWN` (default on): files the code checks did not inspect (past the first 100, over 50 MB, or past a zip's first 200 members) are named as UNKNOWN in the log and given to the reviewer, and are not counted as faults. `0` puts them in the fault list.
+`UNCHECKED_UNKNOWN` (default on): files the code checks did not inspect (past `CHECK_MAX_FILES`, over `CHECK_MAX_MB`, or past a zip's first `CHECK_MAX_MEMBERS` members) are named as UNKNOWN in the log and given to the reviewer, and are not counted as faults. `0` puts them in the fault list.
 `DEDUP_SAFE` (default on): the intake scan treats two documents as copies only if their whole text matches, not just the first 400k characters. `COPY_QUOTA` (default 400000000): the characters of text copies written for all documents; past it each copy is cut. `DEDUP_SAFE=0` is the old hash.
 `NEXT_BUDGET` (default on): compaction and the room left for output are decided on the next request's size: the last measured count plus what was added since (tool results, notes), not the last count alone. `TURN_RESULT_CHARS` (default 120000): the tool results of one turn past this many characters are saved in the task container and shown as their first 4000 characters with the file name. `NEXT_BUDGET=0` restores the old trigger.
 `REVIEW_MCP` (default on): on a task with application tools, the reviewer connects to them itself and is offered only the read-only ones (a read-only hint, or a name that only reads), so it can read back recipients, fields, status and saved objects. A mutating tool is refused to it. `0`: the reviewer has no task tools.

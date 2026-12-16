@@ -1,51 +1,36 @@
 # Development status
 
-Last verified: 2026-12-09. Active development branch: `working`.
+Last updated: 2026-12-16. Active development branch: `working`.
 
 ## Repo and upstream
 
-- This repository is a standalone harness repo, based on Google's
-  `google-research/ple/sample_submissions/custom-openai` at PLE commit
-  `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2` (2026-11-23).
-- `taskbridge.py` and `requirements.txt` match that upstream sample. `serve.py`
-  retains the sample's WebSocket agent loop, streaming, MCP discovery, context
-  compaction, retries, and deadline handling, with local Qwen support and task
-  completion safeguards added here.
-- The competition-facing `main` config uses a Google-sponsored model;
-  `working` uses local Ollama Qwen and is for development only.
+- Standalone harness repo, based on Google's `google-research/ple` `custom-openai`
+  sample at PLE commit `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`. `taskbridge.py`
+  and `requirements.txt` match it; the rest is reworked (see `README.md`).
+- `submission.yaml` declares the placeholder `google-cloud/gpt-oss-120b`. The final
+  model is not chosen.
 
-## Verified setup
+## Models used in development
 
-- Docker Desktop: running; kit check built the 115 MiB server image.
-- Ollama: `qwen2.5-coder:14b` is available at `http://localhost:11434/v1`.
-- Ollama context: 8,192 tokens, one parallel request (confirmed with `ollama
-  ps` after restarting the Ollama service).
-- Harbor 0.20.0 is installed. Add uv's tool directory to PATH in the shell
-  before `eval/run.py`: `export PATH="$(uv tool dir --bin):$PATH"`.
-- `kit check` passes config, build, model response, WebSocket smoke test, and
-  MCP handshake. It correctly warns that Qwen is local-only, so this config is
-  not ready for competition submission.
+- Qwen3.6-35B over an SSH tunnel (free, slow, 32k context): `local/submission.qwen.yaml`.
+- gpt-oss-120b on AWS Bedrock: `local/submission.bedrock.yaml`. Paid runs go through
+  `spend.py` with a $50 ceiling. The Google key is not used.
+- `DOCKER_DEFAULT_PLATFORM=linux/amd64` is needed on this Mac. Only 5 task images are built.
 
-## Evaluation status
+## Verification
 
-Only `wind-diaphragm-shear` has been run; the committed `artifacts/` has one
-task at **0.000**, and the remaining 28 dev tasks are missing. Its manifest
-references an earlier harness commit, so it is stale for the current branch.
-Three runs scored **0.000**: `custom-openai-20261209-210842`
-(397 seconds), `custom-openai-20261209-212503` (155 seconds), and
-`custom-openai-20261209-213143` (328 seconds). The evaluator's runs and
-trajectories are under `ple/runs/` using those run IDs.
+- `python3 tests/run_scenarios.py` (406 scenarios), `tests/test_checks.py` and
+  `tests/test_intake.py` pass. They use a fake model and a fake task protocol.
+- Nothing has run on a real frontier model. No canary (a matched run on one) has
+  been approved, so there is no score or cost comparison with the original harness.
+- `artifacts/` was last regenerated on 2026-12-09 and is stale.
 
-The first trajectory showed Qwen copying template files without renaming them;
-the second showed it guessing template filenames. The third run verified the
-preflight: the harness read `task.md` and listed the actual files. Qwen then
-copied the templates, guessed nonexistent `scripts/generate_*.py` paths, and
-left the substantive calculations and required files unfinished while its
-final message claimed they were complete. The 8k context and preflight improved
-the setup and task discovery, but the Qwen run still produced no gradable
-engineering result. The current safeguards catch obvious placeholder and
-binary writes, incomplete final plans, and incorrect MCP tool-name outputs;
-none of these runs scored above zero.
+## Not done
+
+- A typed facts store extending the requirement ledger.
+- Claude cache breakpoints, compaction-threshold and effort tuning (need a real endpoint).
+- Release steps: choose the final `google-cloud/<id>`, regenerate `artifacts/`, remove
+  the planning notes, set the AWS budget alert.
 
 ## Competition deadline and deliverables
 
@@ -67,8 +52,8 @@ and scaling analysis.
 
 ## Before calling the entry submission-ready
 
-1. Replace or augment the local Qwen setup with a stronger tool-using model for
-   development. The current Qwen 14B has scored 0 on three single-task trials.
+1. Run a canary on a real frontier model (not yet approved). The old Qwen 14B setup
+   scored 0 on three single-task trials in December; the harness has changed a lot since.
 2. Re-run `wind-diaphragm-shear`; inspect the grade and trajectory, not just the
    harness check. Keep improving the harness until it creates substantive,
    valid deliverables.
