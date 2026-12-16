@@ -569,8 +569,14 @@ EXIT_CHECK = os.environ.get("EXIT_CHECK", "1") != "0"
 REVIEW_BASH_GUARD = os.environ.get("REVIEW_BASH_GUARD", "1") != "0"
 REVIEW_WRITES = re.compile(
     r"(?:^|[;&|\s(])(?:rm|mv|cp|rmdir|truncate|chmod|chown|ln|install|dd|patch|git\s+(?:checkout|reset|clean|apply))\b"
-    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)|\btee\b|>>?\s*(?!/dev/null|/tmp/|&)\S|\bpython3?\b.*\b(?:open\(|write|remove|unlink|rmtree|shutil)",
+    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)|\btee\b|>>?\s*(?!/dev/null|/tmp/|&)\S",
     re.I,
+)
+# a python call that changes a file: judged by the path literal that follows it (REVIEW_PY_WRITES=0: not at all)
+REVIEW_PY_WRITES = os.environ.get("REVIEW_PY_WRITES", "1") != "0"
+PY_WRITE_CALL = re.compile(
+    r"\bopen\(\s*([^,)]+)\s*,\s*['\"][wax][^'\"]*['\"]"
+    r"|\.(?:write_text|write_bytes|unlink|rmdir)\(|\b(?:shutil\.(?:rmtree|move|copy\w*|copytree)|os\.(?:remove|unlink|rmdir|rename|replace|makedirs))\(",
 )
 # mcp_find searches parameter names, descriptions, enums, the original name and
 # title, says how many tools match, pages, lists by server for an empty query, and

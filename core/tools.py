@@ -26,7 +26,7 @@ import shlex
 import taskbridge
 from typing import Any
 from config import MAX_DIRECT_MCP, MCP_CATALOG_CHARS
-from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_PY_WRITES, PY_WRITE_CALL, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
@@ -379,7 +379,7 @@ class Tools:
         if name == "bash" and REVIEW_BASH_GUARD:
           command = str(args.get("command", ""))
           stripped = self.without_tmp_writes(command)
-          if REVIEW_WRITES.search(command) and REVIEW_WRITES.search(stripped):
+          if (REVIEW_WRITES.search(command) and REVIEW_WRITES.search(stripped)) or self.python_writes_outside_tmp(command):
             return "error: the checker may not change files outside /tmp; copy what you need to /tmp first"
       handler = {
           "bash": self.bash,
@@ -438,6 +438,31 @@ class Tools:
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
     )
+
+  @staticmethod
+  def python_writes_outside_tmp(command: str) -> bool:
+    """Whether a python command opens a file for writing, or removes or moves one, outside /tmp.
+
+    Reading with open() is not a change. A call is judged by the first string literal after it:
+    one that does not start with /tmp/ is a change to the task's files; a path held in a
+    variable is let through (the files are put back after the review).
+    """
+    if not REVIEW_PY_WRITES or not re.search(r"\bpython[0-9.]*\b", command):
+      return False
+    for match in PY_WRITE_CALL.finditer(command):
+      if match.group(1):
+        literals = re.findall(r"['\"]([^'\"\n]+)['\"]", match.group(1))
+      else:
+        # a method call or os/shutil call: the path literal before it, or inside its brackets
+        before = command[max(0, match.start() - 160):match.start()]
+        inside = command[match.end():match.end() + 160].split(")")[0]
+        prior = re.findall(r"['\"]([^'\"\n]+)['\"]", before)[-1:]
+        literals = (prior if match.group(0).startswith(".") else re.findall(r"['\"]([^'\"\n]+)['\"]", inside)) or prior
+      # a copy, move or rename changes where it ends: its last path
+      target = literals[-1] if literals and re.search(r"copy|move|rename|replace", match.group(0)) else (literals[0] if literals else "")
+      if target and not target.startswith("/tmp/"):
+        return True
+    return False
 
   @staticmethod
   def without_tmp_writes(command: str) -> str:

@@ -39,21 +39,32 @@ class Intake:
     count = len(unread)
     stalled = count >= getattr(self, "last_unread_count", count + 1)
     self.last_unread_count = count
-    shown_images = []
+    shown_images, unviewed_images = [], []
     if INTAKE_IMAGES:
       for doc in [d for d in unread if intake.IMAGE_EXT.search(d["path"])][:3]:
         try:
           result = await self.view_image(doc["path"])
-          if not str(result).startswith("error"):
-            self.intake.opened.add(doc["path"])
-            shown_images.append(doc["path"])
+          failed = str(result).startswith("error")
         except (taskbridge.TaskError, ValueError, TypeError):
-          pass
+          failed = True
+        # a picture that cannot be shown is not asked for again and again: it is named once, as not viewed
+        self.intake.opened.add(doc["path"])
+        if failed:
+          unviewed_images.append(doc["path"])
+          self.vision_unknown_paths = list(dict.fromkeys(getattr(self, "vision_unknown_paths", []) + [doc["path"]]))
+        else:
+          shown_images.append(doc["path"])
       if shown_images:
         await self.session.log(f"unread documents: showed {len(shown_images)} image(s) itself")
         unread = self.intake.unread()
+    cannot = (
+        "These source images could not be viewed, so say in your summary that anything they show is unchecked, and do not state"
+        " their details as verified: " + ", ".join(unviewed_images) + ". "
+    ) if unviewed_images else ""
+    if not unread and not shown_images:
+      return cannot + "Every remaining source has been handled. Answer again with a summary that is complete in itself."
     if not unread:
-      return (
+      return cannot + (
           "These source images are shown next: " + ", ".join(shown_images)
           + ". Compare their dimensions, callouts and conditions with the deliverables,"
           " correct anything they change, then give a complete summary."
@@ -84,7 +95,7 @@ class Intake:
       excerpt = ((ranged[:limit] + "\n[Partial line-range excerpt; inspect the remainder.]")
                  if ranged else "Text could not be retrieved; inspect the original or its rendered pages.")
     await self.session.log(f"unread documents: {count}, round {self.unread_rounds}, stalled={stalled}, excerpt_chars={len(excerpt)}")
-    return (
+    return cannot + (
         ("The last source-reading round made no coverage progress. Resolve this source before another completion claim.\n" if stalled else "Check these remaining potentially relevant sources.\n")
         + "\n".join(f"- {d['path']}" for d in unread)
         + f"\n\nSource evidence from {doc['path']}:\n{excerpt}\n\n"

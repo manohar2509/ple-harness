@@ -1368,3 +1368,35 @@ has_image = any(image_parts_ for image_parts_ in [m for m in a.messages if isins
 check("images: the code showed the drawing to the model itself", has_image and any("showed 1 image" in l for l in s.logs), " | ".join(s.logs)[:600])
 check("images: it counts as opened", not any("assembly_drawing.png" in d["path"] for d in a.intake.unread()))
 setg("UNREAD_ROUNDS", _ur)
+
+# --- a picture that cannot be shown is named once as not viewed, not asked for again and again
+setg("UNREAD_ROUNDS", 6)
+s = Session("Check the spec against the drawing and then write `output/a.csv` with the result. Say what you found. Tell me the limit.")
+os.makedirs(os.path.join(s.workdir, "Geometry"))
+open(os.path.join(s.workdir, "Geometry", "assembly_drawing.png"), "wb").write(_b64.b64decode(_png64))
+open(os.path.join(s.workdir, "spec.txt"), "w").write("Check the spec: the drawing limit is 40 mm.\n")
+a, out = run(s, [call("read_file", path="spec.txt"), call("bash", command="mkdir -p output && echo 1 > output/a.csv && rm Geometry/assembly_drawing.png"), say("Done."), say("Finished without the drawing.")])
+check("images: one that cannot be shown stops the unread rounds", a.unread_rounds <= 1, str(a.unread_rounds) + " | " + " | ".join(s.logs)[-700:])
+check("images: it is kept as not viewed", any("assembly_drawing.png" in p for p in getattr(a, "vision_unknown_paths", [])), str(getattr(a, "vision_unknown_paths", None)))
+setg("UNREAD_ROUNDS", _ur)
+
+# --- the reviewer's python: reading and /tmp writes pass, changes to the task's files do not
+py = serve.Agent.python_writes_outside_tmp
+H = "python3 - <<'PY'\n%s\nPY"
+for body, blocked in [
+    ("d = open('/app/files/a.txt').read()", False),
+    ("with open('/tmp/r.json', 'w') as f:\n  f.write('x')", False),
+    ("with open('output/r.json', 'w') as f:\n  f.write('x')", True),
+    ("import os\nos.remove('output/a.docx')", True),
+    ("import os\nos.remove('/tmp/a')", False),
+    ("import shutil\nshutil.copy('/app/files/a', '/tmp/b')", False),
+    ("import shutil\nshutil.rmtree('output')", True),
+    ("from pathlib import Path\nPath('output/a').write_text('x')", True),
+]:
+  check(f"reviewer python: {body.splitlines()[-1][:40]} -> {'blocked' if blocked else 'allowed'}", py(H % body) == blocked)
+check("reviewer python: a plain shell command is not judged", py("ls output") is False)
+
+# --- the asks leave out the output-location boilerplate and do not split at colons
+asks = serve.instruction_asks("Tell me three things: the error; the limit and the time of each case.\nSave the memo as `output/m.docx`.\n\n## Where to put your answer\n\nSave the files that make up your answer under `output/` in this workspace.")
+check("instruction: no fragment at a colon, no boilerplate", asks == ["Tell me three things: the error; the limit and the time of each case.", "Save the memo as `output/m.docx`."], str(asks))
+

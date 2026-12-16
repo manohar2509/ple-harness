@@ -188,7 +188,9 @@ def instruction_asks(instruction: str, limit: int = 30) -> list[str]:
     The sentences, in order, each cut to 280 characters.
   """
   asks = []
-  for part in re.split(r"(?<=[.?!:;])\s+|\n+", instruction):
+  # the output-location boilerplate that follows the task is not an ask
+  instruction = re.split(r"\n#{1,6}\s*Where to put[^\n]*", instruction)[0]
+  for part in re.split(r"(?<=[.?!])\s+|\n+", instruction):
     part = " ".join(part.split())
     if len(part) > 25 and ASK_WORDS.search(part):
       asks.append(part[:280])
