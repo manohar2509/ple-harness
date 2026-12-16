@@ -421,6 +421,10 @@ LENGTH_PERSIST = EMPTY_GATES
 # the workspace is recorded (size, sha256) at the start, so a starter stub or a
 # file moved in with an old time is told from one the task wrote
 START_MANIFEST_ON = os.environ.get("START_MANIFEST", "1") != "0"
+# a tool call printed as text is run only when the reply is the call and at most
+# 120 other characters, and never for a task tool that is not read-only (0: any
+# JSON in the reply)
+TEXT_CALLS_STRICT = os.environ.get("TEXT_CALLS_STRICT", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

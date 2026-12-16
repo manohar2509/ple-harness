@@ -25,7 +25,7 @@ import random
 import re
 import time
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_SMOOTHING, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MIN_OUTPUT, MODEL, PROMPT_RE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
 
 
@@ -162,6 +162,25 @@ class Reply:
     return drop_thinking(message, unless=signed)
 
 
+def _strip_json(text: str, decoder: json.JSONDecoder) -> str:
+  """Returns `text` without its JSON objects."""
+  out, cursor = [], 0
+  while cursor < len(text):
+    start = text.find("{", cursor)
+    if start < 0:
+      break
+    try:
+      _, end = decoder.raw_decode(text, start)
+    except json.JSONDecodeError:
+      out.append(text[cursor:start + 1])
+      cursor = start + 1
+      continue
+    out.append(text[cursor:start])
+    cursor = end
+  out.append(text[cursor:])
+  return "".join(out)
+
+
 def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
   """Recovers JSON tool calls emitted as plain text by some local models.
 
@@ -193,6 +212,12 @@ def recover_text_tool_call(reply: Reply, allowed: set[str]) -> bool:
       cursor = start + 1
   if not recovered:
     return False
+  if TEXT_CALLS_STRICT:
+    # the reply must be the call and little else: a JSON example inside an
+    # explanation is not a request to run it
+    rest = re.sub(r"```\w*", "", _strip_json(text, decoder))
+    if len(rest.strip()) > 120:
+      return False
   for index, value in enumerate(recovered):
     reply.calls[index] = {
         "id": f"text-tool-call-{index}",
