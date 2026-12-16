@@ -78,6 +78,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.tool_calls_run = 0
     self.unchecked: list[str] = []  # what the code checks did not look at
     self.mcp_note = ""
+    self.incumbent: dict | None = None  # the last passing files and their answer
     self.tools_ok = 0  # the calls that did not fail
     self.tools_used = 0  # every tool call this agent made, a reviewer's too
     self.half_time_noted = False
@@ -352,6 +353,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
                 ),
             })
             continue
+        if visible(reply.text) and not reviewing and reply.finish != "length":
+          await self.consider_incumbent(text)
         if (
             visible(reply.text)
             and not reviewing

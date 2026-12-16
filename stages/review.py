@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip, named_outputs
 
 
@@ -161,10 +161,62 @@ class Review:
       except (taskbridge.TaskError, taskbridge.Cancelled):
         self.repairing = False  # out of time: leave the files as they are
     try:
+      text = await self.settle_incumbent(text)
       await self.final_verification()
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
     return text
+
+  async def consider_incumbent(self, answer: str) -> None:
+    """Keeps this state as the incumbent if the checks find nothing serious in it.
+
+    The incumbent is the latest state of the files that passed the code checks and
+    the output check, with the answer that went with it. A later state that brings
+    a new serious fault is not allowed to replace it (see `settle_incumbent`).
+    """
+    if not INCUMBENT or self.tool_calls_run == 0:
+      return
+    faults = await self.fault_list()
+    if faults is None or any(HARD_FAULT.search(f) for f in faults):
+      return
+    try:
+      saved = snapshot.parse(await self.session.exec(
+          snapshot.save_command(self.session.workdir, START_MARK, INCUMBENT_TAR, REVIEW_BACKUP_MB, INCUMBENT_TAR + ".list", INCUMBENT_TAR + ".json"), 300))
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      return
+    if saved.get("rc") == 0:
+      self.incumbent = {"answer": answer, "faults": faults}
+      await self.session.log(f"incumbent: saved {saved.get('saved')} files, {len(faults)} minor fault(s)")
+
+  async def settle_incumbent(self, answer: str) -> str:
+    """Puts the incumbent back if the final state is worse than it.
+
+    Worse means a serious fault the incumbent did not have, including an output
+    that was there and is not now.
+
+    Returns:
+      `answer`, or the incumbent's answer if its files were put back.
+    """
+    if not INCUMBENT or self.incumbent is None:
+      return answer
+    now = await self.fault_list()
+    if now is None:
+      return answer
+    before = set(self.incumbent["faults"])
+    new = [f for f in now if f not in before and HARD_FAULT.search(f)]
+    if not new:
+      return answer
+    await self.session.log(f"incumbent: the final state has new serious fault(s): {'; '.join(new[:3])[:300]}; the earlier passing files are put back")
+    try:
+      back = snapshot.parse(await self.session.exec(
+          snapshot.restore_command(self.session.workdir, INCUMBENT_TAR, INCUMBENT_TAR + ".list", INCUMBENT_TAR + ".json"), self.gate_timeout(300)))
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      return answer
+    if back.get("rc") != 0:
+      await self.session.log(f"incumbent: restoring failed ({back.get('error', '')[:200]})")
+      return answer
+    self.session.final_message = self.incumbent["answer"]
+    return self.incumbent["answer"]
 
   async def put_back(self) -> None:
     """Restores the workspace to what `review` saved, and logs any damage."""

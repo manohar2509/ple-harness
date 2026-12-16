@@ -61,6 +61,7 @@ setg("CHECK_ROUNDS", 0)
 if os.environ.get("PROFILE") != "production":
   setg("LEDGER_REQUIRED", False)
   setg("REVIEW_BASH_GUARD", False)
+  setg("INCUMBENT", False)
 
 class Session:
   mcp_servers = []

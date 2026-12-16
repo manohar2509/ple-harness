@@ -95,16 +95,18 @@ print(json.dumps({"removed": removed, "rc": rc, "error": err, "damaged": damaged
 '''
 
 
-def save_command(workdir: str, mark: str, tar: str, backup_mb: int) -> str:
+def save_command(workdir: str, mark: str, tar: str, backup_mb: int,
+                 listing: str = LISTING, manifest: str = MANIFEST) -> str:
   """Returns the command that saves the workspace before a review."""
   args = " ".join(shlex.quote(a) for a in [
-      workdir, mark, tar, LISTING, MANIFEST, str(backup_mb * 1_000_000)])
+      workdir, mark, tar, listing, manifest, str(backup_mb * 1_000_000)])
   return f"python3 - {args} <<'PLE_SAVE'\n{SAVE}\nPLE_SAVE"
 
 
-def restore_command(workdir: str, tar: str) -> str:
+def restore_command(workdir: str, tar: str,
+                    listing: str = LISTING, manifest: str = MANIFEST) -> str:
   """Returns the command that puts the workspace back after a review."""
-  args = " ".join(shlex.quote(a) for a in [workdir, tar, LISTING, MANIFEST])
+  args = " ".join(shlex.quote(a) for a in [workdir, tar, listing, manifest])
   return f"python3 - {args} <<'PLE_RESTORE'\n{RESTORE}\nPLE_RESTORE"
 
 

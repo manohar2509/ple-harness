@@ -1117,3 +1117,28 @@ check("NEXT_BUDGET=0: the last count only", a.next_tokens() >= 80000 and a.room(
 setg("NEXT_BUDGET", True)
 sh = asyncio.run(a.stub("w" * 20000, 4000))
 check("a turn's late result is shown short with the file that holds it", len(sh) < 4700 and "ple_out" in sh, sh[-140:])
+
+# --- design: the incumbent
+# a review sends the worker back; its repair is the later state. REPAIR_GUARD is off so
+# the incumbent alone decides.
+setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); setg("INCUMBENT", True); setg("REPAIR_GUARD", False); setg("REPAIR_RECHECK", False)
+def inc_task(): return Session("Write `output/a.csv`.")
+good = call("bash", command="mkdir -p output && sleep 1; echo 1,2 > output/a.csv")
+fix = say("the numbers need a second look. VERDICT: FIX")
+s = inc_task()
+a, out = run(s, [good, say("Version one done."), fix, call("bash", command="echo -n > output/a.csv"), say("Version two done.")])
+check("incumbent: a final state with a new serious fault gets the passing files back", open(os.path.join(s.workdir, "output", "a.csv")).read() == "1,2\n" and out == "Version one done." and s.final_message == "Version one done.", f"{out!r} " + " | ".join(l for l in s.logs if "incumbent" in l)[:300])
+s = inc_task()
+a, out = run(s, [good, say("Version one done."), fix, call("bash", command="echo 3,4 > output/a.csv"), say("Version two done.")])
+check("incumbent: a final state that is also clean is kept", open(os.path.join(s.workdir, "output", "a.csv")).read() == "3,4\n" and out == "Version two done.", repr(out))
+setg("INCUMBENT", False)
+s = inc_task()
+a, out = run(s, [good, say("Version one done."), fix, call("bash", command="echo -n > output/a.csv"), say("Version two done.")])
+check("INCUMBENT=0: the later state stays", out == "Version two done." and open(os.path.join(s.workdir, "output", "a.csv")).read() == "", repr(out))
+setg("INCUMBENT", True)
+# a worker that never had a passing state has nothing to go back to
+setg("CHECK_ROUNDS", 0)
+s = inc_task()
+a, out = run(s, [call("bash", command="mkdir -p output && sleep 1; echo -n > output/a.csv"), say("Only a bad version.")])
+check("incumbent: with no passing state nothing is put back", out == "Only a bad version." and not any("put back" in l and "incumbent" in l for l in s.logs))
+setg("REPAIR_GUARD", True); setg("REPAIR_RECHECK", True); setg("INCUMBENT", False)

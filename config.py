@@ -613,6 +613,10 @@ TURN_RESULT_CHARS = int(os.environ.get("TURN_RESULT_CHARS", "120000"))
 # the reviewer gets the task's read-only tools (read-only hint, or a name that
 # only reads) to read back what the worker did (0: no task tools for it)
 REVIEW_MCP = os.environ.get("REVIEW_MCP", "1") != "0"
+# the last state of the files that passed the checks is kept, and put back if the
+# final state brings a new serious fault the kept one did not have (0: off)
+INCUMBENT = os.environ.get("INCUMBENT", "1") != "0"
+INCUMBENT_TAR = "/tmp/ple_work/incumbent.tar"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
