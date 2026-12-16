@@ -490,6 +490,9 @@ UNREAD_CYCLE = os.environ.get("UNREAD_CYCLE", "1") != "0"
 # evaluator and the log: cache reads and writes given outside the prompt count are
 # added to it (0: the prompt count as sent)
 USAGE_UNIFIED = os.environ.get("USAGE_UNIFIED", "1") != "0"
+# the code checks audit a delivered register CSV: each row's document must be a
+# real, current file in the workspace that holds its clause and value
+REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

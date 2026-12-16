@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
+from config import REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
 from core.util import named_outputs
 
 
@@ -66,7 +66,8 @@ class Quality:
     try:
       await self.session.exec(
           checks.command(
-              self.session.workdir, START_MARK, self.session.instruction
+              self.session.workdir, START_MARK, self.session.instruction,
+              REGISTER_AUDIT,
           ), self.gate_timeout(300)
       )
       faults = checks.parse(await self.session.read_file(checks.REPORT_PATH))

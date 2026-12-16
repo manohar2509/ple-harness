@@ -52,6 +52,7 @@ def manifest_command(workdir: str) -> str:
 SCRIPT = r'''
 import csv, hashlib, io, json, os, re, sys, zipfile
 
+REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
 root, mark, manifest_path, named = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 since = os.path.getmtime(mark)
 try:
@@ -211,6 +212,94 @@ def check_safely(path, data, name=""):
     except Exception as exc:
         report(path, (os.path.basename(name) + " inside it: " if name else "") + f"could not be inspected: {str(exc)[:100]}")
 
+TEXT_COPIES = "/tmp/ple_work/text"
+OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
+OLD_HEAD = re.compile(r"\b(?:superseded|cancell?ed|withdrawn|obsolete|void)\b", re.I)
+_by_name, _texts = None, {}
+
+def workspace_files():
+    global _by_name
+    if _by_name is None:
+        _by_name = {}
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv"}]
+            for f in files:
+                _by_name.setdefault(f.lower(), []).append(os.path.join(folder, f))
+    return _by_name
+
+def doc_text(path):
+    if path not in _texts:
+        copy = os.path.join(TEXT_COPIES, os.path.relpath(path, root) + ".txt")
+        try:
+            _texts[path] = open(copy, encoding="utf-8", errors="replace").read()
+        except OSError:
+            _texts[path] = None
+    return _texts[path]
+
+def whole_number(n, text):
+    return bool(re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text))
+
+def audit_register(path, text, label):
+    """A delivered register: each row's document must be a real, current file that holds its clause and value."""
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error:
+        return
+    if len(rows) < 2:
+        return
+    head = [h.strip().lower() for h in rows[0]]
+    def col(*names):
+        for n in names:
+            for i, h in enumerate(head):
+                if h == n or h.startswith(n):
+                    return i
+        return None
+    d, c, v = col("document", "source", "doc"), col("clause", "section"), col("value")
+    if d is None:
+        return
+    found, per = [], {"old": 0, "missing": 0, "clause": 0, "value": 0, "many": 0, "wide": 0}
+    for n, row in enumerate(rows[1:], 2):
+        cell = row[d].strip() if d < len(row) else ""
+        names = re.findall(r"[\w][\w .()/-]*\.(?:pdf|docx?|xlsx?|pptx?|txt|md|csv|json|eml|ifc|dxf)\b", cell, re.I)
+        names = [x.strip() for x in names]
+        if len(names) > 1:
+            per["many"] += 1
+            found.append(f"row {n}: {len(names)} documents in one cell")
+        if not names:
+            continue
+        hits = workspace_files().get(os.path.basename(names[0]).lower())
+        if not hits:
+            per["missing"] += 1
+            found.append(f"row {n}: '{names[0][:50]}' is not a file in the workspace")
+            continue
+        doc = hits[0]
+        text_ = doc_text(doc)
+        if OLD_PATH.search(os.path.relpath(doc, root)) or (text_ and OLD_HEAD.search(text_[:1500])):
+            per["old"] += 1
+            found.append(f"row {n}: cites '{os.path.basename(doc)}', which looks superseded or archived")
+            continue
+        if not text_:
+            continue
+        low = re.sub(r"\s+", " ", text_.lower())
+        clause = re.sub(r"\s+", " ", (row[c] if c is not None and c < len(row) else "").strip().lower())
+        if clause:
+            nums = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
+            if len(re.findall(r"[;,]", clause)) >= 3:
+                per["wide"] += 1
+            if clause not in low and not (nums and all(whole_number(x, low) for x in nums)):
+                per["clause"] += 1
+                found.append(f"row {n}: clause '{clause[:40]}' is not in {os.path.basename(doc)}")
+                continue
+        val = row[v] if v is not None and v < len(row) else ""
+        miss = [x for x in re.findall(r"\d+(?:\.\d+)?", val.replace(",", "")) if not whole_number(x, low)]
+        if miss:
+            per["value"] += 1
+            found.append(f"row {n}: value {', '.join(miss[:3])} is not in {os.path.basename(doc)}")
+    if found:
+        counts = ", ".join(f"{k} {n}" for k, n in per.items() if n)
+        report(path, label + f"register audit of {len(rows) - 1} rows ({counts}): " + "; ".join(found[:8])
+               + ("; ..." if len(found) > 8 else ""))
+
 def check(path, data, name=""):
     ext = os.path.splitext(name or path)[1].lower()
     label = f"{os.path.basename(name)} inside it: " if name else ""
@@ -260,6 +349,8 @@ def check(path, data, name=""):
         check_text(label, path, text)
         if ext == ".csv":
             check_csv(path, text, label)
+            if REGISTER_AUDIT and "register" in os.path.basename(name or path).lower():
+                audit_register(path, text, label)
 
 changed = []
 for folder, dirs, files in os.walk(root):
@@ -331,13 +422,16 @@ def named_files(instruction: str) -> list[str]:
   return sorted(set(NAMED.findall(instruction)))[:30]
 
 
-def command(workdir: str, mark: str, instruction: str = "") -> str:
+def command(
+    workdir: str, mark: str, instruction: str = "", audit: bool = True
+) -> str:
   """Returns the shell command that runs the checks in the task container."""
   args = " ".join(
       shlex.quote(a)
       for a in [workdir, mark, START_MANIFEST, *named_files(instruction)]
   )
-  return f"python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
+  env = "" if audit else "REGISTER_AUDIT=0 "
+  return f"{env}python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
 
 
 def parse(data: bytes) -> list[str]:
