@@ -6,8 +6,15 @@ placeholders, spreadsheet error values and out-of-date copies inside a zip.
 """
 
 import json
+import os
 import re
 import shlex
+
+# what one run of the code checks looks at: files, the size of a file, the members of a
+# zip; the rest is reported UNKNOWN
+CHECK_MAX_FILES = int(os.environ.get("CHECK_MAX_FILES", "400"))
+CHECK_MAX_MB = int(os.environ.get("CHECK_MAX_MB", "200"))
+CHECK_MAX_MEMBERS = int(os.environ.get("CHECK_MAX_MEMBERS", "1000"))
 
 REPORT_PATH = "/tmp/ple_work/checks.json"
 NO_FILES = "no file was created or changed in the workspace"
@@ -53,6 +60,10 @@ SCRIPT = r'''
 import csv, hashlib, io, json, os, re, sys, zipfile
 
 REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
+# what one run looks at; the rest is reported UNKNOWN (set by command())
+MAX_FILES = int(os.environ.get("CHECK_MAX_FILES", "100"))
+MAX_BYTES = int(os.environ.get("CHECK_MAX_MB", "50")) * 1_000_000
+MAX_MEMBERS = int(os.environ.get("CHECK_MAX_MEMBERS", "200"))
 root, mark, manifest_path, named = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 since = os.path.getmtime(mark)
 try:
@@ -381,11 +392,11 @@ for path in changed:
 named_first = lambda p: (0 if any(p.endswith("/" + n) or os.path.basename(p) == os.path.basename(n) for n in named) else 1, p)
 ordered = sorted(changed + [p for p in untouched if os.path.getsize(p)], key=named_first)
 unknown = []
-if len(ordered) > 100:
-    unknown.append("UNKNOWN: %d files were not inspected (only the first 100 are): %s" % (len(ordered) - 100, ", ".join(os.path.relpath(p, root) for p in ordered[100:104])))
-for path in ordered[:100]:
-    if os.path.getsize(path) > 50_000_000:
-        unknown.append("UNKNOWN: %s is over 50 MB and was not inspected" % os.path.relpath(path, root))
+if len(ordered) > MAX_FILES:
+    unknown.append("UNKNOWN: %d files were not inspected (only the first %d are): %s" % (len(ordered) - MAX_FILES, MAX_FILES, ", ".join(os.path.relpath(p, root) for p in ordered[MAX_FILES:MAX_FILES + 4])))
+for path in ordered[:MAX_FILES]:
+    if os.path.getsize(path) > MAX_BYTES:
+        unknown.append("UNKNOWN: %s is over %d MB and was not inspected" % (os.path.relpath(path, root), MAX_BYTES // 1_000_000))
         continue
     with open(path, "rb") as f:
         data = f.read()
@@ -395,9 +406,9 @@ for path in ordered[:100]:
     try:
         z = zipfile.ZipFile(io.BytesIO(data))
         everyone = [i for i in z.infolist() if not i.is_dir()]
-        members = everyone[:200]
-        if len(everyone) > 200:
-            unknown.append("UNKNOWN: %s has %d files and only the first 200 were inspected" % (os.path.relpath(path, root), len(everyone)))
+        members = everyone[:MAX_MEMBERS]
+        if len(everyone) > MAX_MEMBERS:
+            unknown.append("UNKNOWN: %s has %d files and only the first %d were inspected" % (os.path.relpath(path, root), len(everyone), MAX_MEMBERS))
         for info in members:
             try:
                 inside = z.read(info)
@@ -438,7 +449,9 @@ def command(
       shlex.quote(a)
       for a in [workdir, mark, START_MANIFEST, *named_files(instruction)]
   )
-  env = "" if audit else "REGISTER_AUDIT=0 "
+  env = ("" if audit else "REGISTER_AUDIT=0 ") + (
+      f"CHECK_MAX_FILES={CHECK_MAX_FILES} CHECK_MAX_MB={CHECK_MAX_MB} CHECK_MAX_MEMBERS={CHECK_MAX_MEMBERS} "
+  )
   return f"{env}python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
 
 

@@ -22,8 +22,10 @@ check("prose with error words and cached formulas are clean", run(d) == [], str(
 d = tempfile.mkdtemp(); os.makedirs(d + "/output"); open(d + "/start", "w").close(); time.sleep(1.1)
 for i in range(120): open(d + f"/f{i:03d}.txt", "w").write("ok")
 open(d + "/output/zzz.txt", "w").write("TODO later")
+checks.CHECK_MAX_FILES = 100  # the default is 400; a smaller cap needs fewer files to show the order
 r = run(d, "Write `output/zzz.txt`.")
 check("named files are checked first, ahead of the 100-file cap", any("zzz.txt" in x and "placeholder" in x for x in r), str(r)[:100])
 r2 = run(d, "")
-check("without naming it, the 100th-file cap leaves it out", not any("zzz.txt" in x for x in r2))
+check("without naming it, the file cap leaves it out", not any("zzz.txt" in x and "placeholder" in x for x in r2))
+check("and says it did not look", any(x.startswith("UNKNOWN: ") and "not inspected" in x for x in r2), str(r2)[-160:])
 print(f"{sum(res)}/{len(res)}")

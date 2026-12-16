@@ -1089,10 +1089,11 @@ os.makedirs(d + "/output")
 for i in range(105): open(d + f"/output/f{i:03d}.txt", "w").write("hello world\n")
 with _zf.ZipFile(d + "/output/big.zip", "w") as z:
   for i in range(210): z.writestr(f"m{i}.txt", "fine text\n")
+_ck.CHECK_MAX_FILES, _ck.CHECK_MAX_MEMBERS = 100, 200
 subprocess.run(_ck.command(d, st, ""), shell=True)
 rep = _ck.parse(open(_ck.REPORT_PATH, "rb").read())
 unk = [r for r in rep if r.startswith("UNKNOWN: ")]
-check("unchecked: files past the first 100 are reported UNKNOWN", any("were not inspected (only the first 100" in u for u in unk), str(unk)[:300])
+check("unchecked: files past the cap are reported UNKNOWN", any("were not inspected (only the first 100" in u for u in unk), str(unk)[:300])
 check("unchecked: zip members past 200 are reported UNKNOWN", any("only the first 200 were inspected" in u for u in unk), str(unk)[:300])
 s = Session("Write `output/f000.txt`."); a = serve.Agent(s); a.tool_calls_run = 1
 for i in range(105): open(os.path.join(s.workdir, f"o{i:03d}.txt"), "w").write("hello\n")
@@ -1103,6 +1104,8 @@ setg("UNCHECKED_UNKNOWN", False)
 faults = asyncio.run(a.code_faults())
 check("UNCHECKED_UNKNOWN=0: they stay in the fault list", any(f.startswith("UNKNOWN") for f in faults))
 setg("UNCHECKED_UNKNOWN", True)
+_ck.CHECK_MAX_FILES, _ck.CHECK_MAX_MEMBERS = 400, 1000
+check("check caps: the default cap looks at 400 files and 1000 zip members", _ck.CHECK_MAX_FILES == 400 and _ck.CHECK_MAX_MEMBERS == 1000)
 
 # --- small group G: the next request is sized with what was added since the last count
 a = serve.Agent(Session()); a.context_window = 131072; a.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
