@@ -22,7 +22,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED
+from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED
 from core.util import named_outputs
 
 
@@ -140,7 +140,9 @@ class Intake:
           ), 300
       )
       data = await self.session.read_file(intake.INDEX_PATH)
-      self.intake = intake.Intake(data.decode("utf-8", "replace"))
+      self.intake = intake.Intake(data.decode("utf-8", "replace"), KEY_DOCS)
+      if INTAKE_IMAGES:
+        self.intake.add_images(self.session.instruction)
       self.intake.root = self.session.workdir
     except (taskbridge.TaskError, ValueError, KeyError, IndexError) as exc:
       await self.session.log(f"workspace scan skipped: {str(exc)[:300]}")

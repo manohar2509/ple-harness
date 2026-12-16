@@ -397,7 +397,7 @@ INTAKE = os.environ.get("INTAKE", "1") != "0"
 CODE_CHECK_ROUNDS = int(os.environ.get("CODE_CHECK_ROUNDS", "2"))
 # how often an answer is held back while documents that mention the task's terms
 # are unopened; each time the next one is put in front of the model
-UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "3"))
+UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "6"))
 # reasoning effort for the closing summary and the compaction notes, which need
 # little thinking ("": the worker's own effort). Only changes an effort the
 # worker sends.
@@ -676,6 +676,10 @@ ASK_WORDS = re.compile(
     r"\b(?:need|needs|tell|state|give|include|settle|report|list|confirm|show|explain|say|provide|identify|decide|"
     r"whether|what|which|how|must|should|has to|have to|required?|want|wants|compute|calculate|compare|record|name|"
     r"cite|flag|note|disposition|attach|write|save|produce|draft|prepare)\b", re.I)
+# how many ranked documents the unread-documents gate tracks (it was 8), and whether the
+# image files a task asks about (a drawing, a figure, a sheet) are among them (0: not)
+KEY_DOCS = int(os.environ.get("KEY_DOCS", "12"))
+INTAKE_IMAGES = os.environ.get("INTAKE_IMAGES", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

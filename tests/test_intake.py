@@ -67,3 +67,14 @@ idx = scan3(True, 100_000)
 sizes = [os.path.getsize(f"{intake.TEXT_DIR}/{d['path']}.txt") for d in idx["docs"]]
 check("the copies stop at the quota", sum(sizes) < 100_000 + 25_000 + 400, str(sizes))
 print(f"{sum(res)}/{len(res)}")
+
+# --- images a task asks about are documents to open
+import intake as _in
+out = json.dumps({"docs": [{"path": "a.txt", "copies": [], "chars": 10, "cut": False, "score": 3.0, "hits": ["x"], "passage": "p", "title": "t"}],
+                  "other": ["Geometry/section.png", "output/mine.png", "data.bin"], "scanned": []})
+it = _in.Intake(out); it.add_images("Check it against the dimensioned assembly drawing.")
+check("an image the task asks about is a key document to open", "Geometry/section.png" in [d["path"] for d in it.unread()] and "output/mine.png" not in [d["path"] for d in it.docs], str([d["path"] for d in it.unread()]))
+it.root = "/w"; it.saw('{"path": "Geometry/section.png"}', "view_image", "image shown", True)
+check("viewing it counts as opened", "Geometry/section.png" not in [d["path"] for d in it.unread()])
+it = _in.Intake(out); it.add_images("Write the memo.")
+check("a task that speaks of no picture adds none", [d["path"] for d in it.unread()] == ["a.txt"])

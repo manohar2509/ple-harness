@@ -327,11 +327,33 @@ READ_CLIPPED = os.environ.get("READ_CLIPPED", "1") != "0"
 DEDUP_SAFE = os.environ.get("DEDUP_SAFE", "1") != "0"
 COPY_QUOTA = int(os.environ.get("COPY_QUOTA", "400000000"))  # characters of text copies, all documents
 RECEIPTS = os.environ.get("READ_RECEIPTS", "1") != "0"
+IMAGE_EXT = re.compile(r"\.(?:png|jpe?g|gif|bmp|tiff?|webp)$", re.I)
+IMAGE_ASKS = re.compile(
+    r"\b(?:drawings?|figures?|photos?|photographs?|pictures?|images?|sheets?|plans?|diagrams?|schematics?|screenshots?|"
+    r"elevations?|sections?|renders?|charts?|plots?|scans?|dimensioned)\b", re.I)
 CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
 
 
 class Intake:
   """What the scan found, and which of those documents the model has opened."""
+
+  def add_images(self, instruction: str, limit: int = 6) -> None:
+    """Makes the image files a task asks about count as documents to open.
+
+    A task that speaks of a drawing, a figure, a photo or a sheet is about the
+    pictures in the workspace, which have no text for the scan to rank. Each one is
+    added to the key documents, so the model is sent back until it has looked.
+    """
+    if not IMAGE_ASKS.search(instruction):
+      return
+    images = [p for p in self.other if IMAGE_EXT.search(p) and not p.startswith(("output/", "submission/"))][:limit]
+    for p in images:
+      self.docs.append({
+          "path": p, "copies": [], "chars": 0, "cut": False, "score": 50.0, "hits": ["image"],
+          "passage": "(an image with no text: open it with view_image)", "title": "image",
+      })
+      self.key.append(self.docs[-1])
+    self.other = [p for p in self.other if p not in images]
 
   def __init__(self, output: str, key_docs: int = 8):
     data = json.loads(output.strip().splitlines()[-1])
