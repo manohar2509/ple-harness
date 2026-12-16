@@ -597,6 +597,11 @@ UNKNOWN_STAGE_ON = os.environ.get("UNKNOWN_STAGE", "1") != "0"
 # a tool result cut during compaction is first saved, and its stub says where (0:
 # the old stub, which says to run the tool again)
 COMPACT_POINTER = os.environ.get("COMPACT_POINTER", "1") != "0"
+# every clipped result says how much is shown, the evaluator's own cut is marked
+# incomplete, and a task tool's structured or resource payload reaches the output
+# guard whole to be saved (0: the old notes, and the 15k and 30k slices)
+CLIP_MARK = os.environ.get("CLIP_MARK", "1") != "0"
+INCOMPLETE = "[incomplete output"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

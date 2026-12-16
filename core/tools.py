@@ -24,7 +24,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+from config import CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.util import clip, encode_image, parse_region, unique_name
@@ -183,6 +183,15 @@ class MCPServer(taskbridge.MCPClient):
     await self.initialize()
     self.tools = await self.list_tools()
 
+  @staticmethod
+  def whole(text: str, what: str) -> str:
+    """Returns `text` whole, so the output guard saves all of it, up to 5M characters."""
+    if not CLIP_MARK:
+      return text[:TOOL_RESULT_CHARS]
+    if len(text) > 5_000_000:
+      return text[:5_000_000] + f"\n[{what} cut at 5000000 of {len(text)} characters]"
+    return text
+
   async def call(self, name: str, arguments: dict[str, Any]) -> str:
     """Calls tool `name` on the MCP server and formats the result as text.
 
@@ -204,9 +213,9 @@ class MCPServer(taskbridge.MCPClient):
       if kind == "text":
         parts.append(str(item.get("text", "")))
       elif kind == "resource":
-        parts.append(json.dumps(item.get("resource"))[:TOOL_RESULT_CHARS])
+        parts.append(self.whole(json.dumps(item.get("resource")), "resource"))
       elif kind == "resource_link":  # its uri, name and mimeType
-        parts.append(json.dumps(item)[:TOOL_RESULT_CHARS])
+        parts.append(self.whole(json.dumps(item), "resource link"))
       elif MCP_EVIDENCE and kind == "image" and isinstance(item.get("data"), str):
         size = len(item["data"]) * 3 // 4
         if size <= MAX_VIEW_BYTES:
@@ -225,7 +234,7 @@ class MCPServer(taskbridge.MCPClient):
         parts.append(shown)
       elif MCP_EVIDENCE and shown not in "\n".join(parts):
         # a text message beside a returned id or object: both are kept
-        parts.append("[structured result] " + shown[: TOOL_RESULT_CHARS // 2])
+        parts.append("[structured result] " + self.whole(shown, "structured result"))
     text = "\n".join(parts) or "(no content)"
     return f"error: {text}" if result.get("isError") else text
 
@@ -356,9 +365,13 @@ class Tools:
         if result.get("timed_out")
         else ""
     )
+    cut = (
+        f"\n{INCOMPLETE}: the evaluator cut the output; the rest was never received. Narrow the command (grep, head, sed -n) to see it]"
+        if CLIP_MARK and result.get("truncated") else ""
+    )
     return (
         "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
+        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}{cut}"
     )
 
   async def text_copy(self, path: str) -> str:
@@ -401,7 +414,11 @@ class Tools:
         out = await self.session.exec(
             f"sed -n '{first},{last}p' {shlex.quote(self.path(path))}", 60
         )
-        return out.get("output", "") or "(no such lines)"
+        cut = (
+            f"\n{INCOMPLETE}: the evaluator cut these lines; ask for a smaller range]"
+            if CLIP_MARK and out.get("truncated") else ""
+        )
+        return (out.get("output", "") or "(no such lines)") + cut
       copy = await self.text_copy(path) if READ_HINTS else ""
       if copy:
         raise taskbridge.TaskError(f"{exc}; the scan has its text at {copy}") from exc

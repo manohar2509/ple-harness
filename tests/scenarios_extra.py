@@ -1042,3 +1042,25 @@ check("stub: a result the guard saved keeps its path", re.search(r"full output s
 setg("COMPACT_POINTER", False)
 check("COMPACT_POINTER=0: the old stub", "run the tool again if needed" in asyncio.run(a.stub("z" * 900)))
 setg("COMPACT_POINTER", True)
+
+# --- small group C: clip markers, whole MCP payloads, the evaluator's own cut
+s = Session(); a = serve.Agent(s)
+g = asyncio.run(a.guard("q" * 90000))
+check("clip: the note says how much is shown and where the whole is", re.search(r"\[clipped: \d+ of 90000 characters shown; full output saved to /tmp/ple_out/\d+\.txt", g) is not None, g[-200:])
+big = {"content": [{"type": "resource", "resource": {"text": "R" * 80000}}], "structuredContent": {"rows": ["S" * 70000]}}
+o = rs(big); txt = asyncio.run(o.call("get", {}))
+check("clip: a resource body reaches the guard whole", len(txt) > 150000, str(len(txt)))
+a2 = serve.Agent(s); g2 = asyncio.run(a2.guard(txt)); pth = re.search(r"saved to (\S+?);", g2).group(1)
+check("clip: the saved copy holds all of the MCP payload", len(open(pth).read()) == len(txt))
+class TruncExec(Session):
+  async def exec(self, command, timeout_sec=120):
+    if "bigcmd" in command: return {"ok": True, "exit_code": 0, "output": "a" * 50, "timed_out": False, "truncated": True}
+    return await super().exec(command, timeout_sec)
+a3 = serve.Agent(TruncExec()); r = asyncio.run(a3.bash("echo bigcmd"))
+check("clip: the evaluator's own cut is marked incomplete", "[incomplete output" in r, r[-160:])
+g3 = asyncio.run(a3.guard(r + "z" * 90000))
+check("clip: a guard copy of an incomplete output says so", "incomplete too" in g3, g3[-200:])
+setg("CLIP_MARK", False)
+o = rs(big); txt = asyncio.run(o.call("get", {}))
+check("CLIP_MARK=0: the old slices", len(txt) < 80000)
+setg("CLIP_MARK", True)

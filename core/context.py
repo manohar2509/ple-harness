@@ -21,7 +21,7 @@ import json
 import re
 import openai
 import taskbridge
-from config import COMPACT_POINTER, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
+from config import CLIP_MARK, COMPACT_POINTER, INCOMPLETE, COUNT_SCHEMAS, NOTES_CHARS, NOTES_HEAD, NOTES_KEEP, NOTES_PATH, PIN_SHARE, SIDE_EFFORT, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD, IMAGE_TOKENS, KEEP_IMAGES, KEEP_RECENT_RESULTS,  MIN_OUTPUT, OUTPUT_DIR, SUMMARY_PROMPT, TOOL_RESULT_CHARS, UNREAD_KEEP
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.tools import VIEW_TOOL
 from core.util import clip, image_parts, visible
@@ -47,10 +47,16 @@ class Context:
       await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
       await self.session.write_file(path, text.encode("utf-8", "replace"))
     except taskbridge.TaskError:
-      return clip(text)
+      return clip(text) + (
+          f"\n[clipped: the middle of {len(text)} characters is not shown and could not be saved]"
+          if CLIP_MARK else ""
+      )
+    cut = INCOMPLETE in text
+    shown = f"[clipped: {len(clip(text))} of {len(text)} characters shown; " if CLIP_MARK else "["
     return (
-        f"{clip(text)}\n[full output saved to {path}; search it with grep or"
-        " sed -n instead of running the command again]"
+        f"{clip(text)}\n{shown}full output saved to {path}"
+        + ("; the evaluator cut it first, so this copy is incomplete too" if cut and CLIP_MARK else "")
+        + "; search it with grep or sed -n instead of running the command again]"
     )
 
   async def stub(self, text: str) -> str:
@@ -65,7 +71,7 @@ class Context:
           text[:400]
           + "\n[... removed to save context; run the tool again if needed ...]"
       )
-    match = re.search(r"\[full output saved to (\S+?);", text)
+    match = re.search(r"full output saved to (\S+?)[;\s]", text)
     path = match.group(1) if match else None
     if not path:
       self.saved_outputs += 1
