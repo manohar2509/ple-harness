@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import CLAIM_ROUNDS, EARLY_ROUNDS, EARLY_SHARE, EMPTY_PERSIST, EMPTY_TIME_SHARE, INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
@@ -93,6 +93,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.code_check_rounds = 0
     self.instruction_rounds = 0
     self.claim_rounds = 0
+    self.early_rounds = 0
+    self.time_total: float | None = None  # seconds left when the loop began
     self.outputs_checked = False
     self.actions: dict[str, dict[str, Any]] = {}  # MCP calls by their key
     self.calls_made = 0  # model calls logged so far
@@ -167,6 +169,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         head = ""  # a gate asked for a whole new answer: no prefix of the old one
       keep_head = False
       left = self.session.time_left()
+      if self.time_total is None and left is not None:
+        self.time_total = left
       if left is not None and left < self.finish_margin:
         return await self.leave(reviewing, await self.finish("Time is almost up."))
       try:
@@ -367,6 +371,27 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             reply.finish != "length"
             and visible(reply.text)
             and not reviewing
+            and self.early_rounds < EARLY_ROUNDS
+            and self.time_total
+            and left is not None
+            and (self.time_total - left) < EARLY_SHARE * self.time_total
+        ):
+          self.early_rounds += 1
+          used = int(self.time_total - left)
+          await self.session.log(f"early finish: answer after {used} s of {int(self.time_total)} s; sent back once")
+          nudges, head = 0, ""
+          self.messages.append({"role": "user", "content": (
+              f"You are finishing after {used // 60} minutes of a budget of {int(self.time_total) // 3600} hours."
+              " Before you answer again: reread the task and list every distinct item it names (each case, circuit,"
+              " section, file, question). Open the deliverable and check that each one is present and complete, with"
+              " values taken from the source documents, not assumed or repeated from a template. Read the documents"
+              " you have not opened that bear on them. Fix what is missing, then answer with a complete summary."
+          )})
+          continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
             and self.tool_calls_run > 0
             and self.instruction_rounds < INSTRUCTION_ROUNDS
         ):
@@ -378,7 +403,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             self.messages.append({"role": "user", "content": note})
             continue
         if visible(reply.text) and not reviewing and reply.finish != "length":
-          if self.claim_rounds < 2:
+          if self.claim_rounds < CLAIM_ROUNDS:
             claim_note = await self.final_claim_note(text)
             if claim_note:
               self.claim_rounds += 1
@@ -404,7 +429,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             nudges = 0
             self.messages.append({"role": "user", "content": note})
             continue
-        if visible(reply.text) or nudges >= 2:
+        # empty turns end the run after 2 in a row, or after EMPTY_PERSIST while most of the time is left
+        empty_limit = 2
+        if (EMPTY_PERSIST > 2 and not reviewing and left is not None and self.time_total
+            and left > EMPTY_TIME_SHARE * self.time_total):
+          empty_limit = EMPTY_PERSIST
+        if visible(reply.text) or nudges >= empty_limit:
           if self.repairing and not reviewing and REPAIR_RECHECK and REPAIR_GUARD and not self.repair_rechecked:
             self.repair_rechecked = True
             note = await self.repair_gate()
@@ -425,6 +455,17 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
                   " a tool, or answer with your summary of the deliverables."
               ),
           })
+          continue
+        if nudges >= 2 and empty_limit > 2:
+          # the model keeps answering with nothing: say what to do, and think a little more
+          if self.effort and not self.effort_once:
+            self.effort_once = "medium"
+          self.messages.append({"role": "user", "content": (
+              "Your last replies were empty: no text and no tool call. Do the next step now by calling a tool"
+              + (" (list the workspace and read the task's documents)." if not self.tool_calls_run
+                 else " (open or write a file).")
+              + " Do not stop until the deliverables the task names exist."
+          )})
           continue
         self.messages.append({
             "role": "user",

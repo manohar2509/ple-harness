@@ -22,7 +22,7 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED, UNREAD_CHARS, UNREAD_CYCLE
+from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED, UNREAD_CHARS, UNREAD_CYCLE, UNREAD_PAGING
 from core.util import named_outputs
 
 
@@ -79,12 +79,18 @@ class Intake:
     try:
       data = await self.session.read_file(self.intake.text_path(doc))
       full = data.decode("utf-8", "replace")
-      excerpt = full[:limit]
+      offsets = self.__dict__.setdefault("unread_offsets", {})
+      start = offsets.get(doc["path"], 0) if UNREAD_PAGING else 0
+      excerpt = full[start:start + limit]
+      offsets[doc["path"]] = start + limit
       self.intake.inspected.add(doc["path"])
-      if len(full) <= limit and not doc.get("cut"):
+      if start + limit >= len(full) and not doc.get("cut"):
         self.intake.opened.add(doc["path"])
       else:
-        excerpt += "\n[Partial excerpt; read/search the remaining text at " + self.intake.text_path(doc) + "]"
+        excerpt += (
+            f"\n[Characters {start + 1} to {min(start + limit, len(full))} of {len(full)}; the next part comes with the next"
+            " reminder, or read/search the rest at " + self.intake.text_path(doc) + "]"
+        )
     except taskbridge.TaskError:
       # Character quotas are not byte quotas: a Unicode extraction can exceed
       # the protocol's whole-file read limit. Page it inside the task instead.

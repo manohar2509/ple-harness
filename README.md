@@ -269,3 +269,9 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 For Claude models the cache mark goes on the last text part of the system prompt and newest message, never on an image part. If an endpoint refuses `cache_control`, marking stops for the rest of the run.
 
 `local/submission.qwen.yaml` holds the settings for the 32k-window Qwen server used in development (copy it over `submission.yaml` for a Qwen run). `local/submission.bedrock.yaml` is the same for gpt-oss-120b on a Bedrock endpoint. `submission.yaml` itself is for the declared `google-cloud/<id>` model; a local run of it needs `MODEL_PROXY_URL` and `MODEL_PROXY_KEY` pointing at your own server, because `--model-base-url` only works with openai-compatible models.
+
+### Empty turns, early finish and long documents (found on runs of other dev tasks)
+
+`EMPTY_PERSIST` (default 6) and `EMPTY_TIME_SHARE` (0.5): a model that answers with nothing (no text, no tool call) is no longer let go after 2 empty turns while more than half the time is left; each further nudge says to call a tool, and the effort goes to `medium` once (`EMPTY_PERSIST=2` restores the old limit). On `wind-diaphragm-shear` gpt-oss sent 6 empty replies and the run ended after 22 seconds with no file.
+`EARLY_ROUNDS` (default 1) and `EARLY_SHARE` (0.05): a final answer given within 5% of the time budget is sent back once, to list every item the task names and check each in the files (`0`: never). On `cooling-water-flush-plan` the worker filled 2 of 8 circuits and said all was met after 343 s of 6 hours.
+`UNREAD_PAGING` (default on): the unread-documents gate shows a long document in parts, the next part each round, and counts it read when its end has been shown. Before, the same first 20,000 characters were shown and the document stayed unread for all 6 rounds (`0`: as before).

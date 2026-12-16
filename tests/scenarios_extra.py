@@ -1421,3 +1421,41 @@ for c, want in [
     ("sed -i 's/a/b/' output/a.txt", True),
 ]:
   check(f"reviewer shell: {c.splitlines()[-1][:40]!r} -> {'blocked' if want else 'allowed'}", _blocked(c) == want)
+
+# --- empty turns: kept going while most of the time is left, then the run goes on to the work
+setg("EMPTY_PERSIST", 6)
+s = Session("Write `output/a.csv` with the numbers.")
+a, out = run(s, [say(""), say(""), say(""), say(""), call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Written.")])
+check("empty turns: 4 empty replies do not end the run", a.tool_calls_run >= 1 and "Written." in (s.final_message or str(out)), f"{a.tool_calls_run} {s.final_message!r}")
+check("empty turns: a nudge says to call a tool", any("no text and no tool call" in str(m.get("content")) for m in a.messages if m["role"] == "user"))
+setg("EMPTY_PERSIST", 2)
+s = Session("Look at the numbers.")
+a, out = run(s, [say(""), say(""), say(""), say(""), call("bash", command="echo 1"), say("Looked.")])
+check("empty turns: with the old limit the run ends on them", a.tool_calls_run == 0, str(a.tool_calls_run))
+
+# --- an answer given within a small share of the time is sent back once
+setg("EARLY_ROUNDS", 1)
+s = Session("Write `output/a.csv` with the numbers for each circuit.")
+a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done."), say("Done after the check.")])
+check("early finish: sent back once", sum("early finish" in l for l in s.logs) == 1 and a.early_rounds == 1, " | ".join(s.logs)[-300:])
+setg("EARLY_ROUNDS", 0)
+s = Session("Write `output/a.csv` with the numbers for each circuit.")
+a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done.")])
+check("early finish: off with EARLY_ROUNDS=0", not any("early finish" in l for l in s.logs))
+
+# --- the unread gate shows a long document in parts and counts it read at its end
+_uc2, _ur2, _pg = serve.UNREAD_CHARS, serve.UNREAD_ROUNDS, serve.UNREAD_PAGING
+setg("UNREAD_CHARS", 500); setg("UNREAD_ROUNDS", 6); setg("UNREAD_PAGING", True)
+s = Session("Check the Zephyr rating.")
+open(os.path.join(s.workdir, "big_zephyr.txt"), "w").write("Zephyr rating is 5.\n" + ("filler line about other matters. " * 150) + "\nEND-OF-DOC\n")
+a, out = run(s, [call("bash", command="echo 1"), say("Done."), say("Done 2."), say("Done 3."), say("Done 4."), say("Done 5."), say("Done 6."), say("Done 7.")])
+shown = [str(m["content"]) for r in requests for m in r["messages"] if m["role"] == "user" and "Source evidence from " in str(m["content"])]
+parts = sorted({re.search(r"Characters (\d+) to", x).group(1) for x in shown if re.search(r"Characters (\d+) to", x)}, key=int)
+check("unread paging: later rounds show later parts", len(parts) >= 2, str(parts))
+check("unread paging: the document counts as read at its end", not any("big_zephyr" in d["path"] for d in a.intake.unread()), str([d["path"] for d in a.intake.unread()]))
+setg("UNREAD_PAGING", False)
+s = Session("Check the Zephyr rating.")
+open(os.path.join(s.workdir, "big_zephyr.txt"), "w").write("Zephyr rating is 5.\n" + ("filler line about other matters. " * 150) + "\nEND-OF-DOC\n")
+a, out = run(s, [call("bash", command="echo 1"), say("Done."), say("Done 2."), say("Done 3."), say("Done 4.")])
+check("unread paging: off, the document stays unread as before", any("big_zephyr" in d["path"] for d in a.intake.unread()))
+setg("UNREAD_CHARS", _uc2); setg("UNREAD_ROUNDS", _ur2); setg("UNREAD_PAGING", _pg)

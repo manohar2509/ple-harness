@@ -678,6 +678,19 @@ ARGS_REPAIR = os.environ.get("ARGS_REPAIR", "1") != "0"
 # a numbered list: the worker must find each ask in the deliverable and fix any that is
 # missing (INSTRUCTION_ROUNDS times; 0 turns it off). Skipped for a task with fewer than
 # INSTRUCTION_MIN_ASKS asks, or with under INSTRUCTION_MIN_SEC left.
+# how many times a final answer that names files that do not exist, or states an unverified
+# absence, is sent back (0: never; it was fixed at 2)
+CLAIM_ROUNDS = int(os.environ.get("CLAIM_ROUNDS", "2"))
+# a run that sends empty turns (no text, no tool call) is kept going while most of its time is left:
+# up to EMPTY_PERSIST in a row, each nudge more concrete (it was 2, then the run ended with nothing)
+EMPTY_PERSIST = int(os.environ.get("EMPTY_PERSIST", "6"))
+EMPTY_TIME_SHARE = float(os.environ.get("EMPTY_TIME_SHARE", "0.5"))
+# a final answer given within EARLY_SHARE of the time budget is sent back once (EARLY_ROUNDS=0: never)
+# to list every item the task names and check each against the files
+EARLY_ROUNDS = int(os.environ.get("EARLY_ROUNDS", "1"))
+EARLY_SHARE = float(os.environ.get("EARLY_SHARE", "0.05"))
+# the unread gate shows a long document in parts, one more each round (0: the first part only, as before)
+UNREAD_PAGING = os.environ.get("UNREAD_PAGING", "1") != "0"
 INSTRUCTION_ROUNDS = int(os.environ.get("INSTRUCTION_ROUNDS", "1"))
 INSTRUCTION_MIN_ASKS = int(os.environ.get("INSTRUCTION_MIN_ASKS", "3"))
 INSTRUCTION_MIN_SEC = int(os.environ.get("INSTRUCTION_MIN_SEC", "600"))

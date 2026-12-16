@@ -67,6 +67,12 @@ if os.environ.get("PROFILE") != "production":
   setg("REVIEW_BASH_GUARD", False)
   setg("INCUMBENT", False)
   setg("COMPACT_TX", False)
+  setg("UNREAD_PAGING", False)
+
+# scripted runs finish within a second, so they would always meet the early-finish round and the long empty-turn
+# run; the scenarios for those two set them on themselves
+setg("EARLY_ROUNDS", 0)
+setg("EMPTY_PERSIST", 2)
 
 class Session:
   mcp_servers = []
