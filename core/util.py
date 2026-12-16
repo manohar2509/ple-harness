@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import ARGS_REPAIR, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -131,6 +131,27 @@ def image_parts(message: dict[str, Any]) -> list[int]:
   return [n for n, p in enumerate(content) if p.get("type") == "image_url"]
 
 
+def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | None:
+  """Returns the arguments with a stray closing bracket or brace taken out, or None.
+
+  Some models end a call with `"]}` instead of `"}`. The text is otherwise a valid
+  object, so the call the model meant is unambiguous; any other defect is left
+  to the model to resend.
+  """
+  text = raw
+  for _ in range(3):
+    pos = error.pos
+    if pos >= len(text) or text[pos] not in "]},)" or text[pos:].strip("]}) \n,") != "":
+      return None
+    text = text[:pos] + text[pos + 1:]
+    try:
+      out = json.loads(text)
+      return out if isinstance(out, dict) else None
+    except json.JSONDecodeError as exc:
+      error = exc
+  return None
+
+
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   """Parses a tool call's arguments into a dict or returns an error string.
 
@@ -147,8 +168,16 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
   def reject(constant):
     raise ValueError(f"{constant} is not valid JSON")
 
+  raw = call["arguments"] or "{}"
   try:
-    args = json.loads(call["arguments"] or "{}", parse_constant=reject)
+    try:
+      args = json.loads(raw, parse_constant=reject)
+    except json.JSONDecodeError as exc:
+      fixed = repair_arguments(raw, exc) if ARGS_REPAIR else None
+      if fixed is None:
+        near = raw[max(0, exc.pos - 40):exc.pos + 40]
+        raise ValueError(f"{exc}; near {near!r}") from exc
+      args = fixed
     if not isinstance(args, dict):
       raise ValueError("the arguments must be a JSON object")
     call["arguments"] = (

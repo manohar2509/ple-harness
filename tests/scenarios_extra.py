@@ -1315,3 +1315,14 @@ check("review: an empty ending gets a closing message listing the written files"
 setg("EMPTY_FALLBACK", False)
 s = Session("Write `output/a.csv`."); a, out = run(s, [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say(""), say(""), say(""), say("")])
 check("EMPTY_FALLBACK=0: the empty answer is sent", not out.strip(), out[:60]); setg("EMPTY_FALLBACK", True)
+
+# --- a stray closing bracket in a tool call (seen on a real model)
+from core.util import parse_arguments as _pa
+good = _pa({"arguments": '{"command": "python3 - << \'PY\'\\nprint(1)\\nPY"]}'})
+check("args: a stray ] before the closing brace is run as meant", good == {"command": "python3 - << 'PY'\nprint(1)\nPY"}, str(good))
+bad = _pa({"arguments": '{"a": "x" "b": 1}'})
+check("args: another defect is still rejected, and says where", isinstance(bad, str) and "near" in bad, str(bad)[:120])
+check("args: a truncated call is still rejected", isinstance(_pa({"arguments": '{"a": "x'}), str))
+setg("ARGS_REPAIR", False); check("ARGS_REPAIR=0: the stray bracket is rejected", isinstance(_pa({"arguments": '{"a": "x"]}'}), str)); setg("ARGS_REPAIR", True)
+a, out = run(Session(), [lambda body: ("rawcall", "bash", '{"command": "echo hi"]}'), say("Done.")])
+check("args: the repaired call ran in a run", any("hi" in str(m.get("content")) for m in a.messages if m.get("role") == "tool"), str([m.get("content") for m in a.messages][-3:])[:200])

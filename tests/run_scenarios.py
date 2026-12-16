@@ -27,6 +27,10 @@ class H(BaseHTTPRequestHandler):
       delta, finish = {"content": step[1]}, "stop"
     elif step[0] == "textlen":
       delta, finish = {"content": step[1]}, "length"
+    elif step[0] == "rawcall":  # the arguments exactly as sent, valid JSON or not
+      delta = {"tool_calls": [{"index": 0, "id": f"c{len(requests)}", "type": "function",
+               "function": {"name": step[1], "arguments": step[2]}}]}
+      finish = "tool_calls"
     elif step[0] == "calltext":
       delta = {"content": step[3], "tool_calls": [{"index": 0, "id": f"c{len(requests)}", "type": "function",
                "function": {"name": step[1], "arguments": json.dumps(step[2])}}]}

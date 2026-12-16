@@ -661,6 +661,10 @@ NULL_STRICT = os.environ.get("NULL_STRICT", "1") != "0"
 # a run that ends with no answer text sends a closing message that lists the files the
 # task named and that exist, built by code (0: the empty answer is sent)
 EMPTY_FALLBACK = os.environ.get("EMPTY_FALLBACK", "1") != "0"
+# a tool call whose arguments are valid except for a stray closing bracket or brace at
+# the end (`"]}`) is run as the model meant it; a rejection shows where the error is
+# (0: every invalid call is rejected)
+ARGS_REPAIR = os.environ.get("ARGS_REPAIR", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

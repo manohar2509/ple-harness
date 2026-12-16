@@ -188,7 +188,16 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       if not reply.calls and text_calls_on():
         allowed, vet = self.text_call_policy()
         recover_text_tool_call(reply, allowed, vet)
+      raw_arguments = [str(call["arguments"] or "") for call in reply.calls.values()]
       arguments = [parse_arguments(call) for call in reply.calls.values()]
+      for call, raw, parsed in zip(reply.calls.values(), raw_arguments, arguments):
+        if not isinstance(parsed, dict):
+          # a rejected call must show in the log: what the model sent, and why it failed
+          await self.session.log(
+              f"tool call {call['name']} rejected: {parsed[:160]} | {len(raw)} chars, finish {reply.finish}"
+              f" | starts {raw[:160]!r} | ends {raw[-120:]!r}"
+          )
+          self.event("bad_arguments", name=call["name"], chars=len(raw), finish=reply.finish)
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
         # filter stopped it) is not sent back: endpoints refuse an assistant
