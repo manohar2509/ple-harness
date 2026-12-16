@@ -1142,3 +1142,28 @@ s = inc_task()
 a, out = run(s, [call("bash", command="mkdir -p output && sleep 1; echo -n > output/a.csv"), say("Only a bad version.")])
 check("incumbent: with no passing state nothing is put back", out == "Only a bad version." and not any("put back" in l and "incumbent" in l for l in s.logs))
 setg("REPAIR_GUARD", True); setg("REPAIR_RECHECK", True); setg("INCUMBENT", False)
+
+# --- C10: the requirement list is looked at again when files changed after it
+setg("LEDGER_REQUIRED", False); setg("LEDGER_FRESH", True); setg("CHECK_ROUNDS", 0); setg("CODE_CHECK_ROUNDS", 0)
+items = [{"requirement": "r.txt is 1", "source": "task", "clause": "1", "status": "met", "value": "1"}]
+s = Session("Write r.txt.")
+a, out = run(s, [call("bash", command="echo 1 > r.txt"), call("record_requirements", items=items), call("bash", command="sleep 1; echo 2 > r.txt"), say("Done."), say("Rechecked.")])
+check("ledger fresh: a file edited after the list was saved sends the model back once", "changed after you last updated the requirement list" in user_text() and "- r.txt" in user_text() and out == "Rechecked.", f"{out!r}")
+s = Session("Write r.txt.")
+a, out = run(s, [call("bash", command="echo 1 > r.txt"), call("bash", command="sleep 1"), call("record_requirements", items=items), say("Done.")])
+check("ledger fresh: nothing changed after the list: no note", "changed after you last updated" not in user_text() and out == "Done.", f"{out!r}")
+setg("LEDGER_FRESH", False)
+s = Session("Write r.txt.")
+a, out = run(s, [call("bash", command="echo 1 > r.txt"), call("record_requirements", items=items), call("bash", command="sleep 1; echo 2 > r.txt"), say("Done.")])
+check("LEDGER_FRESH=0: no second look", out == "Done." and "changed after you last updated" not in user_text())
+setg("LEDGER_FRESH", True)
+
+# --- C20: telemetry says what happened
+setg("CHECK_ROUNDS", 0)
+s = Session("go")
+a, out = run(s, [call("bash", command="exit 3"), say("Done.")])
+check("telemetry: a failing shell command is not logged ok", any("tool bash" in l and "failed (exit 3)" in l for l in s.logs), " | ".join(l for l in s.logs if "tool bash" in l))
+setg("TURN_LOG", False)
+s = Session("go"); a, out = run(s, [call("bash", command="echo 1"), say("Done.")])
+check("telemetry: with logging off the call counter still counts", a.calls_made == 2, str(a.calls_made))
+setg("TURN_LOG", True)

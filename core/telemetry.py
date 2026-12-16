@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 from config import TURN_LOG
@@ -33,11 +34,11 @@ class Telemetry:
       seconds: How long the successful attempt took.
       side: Whether this was a side call (the compaction notes).
     """
+    self.calls_made += 1  # an id the action log uses: logging being off must not change it
     if not TURN_LOG:
       return
     usage = reply.usage
     prompt, cached, written, out = usage_counts(usage)
-    self.calls_made += 1
     who = "notes" if side else ("checker" if self.reserve is not None else "worker")
     effort = self.sending_effort.get("reasoning_effort", "-")
     share = f" ({100 * cached // prompt}%)" if prompt else ""
@@ -53,6 +54,11 @@ class Telemetry:
     result = await self.run_tool(name, args)
     if TURN_LOG:
       state = "error" if result.startswith("error") else "ok"
+      match = re.match(r"exit code (\d+)", result)
+      if match and match.group(1) != "0":
+        state = f"failed (exit {match.group(1)})"
+      elif "(timed out" in result[:80]:
+        state = "timed out"
       await self.session.log(
           f"tool {name}: {time.monotonic() - start:.1f}s, {state},"
           f" {len(result)} chars"

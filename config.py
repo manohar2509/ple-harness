@@ -626,6 +626,10 @@ RANK_BM25 = os.environ.get("RANK_BM25", "1") != "0"
 MCP_VALIDATE = os.environ.get("MCP_VALIDATE", "1") != "0"
 CATALOG_BOUNDED = os.environ.get("CATALOG_BOUNDED", "1") != "0"
 CATALOG_MAX_NAMES = int(os.environ.get("CATALOG_MAX_NAMES", "80"))
+# the requirement list is looked at again once if files changed after it was last
+# saved; a task-tool call may not run into the final-summary reserve (0: off)
+LEDGER_FRESH = os.environ.get("LEDGER_FRESH", "1") != "0"
+MCP_TIME_CAP = os.environ.get("MCP_TIME_CAP", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

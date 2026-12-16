@@ -167,6 +167,19 @@ class Ledger:
         + clip("\n".join(lines), room)
     )
 
+  async def changed_since_ledger(self) -> list[str]:
+    """Returns the workspace files written after the requirement list was last saved."""
+    try:
+      result = await self.session.exec(
+          f"[ -f {LEDGER_PATH} ] && find {shlex.quote(self.session.workdir)} -type f -newer {LEDGER_PATH}"
+          " -not -path '*/input/*' -not -path '*/.git/*' 2>/dev/null | head -20",
+          self.gate_timeout(60),
+      )
+    except taskbridge.TaskError:
+      return []
+    root = self.session.workdir.rstrip("/") + "/"
+    return [p[len(root):] if p.startswith(root) else p for p in result.get("output", "").splitlines() if p]
+
   def open_requirements(self) -> list[str]:
     """Returns the ids of requirements not yet marked met or not applicable."""
     return [

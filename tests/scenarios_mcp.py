@@ -158,3 +158,15 @@ setg("CATALOG_BOUNDED", False)
 w = MCPWorld(big); a, s, text2 = connect(w)
 check("CATALOG_BOUNDED=0: every name is listed", "office__docs_59" in text2 and len(text2) > 3500)
 setg("CATALOG_BOUNDED", True)
+
+# --- a task-tool call may not run into the final-summary reserve
+w = MCPWorld(catalog(2)); s = MCPSession(w, left=100.0); a = serve.Agent(s); asyncio.run(a.connect_mcp()); a.finish_margin = 60
+asyncio.run(a.run_tool("office__tool_0", {"x": "1"})); srv = a.mcp["office__tool_0"][0]
+check("mcp time: the call's timeout is the time left less the reserve", srv.timeout_sec == 40, str(srv.timeout_sec))
+s.left = 1000.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
+check("mcp time: never above the usual 300 s", srv.timeout_sec == 300, str(srv.timeout_sec))
+s.left = 30.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
+check("mcp time: never below 5 s", srv.timeout_sec == 5, str(srv.timeout_sec))
+setg("MCP_TIME_CAP", False); s.left = 100.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
+check("MCP_TIME_CAP=0: left as it was", srv.timeout_sec == 5)
+setg("MCP_TIME_CAP", True)

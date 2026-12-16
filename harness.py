@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
+from config import LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
@@ -78,6 +78,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.tool_calls_run = 0
     self.unchecked: list[str] = []  # what the code checks did not look at
     self.mcp_note = ""
+    self.ledger_fresh_done = False
     self.incumbent: dict | None = None  # the last passing files and their answer
     self.tools_ok = 0  # the calls that did not fail
     self.tools_used = 0  # every tool call this agent made, a reviewer's too
@@ -299,6 +300,28 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
               ),
           })
           continue
+        if (
+            reply.finish != "length"
+            and visible(reply.text)
+            and not reviewing
+            and LEDGER_FRESH
+            and self.ledger
+            and not self.ledger_fresh_done
+        ):
+          self.ledger_fresh_done = True
+          later = await self.changed_since_ledger()
+          if later:
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "These files changed after you last updated the requirement list, so"
+                    " its 'met' marks may no longer hold:\n"
+                    + "\n".join(f"- {p}" for p in later[:12])
+                    + f"\nCheck each requirement they affect against the changed files, record the results ({LEDGER_PATH}),"
+                    " and answer with your summary."
+                ),
+            })
+            continue
         if (
             reply.finish != "length"
             and visible(reply.text)
