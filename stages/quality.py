@@ -21,7 +21,7 @@ import posixpath
 import re
 import shlex
 import taskbridge
-from config import OUTPUT_MUST_BE_NEW, START_MARK
+from config import OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
 from core.util import named_outputs
 
 
@@ -74,3 +74,33 @@ class Quality:
       faults = [f for f in faults if f != checks.NO_FILES]
     await self.session.log(f"code checks: {len(faults)} fault(s)")
     return faults
+
+  async def empty_exit_gate(self) -> str:
+    """Runs the finish checks once before a run ends on empty turns.
+
+    Returns the message to send the model, or "" when every check is clean.
+    """
+    problems = []
+    missing = await self.missing_outputs() if OUTPUT_CHECK else []
+    if missing:
+      problems.append(
+          "These files named in the task do not exist: " + ", ".join(missing)
+      )
+    faults = await self.code_faults() if self.tool_calls_run else []
+    if faults:
+      problems.append(
+          "Automatic checks of the files found these faults:\n"
+          + "\n".join(f"- {f}" for f in faults)
+      )
+    if not problems and self.review_due():
+      findings = await self.review()
+      if findings:
+        self.repairing = True
+        return findings
+    if not problems:
+      return ""
+    return (
+        "\n\n".join(problems)
+        + "\nFix what the task requires, then answer with a summary of the"
+        " deliverables."
+    )

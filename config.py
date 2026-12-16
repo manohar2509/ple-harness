@@ -413,6 +413,11 @@ LENGTH_EFFORT = os.environ.get("LENGTH_EFFORT", "low")
 # read_file takes start_line and end_line to read part of a long file (0: whole
 # files only)
 READ_SLICES = os.environ.get("READ_SLICES", "1") != "0"
+# two empty turns in a row no longer end the run before the missing-output, code
+# and review checks have run once; a length-cut empty reply keeps the lower
+# effort until the model writes something (0: the old exit)
+EMPTY_GATES = os.environ.get("EMPTY_GATES", "1") != "0"
+LENGTH_PERSIST = EMPTY_GATES
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
