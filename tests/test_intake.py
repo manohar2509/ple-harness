@@ -1,0 +1,52 @@
+import json, os, subprocess, sys, tempfile, zipfile
+HARNESS = os.environ.get("HARNESS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); sys.path.insert(0, HARNESS)
+import intake
+res = []
+def check(n, ok, d=""):
+    res.append(ok); print(("PASS " if ok else "FAIL ") + n + (f" [{d}]" if d else ""))
+d = tempfile.mkdtemp()
+def docx(path, parts):
+    with zipfile.ZipFile(path, "w") as z:
+        for n, t in parts.items(): z.writestr(n, f"<w:p><w:r><w:t>{t}</w:t></w:r></w:p>")
+docx(d + "/memo.docx", {"word/document.xml": "Body text", "word/header1.xml": "HEADER Project Alpha", "word/footer1.xml": "FOOTER Rev C", "word/footnotes.xml": "FOOTNOTE see clause 9", "word/comments.xml": "COMMENT agency wants 208 trees"})
+with zipfile.ZipFile(d + "/book.xlsx", "w") as z:
+    z.writestr("xl/workbook.xml", '<workbook><sheets><sheet name="Loads &amp; Cases" sheetId="1" r:id="rId1"/><sheet name="Bad" sheetId="2" r:id="rId2"/></sheets></workbook>')
+    z.writestr("xl/_rels/workbook.xml.rels", '<Relationships><Relationship Id="rId1" Type="x" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x" Target="/xl/worksheets/sheet2.xml"/></Relationships>')
+    z.writestr("xl/sharedStrings.xml", "<sst><si><t>Dead load</t></si></sst>")
+    z.writestr("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>')
+    z.writestr("xl/worksheets/sheet2.xml", '<worksheet><sheetData><row><c r="A1" t="s"><v>99</v></c><c r="B1"><v>7</v></c></row></sheetData></worksheet>')
+open(d + "/model.ifc", "w").write("ISO-10303-21;\nDATA;\n#1=IFCPROJECT('g',$,'Hall One',$,$,$,$,$,$);\n#2=IFCWALL('g',$,'W1');\n#3=IFCWALL('g',$,'W2');\n#4=IFCDOOR('g',$,'D1');\nENDSEC;\n")
+open(d + "/plan.dxf", "w").write("0\nSECTION\n2\nTABLES\n0\nLAYER\n2\nA-WALL\n0\nLAYER\n2\nE-POWER\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA-WALL\n0\nTEXT\n8\nE-POWER\n1\nPANEL LP-1 480V\n0\nENDSEC\n0\nEOF\n")
+def scan(rich, py=sys.executable):
+    cmd = intake.command(d, "Review the memo and the plan", rich)
+    subprocess.run(cmd.replace("python3", py, 1), shell=True, check=True)
+    return json.load(open(intake.INDEX_PATH))
+def text(rel): return open(f"{intake.TEXT_DIR}/{rel}.txt").read()
+idx = scan(True)
+t = text("memo.docx")
+check("docx header, footer, footnotes and comments are read", all(w in t for w in ("HEADER Project Alpha", "FOOTER Rev C", "FOOTNOTE", "COMMENT agency wants 208 trees")), t[:80])
+t = text("book.xlsx")
+check("sheet gets its real name", "[Loads & Cases]" in t and "Dead load | 42" in t, t[:80])
+check("one bad shared-string index does not drop the workbook", "[Bad]" in t and "? | 7" in t, t)
+t = text("model.ifc"); check("IFC summary", "IFCWALL 2" in t and "Hall One" in t, t[:80])
+t = text("plan.dxf"); check("DXF summary", "A-WALL" in t and "PANEL LP-1 480V" in t and "LINE 1" in t, t[:100])
+old = scan(False); t = text("memo.docx")
+check("INTAKE_RICH=0 reads the body only", "HEADER" not in t and "[sheet1]" in text("book.xlsx"))
+print(f"{sum(res)}/{len(res)}")
+
+# scanned PDF (needs PyMuPDF: run with the venv python)
+try:
+    import pymupdf
+    from PIL import Image
+    import io
+    d2 = tempfile.mkdtemp(); d = d2
+    doc = pymupdf.open(); pg = doc.new_page(); pg.insert_text((72, 72), "Real text page with enough words to count as text " * 3); doc.save(d2 + "/text.pdf")
+    img = Image.new("RGB", (300, 300), "white"); buf = io.BytesIO(); img.save(buf, "PNG")
+    doc = pymupdf.open(); pg = doc.new_page(); pg.insert_image(pymupdf.Rect(0, 0, 300, 300), stream=buf.getvalue()); doc.save(d2 + "/scan.pdf")
+    idx = scan(True, sys.executable)
+    check("scanned PDF is listed", idx["scanned"] == ["scan.pdf"], str(idx["scanned"]))
+    n = intake.Intake(json.dumps(idx)).note()
+    check("the note says to look at the scan", "scan.pdf (a scan" in n and "view_image" in n)
+    print(f"{sum(res)}/{len(res)}")
+except ImportError:
+    print("no PyMuPDF here: scanned PDF test skipped")
