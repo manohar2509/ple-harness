@@ -26,7 +26,7 @@ import re
 import time
 from typing import Any
 from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
-from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, visible
+from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
 
 
 class Reply:
@@ -761,7 +761,7 @@ class Gateway:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
-    self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self.prompt_tokens = usage_counts(reply.usage)[0]
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -773,12 +773,5 @@ class Gateway:
     usage = reply.usage
     if usage is None:
       return
-    cached = (
-        getattr(
-            getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
-        )
-        or 0
-    )
-    await self.session.usage(
-        MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
-    )
+    prompt, cached, _, out = usage_counts(usage)
+    await self.session.usage(MODEL, prompt, out, cached)

@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -436,3 +436,23 @@ def chat_usage(usage: Any) -> Any:
           cached_tokens=getattr(details, "cached_tokens", 0) or 0
       ),
   )
+
+
+def usage_counts(usage: Any) -> tuple[int, int, int, int]:
+  """Returns (prompt, cached, cache written, output) tokens of a reply's usage.
+
+  Reads the cache counts from `prompt_tokens_details` and, as Claude proxies
+  give them, from `cache_read_input_tokens` and `cache_creation_input_tokens`.
+  A prompt count that is smaller than what was read from or written to the
+  cache excludes them (as the Anthropic API does), so they are added.
+  """
+  if usage is None:
+    return 0, 0, 0, 0
+  extra = getattr(usage, "model_extra", None) or {}
+  details = getattr(usage, "prompt_tokens_details", None)
+  cached = getattr(details, "cached_tokens", 0) or extra.get("cache_read_input_tokens", 0) or 0
+  written = extra.get("cache_creation_input_tokens", 0) or 0
+  prompt = getattr(usage, "prompt_tokens", 0) or 0
+  if USAGE_UNIFIED and prompt < cached + written:
+    prompt += cached + written
+  return prompt, cached, written, getattr(usage, "completion_tokens", 0) or 0

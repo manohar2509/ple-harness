@@ -486,6 +486,10 @@ SOURCE_AUTHORITY = os.environ.get("SOURCE_AUTHORITY", "1") != "0"
 NAMED_OPTIONAL = os.environ.get("NAMED_OPTIONAL", "1") != "0"
 # each unread-document round shows a document not shown before (0: the first)
 UNREAD_CYCLE = os.environ.get("UNREAD_CYCLE", "1") != "0"
+# one reading of a reply's token usage for the prompt size, the report to the
+# evaluator and the log: cache reads and writes given outside the prompt count are
+# added to it (0: the prompt count as sent)
+USAGE_UNIFIED = os.environ.get("USAGE_UNIFIED", "1") != "0"
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

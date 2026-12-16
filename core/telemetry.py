@@ -19,6 +19,7 @@ from __future__ import annotations
 import time
 from typing import Any
 from config import TURN_LOG
+from core.util import usage_counts
 
 
 class Telemetry:
@@ -35,16 +36,7 @@ class Telemetry:
     if not TURN_LOG:
       return
     usage = reply.usage
-    extra = (getattr(usage, "model_extra", None) or {}) if usage else {}
-    details = getattr(usage, "prompt_tokens_details", None) if usage else None
-    prompt = (getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
-    out = (getattr(usage, "completion_tokens", 0) or 0) if usage else 0
-    cached = (
-        getattr(details, "cached_tokens", 0)
-        or extra.get("cache_read_input_tokens", 0)
-        or 0
-    )
-    written = extra.get("cache_creation_input_tokens", 0) or 0
+    prompt, cached, written, out = usage_counts(usage)
     self.calls_made += 1
     who = "notes" if side else ("checker" if self.reserve is not None else "worker")
     effort = self.sending_effort.get("reasoning_effort", "-")
