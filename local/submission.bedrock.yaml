@@ -19,11 +19,12 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# Qwen3.6-35B on llama.cpp (CPU): a 32,768-token window, slow to read. Keep tool results small and compact late.
+# Local gpt-oss development profile. Keep this separate from the sponsored entry.
 env:
   REASONING_EFFORT: "low"
+  MODEL_CONTEXT_TOKENS: "131072"
   MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "100000"
+  COMPACT_AT_TOKENS: "82000"
   TOOL_RESULT_CHARS: "20000"
   KEEP_RECENT_RESULTS: "8"
   DRAFT_AFTER_CALLS: "15"

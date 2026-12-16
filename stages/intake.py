@@ -22,12 +22,77 @@ import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED
+from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED, UNREAD_CHARS, UNREAD_CYCLE
 from core.util import named_outputs
 
 
 class Intake:
   """Reads the task files before any model call, and tracks which documents were read."""
+
+  async def unread_note(self) -> str:
+    """Injects concrete source evidence, escalating when requests stall.
+
+    Code reading a file is not model coverage: only the text actually inserted
+    below counts. Large excerpts remain explicitly partial and retrievable.
+    """
+    unread = self.intake.unread()
+    count = len(unread)
+    stalled = count >= getattr(self, "last_unread_count", count + 1)
+    self.last_unread_count = count
+    shown_images = []
+    if INTAKE_IMAGES:
+      for doc in [d for d in unread if intake.IMAGE_EXT.search(d["path"])][:3]:
+        try:
+          result = await self.view_image(doc["path"])
+          if not str(result).startswith("error"):
+            self.intake.opened.add(doc["path"])
+            shown_images.append(doc["path"])
+        except (taskbridge.TaskError, ValueError, TypeError):
+          pass
+      if shown_images:
+        await self.session.log(f"unread documents: showed {len(shown_images)} image(s) itself")
+        unread = self.intake.unread()
+    if not unread:
+      return (
+          "These source images are shown next: " + ", ".join(shown_images)
+          + ". Compare their dimensions, callouts and conditions with the deliverables,"
+          " correct anything they change, then give a complete summary."
+      )
+    if UNREAD_CYCLE:
+      unread = [d for d in unread if d["path"] not in self.shown_unread] + [
+          d for d in unread if d["path"] in self.shown_unread]
+    doc = unread[0]
+    self.shown_unread.add(doc["path"])
+    limit = min(20_000, UNREAD_CHARS * (4 if stalled else 1))
+    excerpt = ""
+    try:
+      data = await self.session.read_file(self.intake.text_path(doc))
+      full = data.decode("utf-8", "replace")
+      excerpt = full[:limit]
+      self.intake.inspected.add(doc["path"])
+      if len(full) <= limit and not doc.get("cut"):
+        self.intake.opened.add(doc["path"])
+      else:
+        excerpt += "\n[Partial excerpt; read/search the remaining text at " + self.intake.text_path(doc) + "]"
+    except taskbridge.TaskError:
+      # Character quotas are not byte quotas: a Unicode extraction can exceed
+      # the protocol's whole-file read limit. Page it inside the task instead.
+      try:
+        ranged = await self.read_range(self.intake.text_path(doc), 1, 160)
+      except (taskbridge.TaskError, ValueError, TypeError):
+        ranged = None
+      excerpt = ((ranged[:limit] + "\n[Partial line-range excerpt; inspect the remainder.]")
+                 if ranged else "Text could not be retrieved; inspect the original or its rendered pages.")
+    await self.session.log(f"unread documents: {count}, round {self.unread_rounds}, stalled={stalled}, excerpt_chars={len(excerpt)}")
+    return (
+        ("The last source-reading round made no coverage progress. Resolve this source before another completion claim.\n" if stalled else "Check these remaining potentially relevant sources.\n")
+        + "\n".join(f"- {d['path']}" for d in unread)
+        + f"\n\nSource evidence from {doc['path']}:\n{excerpt}\n\n"
+        + f"Matching passages elsewhere in that source:\n{doc.get('passage', '')}\n\n"
+        + "Determine whether this evidence changes a required conclusion or hard constraint."
+        " Check it against the actual deliverables, fix any contradiction, and then answer again."
+        " A partial excerpt or unread drawing cannot support a claim that evidence is absent."
+    )
 
   async def preflight_task_files(self) -> None:
     """Reads explicitly named task instructions and inventories the folder.

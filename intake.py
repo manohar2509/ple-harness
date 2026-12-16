@@ -179,7 +179,7 @@ def text_of(path):
         body = msg.get_body(preferencelist=("plain", "html"))
         head = "".join(f"{k}: {msg[k]}\n" for k in ("From", "To", "Date", "Subject") if msg[k])
         return head + (body.get_content() if body else "")
-    if ext in PLAIN and os.path.getsize(path) < 5_000_000:
+    if ext in PLAIN:
         with open(path, encoding="utf-8", errors="replace") as f:
             return f.read(COPY_LIMIT + 1 if RICH else LIMIT + 1)
     return None
@@ -218,24 +218,42 @@ for folder, dirs, files in os.walk(root):
         whole = text
         text = text[:LIMIT]
         # two documents alike in their first LIMIT characters are not copies if they differ later
-        digest = hashlib.sha1((whole if SAFE else text).encode("utf-8", "replace")).hexdigest()
+        # Extraction can stop before the original ends. Identity must include
+        # the entire source, not only its extracted prefix.
+        source_hash = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                source_hash.update(block)
+        digest = source_hash.hexdigest() if SAFE else hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
         if digest in seen:
             seen[digest]["copies"].append(rel)
             continue
         if SAFE and written + len(full) > QUOTA:
-            room = max(QUOTA - written, 20_000)
-            if len(full) > room:
-                full = full[:room] + "\n[TRUNCATED: the copies of the documents reached their size limit]\n"
-                cut = True
+            room = max(QUOTA - written, 0)
+            marker = "\n[TRUNCATED: extraction quota reached; inspect the original]\n"
+            full = full[:max(0, room - len(marker))] + marker[:room]
+            cut = True
         written += len(full)
         copy = os.path.join(out, rel + ".txt")
         os.makedirs(os.path.dirname(copy), exist_ok=True)
         with open(copy, "w", encoding="utf-8") as f:
             f.write(full)
+        with open(copy + ".sha256", "w", encoding="ascii") as f:
+            f.write(source_hash.hexdigest())
+        with open(copy + ".text.sha256", "w", encoding="ascii") as f:
+            f.write(hashlib.sha256(full.encode("utf-8")).hexdigest())
         lines = [" ".join(l.split()) for l in text.splitlines()]
         lines = [l for l in lines if len(l) > 3 and not l.startswith("[")]
-        low = text.lower()
+        # Rank over the extracted content, including requirements after the
+        # preview boundary; keep only matching passages in the small index.
+        low = whole.lower()
+        if len(whole) > LIMIT:
+            extra = [" ".join(line.split())[:1000] for line in whole[LIMIT:].splitlines()
+                     if any(mentions(t, line.lower()) for t in terms)][:200]
+            lines += extra
         docs.append({"path": rel, "copies": [], "chars": len(text), "cut": bool(cut), "title": (lines or [""])[0][:90],
+                     "source_sha256": source_hash.hexdigest(),
+                     "text_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
                      "hits": [t for t in terms if mentions(t, low)],
                      "lines": lines})
         seen[digest] = docs[-1]
@@ -331,7 +349,7 @@ IMAGE_EXT = re.compile(r"\.(?:png|jpe?g|gif|bmp|tiff?|webp)$", re.I)
 IMAGE_ASKS = re.compile(
     r"\b(?:drawings?|figures?|photos?|photographs?|pictures?|images?|sheets?|plans?|diagrams?|schematics?|screenshots?|"
     r"elevations?|sections?|renders?|charts?|plots?|scans?|dimensioned)\b", re.I)
-CUT_NOTE = " [the text copy stops at 5,000,000 characters; the original is longer: read the rest from it]"
+CUT_NOTE = " [text extraction is incomplete; inspect the remaining original source]"
 
 
 class Intake:
@@ -363,7 +381,8 @@ class Intake:
     ranked = sorted(self.docs, key=lambda d: -d["score"])
     self.key = [d for d in ranked if d["score"] > 0][:key_docs]
     self.opened: set[str] = set()
-    self.covered: dict[str, set[int]] = {}  # lines read of a document, by slice
+    self.covered: dict[str, list[tuple[int, int]]] = {}  # merged line intervals, bounded by reads
+    self.inspected: set[str] = set()  # excerpts/searches, not whole-source coverage
     self.root = ""  # the workspace, set by the agent
 
   def note(self, limit: int = 18000) -> str:
@@ -429,13 +448,41 @@ class Intake:
     clipped = re.search(r"\[clipped: (\d+) of (\d+) characters shown", result) if READ_CLIPPED else None
     shown = int(clipped.group(1)) / max(int(clipped.group(2)), 1) if clipped else 1.0
     for doc in self.matches(arguments):
+      self.inspected.add(doc["path"])
+      if strict and name == "bash":
+        try:
+          command = json.loads(arguments).get("command", "")
+        except (ValueError, TypeError, AttributeError):
+          command = ""
+        # A match, script or preview can be useful evidence, but it does not
+        # establish source coverage. Count only simple whole-text reads here;
+        # read_file's ranged receipts track partial coverage precisely.
+        if (not re.match(r"^\s*(?:cat|pdftotext|pandoc)\s", command)
+            or re.search(r"[|;&<>]|\$\(|`", command)
+            or clipped or "[incomplete output" in result):
+          continue
       if span:
         # a slice counts once the slices read cover half the file; a slice the
         # output guard clipped counts only for the share of it that was shown
         first, last, total = (int(g) for g in span.groups())
-        done = self.covered.setdefault(doc["path"], set())
-        done.update(range(first, first + int((last - first + 1) * shown)))
-        if total > 80 and len(done) * 2 < total:
+        # A range header describes requested lines, not necessarily exposed
+        # lines. Head/tail clipping gives no trustworthy contiguous coverage.
+        if clipped or "[incomplete output" in result:
+          continue
+        body = result[span.end():].lstrip("\n")
+        actual = min(last - first + 1, len(body.splitlines()))
+        if not actual:
+          continue
+        intervals = self.covered.setdefault(doc["path"], [])
+        intervals.append((first, first + actual - 1))
+        merged = []
+        for lo, hi in sorted(intervals):
+          if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+          else:
+            merged.append((lo, hi))
+        self.covered[doc["path"]] = merged
+        if total > 80 and sum(hi - lo + 1 for lo, hi in merged) * 2 < total:
           continue
       elif shown < 0.5:
         continue  # most of what the call read was clipped away
@@ -443,12 +490,24 @@ class Intake:
 
   def matches(self, arguments: str) -> list[dict]:
     """Returns the documents whose own path a call names, not just a same name."""
-    by_path = {d["path"]: d for d in self.docs}
+    by_path = {path: d for d in self.docs for path in [d["path"]] + d.get("copies", [])}
     by_name: dict[str, list[dict]] = {}
-    for d in self.docs:
-      by_name.setdefault(posixpath.basename(d["path"]), []).append(d)
+    for path, d in by_path.items():
+      group = by_name.setdefault(posixpath.basename(path), [])
+      if d not in group:
+        group.append(d)
     found = {}
-    for token in re.findall(r"[\w./~@+-]+\.[A-Za-z0-9]{1,5}(?![\w])", arguments):
+    tokens = []
+    try:
+      args = json.loads(arguments)
+      if isinstance(args, dict):
+        tokens += [v for k, v in args.items() if k in {"path", "file_path", "filename"} and isinstance(v, str)]
+        if isinstance(args.get("command"), str):
+          tokens += shlex.split(args["command"])
+    except (ValueError, TypeError):
+      pass
+    tokens += re.findall(r"[\w./~@+-]+\.[A-Za-z0-9]{1,5}(?![\w])", arguments)
+    for token in tokens:
       rel = None
       if self.root and token.startswith(self.root + "/"):
         rel = token[len(self.root) + 1:]

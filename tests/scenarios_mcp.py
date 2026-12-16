@@ -48,7 +48,7 @@ def connect(world, **kw):
 # a small catalog is exposed as direct functions
 w = MCPWorld(catalog(5)); a, s, text = connect(w)
 names = {t["function"]["name"] for t in a.tools}
-check("mcp: a small catalog is exposed directly", "office__tool_0" in names and "mcp_find" not in names and len(a.mcp) == 5, str(sorted(names))[:80])
+check("mcp: a small catalog is direct with broker fallback", {"office__tool_0", "mcp_find", "mcp_call"} <= names and len(a.mcp) == 5, str(sorted(names))[:80])
 check("mcp: the handshake ran in order", w.rpcs[:3] == ["initialize", "notifications/initialized", "tools/list"], str(w.rpcs))
 # a large catalog goes behind find/call, and the prompt names the tools
 w = MCPWorld(catalog(60, wide=True)); a, s, text = connect(w)

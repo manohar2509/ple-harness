@@ -22,7 +22,7 @@ from config import UNKNOWN_STAGE_ON
 
 # the request was sent and nothing came back: it may have run
 UNKNOWN = re.compile(
-    r"timed? ?out|timeout|no answer|did not respond|deadline|HTTP 504|gateway time",
+    r"unknown outcome|timed? ?out|timeout|no answer|did not respond|deadline|HTTP 504|gateway time",
     re.I,
 )
 # the request was sent, and what came back cannot be read or never came

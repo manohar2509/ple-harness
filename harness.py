@@ -26,7 +26,7 @@ from config import INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, 
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
 from core.context import Context
-from core.gateway import CutOff, Gateway, OutOfTime, recover_text_tool_call
+from core.gateway import CutOff, Gateway, OutOfTime, StreamBadRequest, StreamCut, recover_text_tool_call
 from core.tools import MCPServer, TOOLS, Tools, VIEW_TOOL
 from core.telemetry import Telemetry
 from core.util import parse_arguments, visible
@@ -63,7 +63,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
     self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-    self.context_window: int | None = None  # learned from a context-full error
+    # Set a tested route profile proactively; endpoint errors can refine it.
+    self.context_window: int | None = int(os.environ.get("MODEL_CONTEXT_TOKENS", "0")) or None
     self.max_output = self.output_ceiling  # the limit the last call asked for
     # max_tokens once an endpoint refuses this one
     self.token_limit = "max_completion_tokens"
@@ -91,6 +92,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.unread_rounds = 0
     self.code_check_rounds = 0
     self.instruction_rounds = 0
+    self.claim_rounds = 0
     self.outputs_checked = False
     self.actions: dict[str, dict[str, Any]] = {}  # MCP calls by their key
     self.calls_made = 0  # model calls logged so far
@@ -180,11 +182,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.leave(reviewing, await self.finish("Time is almost up."))
-      except openai.OpenAIError as exc:
+      except (openai.OpenAIError, StreamBadRequest, StreamCut) as exc:
         # Before the first reply, fail: the evaluator then runs the task again.
         if not any(m["role"] == "assistant" for m in self.messages):
           raise
         await self.session.log(f"model call failed for good: {str(exc)[:300]}")
+        self.termination_reason = "model requests ended before completion could be confirmed"
         return await self.leave(reviewing, "" if reviewing else self.session.final_message)
       if not reply.calls and text_calls_on():
         allowed, vet = self.text_call_policy()
@@ -193,10 +196,9 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       for call, raw, parsed in zip(reply.calls.values(), raw_arguments, arguments):
         if not isinstance(parsed, dict):
-          # a rejected call must show in the log: what the model sent, and why it failed
+          # Log rejection metadata only; the model sees detailed parse errors in its tool result.
           await self.session.log(
-              f"tool call {call['name']} rejected: {parsed[:160]} | {len(raw)} chars, finish {reply.finish}"
-              f" | starts {raw[:160]!r} | ends {raw[-120:]!r}"
+              f"tool call {call['name']} rejected: invalid arguments, {len(raw)} chars, finish {reply.finish}"
           )
           self.event("bad_arguments", name=call["name"], chars=len(raw), finish=reply.finish)
       if reply.text or reply.calls:
@@ -232,54 +234,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             and self.intake.unread()
         ):
           self.unread_rounds += 1
-          unread = self.intake.unread()
-          if INTAKE_IMAGES:
-            # the code shows the pictures itself: a model that is told to look often does not
-            seen = []
-            for d in [d for d in unread if intake.IMAGE_EXT.search(d["path"])][:3]:
-              try:
-                if not str(await self.view_image(d["path"])).startswith("error"):
-                  self.intake.opened.add(d["path"])
-                  seen.append(d["path"])
-              except (taskbridge.TaskError, ValueError, TypeError):
-                pass
-            if seen:
-              await self.session.log(f"unread documents: showed {len(seen)} image(s) itself")
-              unread = self.intake.unread()
-              if not unread:
-                self.messages.append({"role": "user", "content": (
-                    "These images were in the workspace and the task speaks of them: "
-                    + ", ".join(seen) + ". They are shown next. Compare your deliverables with them, correct"
-                    " anything they change, then answer again with a summary that is complete in itself.")})
-                self.attach_images()
-                continue
-          if UNREAD_CYCLE:
-            # a document shown before goes after the ones not shown yet
-            unread = [d for d in unread if d["path"] not in self.shown_unread] + [
-                d for d in unread if d["path"] in self.shown_unread]
-            self.shown_unread.add(unread[0]["path"])
-          first = ""
-          try:
-            data = await self.session.read_file(self.intake.text_path(unread[0]))
-            first = data.decode("utf-8", "replace")[:UNREAD_CHARS]
-          except taskbridge.TaskError:
-            pass
-          await self.session.log(
-              f"unread documents: {len(unread)}, round {self.unread_rounds}"
-          )
-          self.messages.append({
-              "role": "user",
-              "content": (
-                  "You have not opened these documents, which mention the task's"
-                  " terms:\n"
-                  + "\n".join(f"- {d['path']}" for d in unread)
-                  + f"\n\nThe start of {unread[0]['path']}:\n{first}\n\n"
-                  "Read the documents that could bear on the work (text copies"
-                  f" under {intake.TEXT_DIR}), correct your deliverables where"
-                  " they change anything, then answer again with a summary that"
-                  " is complete in itself. Do not answer until you have."
-              ),
-          })
+          self.messages.append({"role": "user", "content": await self.unread_note()})
           self.attach_images()
           continue
         if (
@@ -423,6 +378,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             self.messages.append({"role": "user", "content": note})
             continue
         if visible(reply.text) and not reviewing and reply.finish != "length":
+          if self.claim_rounds < 2:
+            claim_note = await self.final_claim_note(text)
+            if claim_note:
+              self.claim_rounds += 1
+              self.messages.append({"role": "user", "content": claim_note})
+              continue
           await self.consider_incumbent(text)
         if (
             visible(reply.text)

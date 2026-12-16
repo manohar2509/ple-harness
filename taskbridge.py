@@ -983,6 +983,12 @@ def mcp_target(server_url: str, tail: str, query: str) -> str:
 class MCPError(RuntimeError):
   """Raised when an MCP server returns an HTTP/JSON-RPC error or bad reply."""
 
+  def __init__(self, message: str, *, outcome: str | None = None):
+    super().__init__(message)
+    # A transport failure after dispatch cannot prove that a mutator failed.
+    # Kept separate from wording, which varies between servers and proxies.
+    self.outcome = outcome
+
 
 class MCPClient:
   """Streamable-HTTP MCP client calling a task's MCP server via `Session.http`.
@@ -1013,6 +1019,10 @@ class MCPClient:
         "Accept": "application/json, text/event-stream",
     }
     self._ids = itertools.count(1)
+    self.catalog_complete = False
+    self.catalog_warning = "tools/list has not completed"
+    self.catalog_cursor: str | None = None
+    self.catalog_tools: list[dict[str, Any]] = []
 
   async def rpc(
       self,
@@ -1042,33 +1052,45 @@ class MCPClient:
     }
     if not notify:
       message["id"] = next(self._ids)
-    reply = await self.session.http(
-        self.url,
-        "POST",
-        dict(self.headers),
-        json.dumps(message).encode(),
-        timeout_sec=self.timeout_sec,
-    )
+    try:
+      payload = json.dumps(message, allow_nan=False).encode()
+    except (TypeError, ValueError, UnicodeError) as exc:
+      raise MCPError(f"{method}: invalid JSON request; not sent: {exc}", outcome="not_sent") from exc
+    if len(payload) > MAX_HTTP_BYTES:
+      raise MCPError(f"{method}: request body exceeds {MAX_HTTP_BYTES} bytes; not sent", outcome="not_sent")
+    try:
+      reply = await self.session.http(
+          self.url, "POST", dict(self.headers), payload,
+          timeout_sec=self.timeout_sec,
+      )
+    except (TaskError, OSError, TimeoutError) as exc:
+      # Session.http can fail while waiting on an evaluator/server response.
+      # Without positive pre-dispatch evidence, do not permit a blind replay.
+      raise MCPError(f"{method}: unknown outcome after dispatch: {exc}", outcome="unknown") from exc
     if reply.get("truncated"):
       raise MCPError(
-          f"{method}: the answer is larger than the protocol carries"
+          f"{method}: the answer is larger than the protocol carries", outcome="unknown"
       )
     for key, value in reply["headers"].items():
       if key.lower() == "mcp-session-id":
         self.headers["Mcp-Session-Id"] = value
-    if notify:
-      return None
     body = reply["body"].decode("utf-8", "replace")
     if reply["status"] >= 400:
-      raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}")
+      outcome = "rejected" if reply["status"] in (400, 401, 403, 404, 405, 413, 415, 422) else "unknown"
+      raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}", outcome=outcome)
+    if notify:
+      return None
     for answer in self.messages(body):
-      if answer.get("id") == message["id"]:
+      if type(answer.get("id")) is type(message["id"]) and answer.get("id") == message["id"]:
         if "error" in answer:
-          raise MCPError(f"{method}: {answer['error']}")
-        return (
-            answer["result"] if isinstance(answer.get("result"), dict) else {}
-        )
-    raise MCPError(f"{method}: no answer in {body[:300]!r}")
+          err = answer["error"]
+          code = err.get("code") if isinstance(err, dict) else None
+          rejected = code in (-32700, -32600, -32601, -32602)
+          raise MCPError(f"{method}: {err}", outcome="rejected" if rejected else "unknown")
+        if not isinstance(answer.get("result"), dict):
+          raise MCPError(f"{method}: malformed response result; expected an object", outcome="unknown")
+        return answer["result"]
+    raise MCPError(f"{method}: no answer in {body[:300]!r}", outcome="unknown")
 
   @staticmethod
   def messages(body: str) -> list[dict[str, Any]]:
@@ -1136,11 +1158,24 @@ class MCPClient:
       List of tool definition dictionaries with normalized `description` and
       `inputSchema` fields.
     """
-    tools, cursor = [], None
-    for _ in range(max_pages):
-      page = await self.rpc("tools/list", {"cursor": cursor} if cursor else {})
-      found = page.get("tools") if isinstance(page.get("tools"), list) else []
-      tools += [
+    tools: dict[str, dict[str, Any]] = {}
+    self.catalog_tools = []
+    cursor, seen, malformed = None, set(), False
+    self.catalog_complete = False
+    self.catalog_warning = "tools/list page limit reached"
+    for _ in range(max(0, max_pages)):
+      try:
+        page = await self.rpc("tools/list", {"cursor": cursor} if cursor else {})
+      except (MCPError, TaskError) as exc:
+        if not tools:
+          raise
+        self.catalog_warning = f"tools/list stopped before completion: {exc}"
+        break
+      if not isinstance(page.get("tools"), list):
+        self.catalog_warning = "tools/list response has no tools array"
+        break
+      found = page["tools"]
+      normalized = [
           {
               **t,
               "description": str(t.get("description") or ""),
@@ -1155,10 +1190,24 @@ class MCPClient:
           and isinstance(t.get("name"), str)
           and t["name"]
       ]
+      malformed = malformed or len(normalized) != len(found)
+      for item in normalized:
+        # Duplicate names across pages are one capability, not new aliases.
+        if item["name"] in tools and tools[item["name"]] != item:
+          malformed = True
+        tools.setdefault(item["name"], item)
+      self.catalog_tools = list(tools.values())
       cursor = page.get("nextCursor")
-      if not cursor:
+      if cursor is None or cursor == "":
+        self.catalog_complete = not malformed
+        self.catalog_warning = "invalid or conflicting tool definitions were omitted" if malformed else ""
         break
-    return tools
+      if not isinstance(cursor, str) or cursor in seen:
+        self.catalog_warning = "tools/list returned an invalid or repeated cursor"
+        break
+      seen.add(cursor)
+    self.catalog_cursor = cursor if isinstance(cursor, str) else None
+    return list(tools.values())
 
   async def call_tool(
       self, name: str, arguments: dict[str, Any]

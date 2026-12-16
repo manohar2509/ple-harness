@@ -53,7 +53,8 @@ WRITE_WORDS = frozenset({
 
 def is_read_only(tool: dict[str, Any]) -> bool:
   """Whether an MCP tool only reads, by its annotations or else its name."""
-  hint = (tool.get("annotations") or {}).get("readOnlyHint")
+  annotations = tool.get("annotations")
+  hint = annotations.get("readOnlyHint") if isinstance(annotations, dict) else None
   if isinstance(hint, bool):
     return hint
   words = re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", tool.get("name", ""))
@@ -107,7 +108,7 @@ class Actions:
       names.add("mcp_call")
     return names, vet
 
-  async def run_mcp(self, name: str, tool: dict[str, Any], server: Any, args: dict[str, Any]) -> str:
+  async def run_mcp(self, name: str, tool: dict[str, Any], server: Any, args: dict[str, Any], *, retry_after_observation: bool = False) -> str:
     """Calls an MCP tool; an identical repeat of a call that went through waits.
 
     A call that changes something is recorded with its outcome. When the model
@@ -125,31 +126,44 @@ class Actions:
       The tool's text, or the answer for a repeated call.
     """
     if not ACTION_LOG or is_read_only(tool):
-      return await server.call(tool["name"], args)
+      result = await server.call(tool["name"], args)
+      if is_read_only(tool) and not result.startswith("error: "):
+        if not hasattr(self, "_mcp_observations"):
+          self._mcp_observations = {}
+        self._mcp_observations[id(server)] = self._mcp_observations.get(id(server), 0) + 1
+      return result
     key = hashlib.sha1(
         json.dumps([name, args], sort_keys=True, default=str).encode()
     ).hexdigest()[:16]
     last = self.actions.get(key)
-    if last and last["status"] in ("ok", "unknown", "pending") and not last["warned"]:
+    if last and last["status"] in ("unknown", "pending"):
+      observed = getattr(self, "_mcp_observations", {}).get(id(server), 0) > last.get("observation_serial", 0)
+      if last["status"] == "pending" or not (retry_after_observation and observed):
+        return (
+            f"not run: the identical call to {name} at turn {last['turn']} has"
+            " an unknown outcome and may already have changed the application."
+            " Use a read-only MCP tool on the same server to inspect the intended effect. Only if"
+            " that evidence shows it did not happen, invoke mcp_call with"
+            " retry_after_observation=true to explicitly retry. Repeating the"
+            " original call alone does not authorize a replay."
+        )
+    if last and last["status"] == "ok" and not last["warned"]:
       last["warned"] = True
       if last["status"] == "ok":
         return (
             f"already done at turn {last['turn']}: the identical call to"
             f" {name} went through and was not run again. Its result was:\n"
-            f"{last['result']}\nIf you need it repeated on purpose, call it"
+            f"{last['result']}"
+            + (f"\nExact returned evidence: {last['result_ref']}" if last.get("result_ref") else "")
+            + "\nIf you need it repeated on purpose, call it"
             " again with the same arguments."
         )
-      return (
-          f"not run: the identical call to {name} at turn {last['turn']} may"
-          " have run (it timed out, the connection dropped after it was sent,"
-          " or it was cut off). Look at its effect with a read-only tool"
-          " first; if it did not run, call it again to repeat it."
-      )
     if ACTION_STRICT:
       # recorded before it is sent, so a call that never reports back counts
       self.actions[key] = {
           "turn": self.calls_made, "tool": name, "key": key,
           "status": "pending", "result": "", "warned": False,
+          "observation_serial": getattr(self, "_mcp_observations", {}).get(id(server), 0),
       }
     try:
       result = await server.call(tool["name"], args)
@@ -157,19 +171,28 @@ class Actions:
       kind = errors.classify(str(exc))
       # once the request was sent, a dropped connection says nothing about the
       # server: it may have committed
-      maybe = kind == "unknown outcome" or (ACTION_STRICT and kind == "transient")
-      await self.note_action(key, name, args, "unknown" if maybe else "error", str(exc))
+      outcome = getattr(exc, "outcome", None)
+      maybe = outcome == "unknown" if outcome else kind == "unknown outcome" or (ACTION_STRICT and kind == "transient")
+      await self.note_action(key, name, args, "unknown" if maybe else "error", str(exc), server=server)
+      if maybe and kind != "unknown outcome":
+        raise taskbridge.MCPError(f"unknown outcome: {exc}", outcome="unknown") from exc
       raise
     if result.startswith("error: "):
       kind = errors.classify(result)
-      maybe = kind == "unknown outcome" or (ACTION_STRICT and kind == "transient")
+      # isError is an application execution error, not proof that nothing was
+      # committed. A tool may have completed part of a compound operation.
+      maybe = kind == "unknown outcome" or (ACTION_STRICT and (kind == "transient" or getattr(result, "is_error", False)))
       status = "unknown" if maybe else "error"
+      if maybe and hasattr(result, "is_error"):
+        result.outcome = "unknown"
     else:
       status = "ok"
-    await self.note_action(key, name, args, status, result)
+    await self.note_action(key, name, args, status, result, server=server)
+    if hasattr(result, "raw"):
+      result.action_key = key
     return result
 
-  async def note_action(self, key: str, name: str, args: dict[str, Any], status: str, result: str) -> None:
+  async def note_action(self, key: str, name: str, args: dict[str, Any], status: str, result: str, *, server: Any = None) -> None:
     """Records a call in memory and in the log file in the task container."""
     entry = {
         "turn": self.calls_made,
@@ -178,6 +201,7 @@ class Actions:
         "status": status,
         "result": clip(result, 600),
         "warned": False,
+        "observation_serial": getattr(self, "_mcp_observations", {}).get(id(server), 0),
     }
     self.actions[key] = entry
     line = json.dumps({**{k: v for k, v in entry.items() if k != "warned"},

@@ -25,11 +25,12 @@ import re
 import shlex
 import taskbridge
 from typing import Any
+from config import MAX_DIRECT_MCP, MCP_CATALOG_CHARS
 from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
 from core.actions import is_read_only
-from core.util import schema_problems, clip, encode_image, parse_region, unique_name
+from core.util import schema_problems, clip, encode_image, parse_region, unique_name, parse_arguments
 
 
 def tool(
@@ -167,8 +168,21 @@ MCP_TOOLS = [
         ["tool", "arguments"],
         tool={"type": "string", "description": "The tool's name as listed."},
         arguments={"type": "object"},
+        retry_after_observation={
+            "type": "boolean",
+            "description": "Explicitly retry an identical mutation with an unknown outcome, only after a read-only MCP call established it did not happen.",
+        },
     ),
 ]
+
+
+class MCPResult(str):
+  """Text plus evidence belonging to this invocation, never a later result."""
+
+  def __new__(cls, text: str, *, images=(), raw=None, is_error=False):
+    value = super().__new__(cls, text)
+    value.images, value.raw, value.is_error = list(images), raw, is_error
+    return value
 
 
 class MCPServer(taskbridge.MCPClient):
@@ -187,11 +201,9 @@ class MCPServer(taskbridge.MCPClient):
 
   @staticmethod
   def whole(text: str, what: str) -> str:
-    """Returns `text` whole, so the output guard saves all of it, up to 5M characters."""
+    """Returns accepted text whole, so the output guard can save exact evidence."""
     if not CLIP_MARK:
       return text[:TOOL_RESULT_CHARS]
-    if len(text) > 5_000_000:
-      return text[:5_000_000] + f"\n[{what} cut at 5000000 of {len(text)} characters]"
     return text
 
   async def call(self, name: str, arguments: dict[str, Any]) -> str:
@@ -238,11 +250,43 @@ class MCPServer(taskbridge.MCPClient):
         # a text message beside a returned id or object: both are kept
         parts.append("[structured result] " + self.whole(shown, "structured result"))
     text = "\n".join(parts) or "(no content)"
-    return f"error: {text}" if result.get("isError") else text
+    rich = any(isinstance(item, dict) and item.get("type") != "text" for item in content)
+    return MCPResult(
+        f"error: {text}" if result.get("isError") else text,
+        images=self.images,
+        raw=result if MCP_EVIDENCE and (rich or structured is not None or result.get("_meta")) else None,
+        is_error=bool(result.get("isError")),
+    )
 
 
 class Tools:
   """The tools the model calls, and the task's MCP servers."""
+
+  def defer_mcp_tools(self, error: str) -> bool:
+    """Recovers once from a demonstrated native MCP schema/menu refusal.
+
+    The registry and broker remain intact. Ordinary requests keep the startup
+    menu frozen; only an endpoint's schema/count rejection changes its epoch.
+    """
+    refusal = re.search(
+        r"(?:invalid|unsupported|unrecognized)\s+(?:json\s+)?schema[^\n]{0,160}(?:function|tool)"
+        r"|(?:tool|function)[^\n]{0,160}(?:input.?schema|json.?schema|schema)"
+        r"|(?:tools|functions)\[\d+\][^\n]{0,160}(?:parameters|schema)"
+        r"|too many\s+(?:tools|functions)"
+        r"|(?:tools|functions)[^\n]{0,160}(?:array too long|maximum length|max.?items|maximum (?:number|count))",
+        str(error), re.I,
+    )
+    native = [t for t in self.tools if t.get("function", {}).get("name") in self.mcp]
+    if not refusal or not native:
+      return False
+    self.tools = [t for t in self.tools if t.get("function", {}).get("name") not in self.mcp]
+    note = "The endpoint refused native MCP schemas/count. Every registered task tool remains available through mcp_find and mcp_call."
+    self.mcp_note = getattr(self, "mcp_note", "") + "\n" + note
+    if hasattr(self, "messages"):
+      self.messages.append({"role": "user", "content": note})
+    if hasattr(self, "event"):
+      self.event("mcp_defer", native_removed=len(native), registry_size=len(self.mcp))
+    return True
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Runs a tool call and classifies a failure (`TOOL_ERROR_CLASSES`).
@@ -268,11 +312,17 @@ class Tools:
     Returns:
       The tool output or error string.
     """
-    await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    keys = sorted(str(key) for key in args) if isinstance(args, dict) else []
+    await self.session.log(f"tool={name} argument_keys={keys} argument_chars={len(json.dumps(args))}")
     try:
+      retry_after_observation = False
       if name == "mcp_call":
-        name, args = str(args.get("tool", "")), args.get("arguments") or {}
-        args = json.loads(args) if isinstance(args, str) else args
+        retry_after_observation = args.get("retry_after_observation") is True
+        name, args = str(args.get("tool", "")), args.get("arguments", {})
+        if isinstance(args, str):
+          args = parse_arguments({"arguments": args})
+          if isinstance(args, str):
+            return args
         if name not in self.mcp:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
@@ -291,8 +341,28 @@ class Tools:
           # a call may not run into the time kept for the final summary
           left = self.session.time_left()
           server.timeout_sec = 300 if left is None else max(5, min(300, int(left - self.finish_margin)))
-        out = await self.guard(await self.run_mcp(name, t, server, args))
-        saved = await self.show_mcp_images(name, server)
+        result = await self.run_mcp(name, t, server, args, retry_after_observation=retry_after_observation)
+        receipt = ""
+        if getattr(result, "raw", None) is not None:
+          record = await self.save_evidence(json.dumps(result.raw), suffix=".json")
+          if record is not None:
+            result.raw_archive_path = record["path"]
+            action_key = getattr(result, "action_key", None)
+            if action_key in self.actions:
+              self.actions[action_key]["result_ref"] = record["path"]
+            receipt = f"\n[exact MCP result saved to {record['path']}; sha256={record['sha256']}; read it for full structured content and media]"
+          else:
+            receipt = "\n[exact MCP result could not be saved; the displayed projection may omit media or metadata]"
+            self.mcp_evidence_unknown = getattr(self, "mcp_evidence_unknown", 0) + 1
+        out = await self.guard(result)
+        if getattr(result, "outcome", None) == "unknown" and out.startswith("error: "):
+          out = "error: unknown outcome: " + out[len("error: "):]
+        out += receipt
+        if is_read_only(t) and not result.startswith("error: ") and result.strip() != "(no content)":
+          self.inspection_ok = getattr(self, "inspection_ok", 0) + 1
+        if is_read_only(t) and not result.startswith("error: ") and set(self.mcp_terms(t.get("name", ""))) & {"search", "query", "find"}:
+          self.searches_ok = getattr(self, "searches_ok", 0) + 1
+        saved = await self.show_mcp_images(name, server, result)
         if saved:
           out += "\n[the image is saved at " + ", ".join(saved) + "; view_image can open it again]"
         return out
@@ -319,11 +389,29 @@ class Tools:
           "view_image": self.view_image,
           "record_requirements": self.record_requirements,
       }.get(name)
-      return (
-          await self.guard(await handler(**args))
-          if handler
-          else f"error: there is no tool named {name}"
-      )
+      if not handler:
+        return f"error: there is no tool named {name}"
+      result = await handler(**args)
+      inspected = name in ("read_file", "view_image") and not result.startswith("error: ")
+      if name == "bash" and result.startswith("exit code 0\n") and not result.endswith("\n(no output)"):
+        command = str(args.get("command", ""))
+        inspected = bool(re.search(
+            r"(?:^|[;&|\n])\s*(?:cat|head|tail|grep|rg|pdftotext|unzip|file|xxd|wc)\b"
+            r"|(?:^|[;&|\n])\s*sed\b[^\n]*-n"
+            r"|(?:^|[;&|\n])\s*python[23]?\b[\s\S]*(?:read|load|open|docx|pdf|xlsx|zipfile|Image|pptx)", command))
+      if name == "bash" and re.match(r"exit code [01]\n", result):
+        command = str(args.get("command", ""))
+        if re.search(r"(?:^|[;&|\n])\s*(?:rg|grep)\b|(?:^|[;&|\n])\s*find\b[^\n]*-(?:name|iname|path|ipath)\b", command):
+          self.searches_ok = getattr(self, "searches_ok", 0) + 1
+      if inspected:
+        self.inspection_ok = getattr(self, "inspection_ok", 0) + 1
+      return await self.guard(result)
+    except taskbridge.MCPError as exc:
+      if TOOL_ERROR_CLASSES and exc.outcome in ("unknown", "not_sent", "rejected"):
+        kind = "unknown outcome" if exc.outcome == "unknown" else "permanent"
+        hint = errors.HINTS.get(kind)
+        return f"error[{kind}]: {exc}" + (f" ({hint})" if hint else "")
+      return f"error: {exc}"
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -543,27 +631,28 @@ class Tools:
       data += await self.session.read_file(part)
     return data
 
-  async def show_mcp_images(self, name: str, server: Any) -> list[str]:
+  async def show_mcp_images(self, name: str, server: Any, result: Any = None) -> list[str]:
     """Saves the images an MCP result carried and queues them for the model to see.
 
     Returns:
       The paths of the saved copies.
     """
-    images, server.images = getattr(server, "images", []), []
+    images = getattr(result, "images", getattr(server, "images", []))
+    server.images = []
     paths = []
     for mime, data in images:
-      raw = base64.b64decode(data)
+      try:
+        raw = base64.b64decode(data, validate=True)
+      except (ValueError, TypeError):
+        continue  # the raw receipt keeps malformed media for diagnosis
       if MCP_IMAGE_SAVE:
         # the only copy of what the app drew: kept when the picture leaves the context
         ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "bin")
-        self.saved_outputs += 1
-        path = f"{OUTPUT_DIR}/img_{self.saved_outputs:04d}.{ext}"
-        try:
-          await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
-          await self.session.write_file(path, raw)
-          paths.append(path)
-        except taskbridge.TaskError:
-          path = None
+        record = await self.save_evidence(raw, suffix=f".{ext}")
+        if record is not None:
+          paths.append(record["path"])
+        elif not getattr(result, "raw_archive_path", None):
+          self.mcp_evidence_unknown = getattr(self, "mcp_evidence_unknown", 0) + 1
       if VIEW_TOOL not in self.tools or len(self.pending_images) >= MAX_IMAGES:
         continue
       try:
@@ -692,214 +781,273 @@ class Tools:
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   async def connect_mcp(self, read_only: bool = False) -> str:
-    """Connects to the task's MCP servers and registers their tools.
+    """Builds one bounded, frozen native menu plus a complete local MCP broker."""
+    specs = sorted(self.session.mcp_servers, key=lambda s: (str(s.get("name", "")), str(s.get("url", ""))))
+    semaphore = asyncio.Semaphore(4)
 
-    Exposes a small set of MCP tools directly as OpenAI functions; for larger
-    tool sets, lists their names in the system prompt and exposes `mcp_find`
-    and `mcp_call`.
+    async def connect(spec):
+      async with semaphore:
+        server = MCPServer(self.session, spec)
+        left = self.session.time_left()
+        startup_limit = 60 if left is None else max(1, min(60, int(left - 5)))
+        server.timeout_sec = startup_limit
+        try:
+          await asyncio.wait_for(server.start(), startup_limit)
+          return server, None
+        except (taskbridge.TaskError, RuntimeError, ValueError, TimeoutError) as exc:
+          if getattr(server, "catalog_tools", None):
+            server.tools = server.catalog_tools
+            server.catalog_complete = False
+            server.catalog_warning = f"discovery deadline/failure after partial catalog: {type(exc).__name__}"
+            return server, None
+          return server, f"{type(exc).__name__}: {exc}"
 
-    Returns:
-      The system-prompt section describing the available MCP tools.
-    """
-    for spec in self.session.mcp_servers:
-      server = MCPServer(self.session, spec)
-      try:
-        await server.start()
-      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
-        await self.session.log(f"MCP server {server.name} unavailable: {exc}")
+    self.mcp_catalog_status = []
+    for server, failure in await asyncio.gather(*(connect(spec) for spec in specs)):
+      if failure:
+        await self.session.log(f"MCP server {server.name} unavailable: {failure}")
+        self.mcp_catalog_status.append(f"{server.name}: unavailable ({failure[:200]})")
         continue
-      for t in server.tools:
+      for t in sorted(server.tools, key=lambda t: t["name"]):
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
         self.mcp[unique_name(name, self.mcp)] = (server, t)
-      await self.session.log(
-          f"MCP server {server.name}: {len(server.tools)} tools"
-      )
+      complete = getattr(server, "catalog_complete", True)
+      status = "complete" if complete else "INCOMPLETE: " + getattr(server, "catalog_warning", "pagination did not finish")
+      self.mcp_catalog_status.append(f"{server.name}: {len(server.tools)} tools, {status}")
+      await self.session.log(f"MCP server {server.name}: {len(server.tools)} tools, {status}")
     if read_only:
-      # a checker reads back what the worker did; it changes nothing
       self.mcp = {n: v for n, v in self.mcp.items() if is_read_only(v[1])}
     if not self.mcp:
-      return ""
-    functions = [
-        {
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": (t.get("description") or t["name"])[:1024],
-                "parameters": (
-                    {
-                        k: v
-                        for k, v in (t.get("inputSchema") or {}).items()
-                        if k != "$schema"
-                    }
-                    or {"type": "object", "properties": {}}
-                ),
-            },
-        }
-        for name, (_, t) in self.mcp.items()
-    ]
-    if (
-        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
-        and len(self.tools) + len(functions) <= MAX_TOOLS
-    ):
-      self.tools += functions
-      return MCP_DIRECT
-    self.tools += MCP_TOOLS
+      return "" if not specs else "Task MCP capabilities unavailable or empty. " + "; ".join(self.mcp_catalog_status)[:MCP_CATALOG_CHARS]
+
+    functions = {}
+    for name, (_, t) in self.mcp.items():
+      functions[name] = {
+          "type": "function", "function": {
+              "name": name,
+              "description": (t.get("description") or t["name"])[:1024],
+              "parameters": {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
+                  or {"type": "object", "properties": {}},
+          },
+      }
+    # Keep the broker reachable even when every task function fits natively.
+    # A native menu never changes after startup, preserving request cache prefixes.
+    existing = {t["function"]["name"] for t in self.tools}
+    self.tools += [t for t in MCP_TOOLS if t["function"]["name"] not in existing]
+    limit = max(0, min(MAX_DIRECT_MCP, MAX_TOOLS - len(self.tools)))
+    budget = max(0, DIRECT_MCP_CHARS)
+    if self.context_window:
+      budget = min(budget, max(0, int(self.context_window * 4 * 0.06)))
+    if len(functions) <= limit and len(json.dumps(list(functions.values()))) <= budget:
+      selected = list(functions)
+    else:
+      ranked = self.rank_mcp(self.session.instruction)
+      selected, used = [], 2
+      # Include an observation capability from the same service for a selected
+      # mutator, when available. All omitted tools stay reachable via the broker.
+      ordered = []
+      for (name, (server, t)), _ in ranked:
+        if name not in ordered:
+          ordered.append(name)
+        if not is_read_only(t):
+          readers = [n for (n, (s, x)), _ in ranked if s is server and is_read_only(x)]
+          if readers and readers[0] not in ordered:
+            ordered.append(readers[0])
+      for name in ordered:
+        size = len(json.dumps(functions[name])) + 2
+        if len(selected) >= limit:
+          break
+        if used + size <= budget:
+          selected.append(name)
+          used += size
+    self.tools += [functions[name] for name in selected]
+    if len(selected) == len(functions) and all("INCOMPLETE" not in x and "unavailable" not in x for x in self.mcp_catalog_status):
+      return MCP_DIRECT + "\nAll task functions are direct; mcp_find and mcp_call also inspect or invoke the complete registry."
+
     servers: dict[str, list[str]] = {}
     for name, (server, _) in self.mcp.items():
       servers.setdefault(server.name, []).append(name)
+    lines = [f"{len(self.mcp)} registered tools; {len(selected)} direct functions; every registered tool is callable with mcp_call."]
     if CATALOG_BOUNDED and len(self.mcp) > CATALOG_MAX_NAMES:
-      lines = []
-      for s, names in servers.items():
+      for server, names in servers.items():
         groups: dict[str, list[str]] = {}
-        for n in names:
-          rest = n[len(s) + 2:] if n.startswith(s + "__") else n
-          groups.setdefault(re.split(r"[_-]", rest)[0] or rest, []).append(n)
+        for name in names:
+          original = self.mcp[name][1]["name"]
+          groups.setdefault(re.split(r"[_-]", original)[0] or original, []).append(name)
         shown = "; ".join(
-            f"{g}_* ({len(v)}: {', '.join(x[len(s) + 2:] for x in v[:3])}"
+            f"{g[:64]}_* ({len(v)}: {', '.join(x[len(server) + 2:] for x in v[:3])}"
             + (", ..." if len(v) > 3 else "") + ")"
-            for g, v in sorted(groups.items(), key=lambda kv: -len(kv[1]))[:30]
+            for g, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]
         )
-        lines.append(f"{s}: {len(names)} tools in {len(groups)} groups: {shown}")
-      lines.append("Call mcp_find with * to list the names, or with words to see a tool's parameters.")
-      return MCP_CATALOG.format(catalog="\n".join(lines))
-    return MCP_CATALOG.format(
-        catalog="\n".join(
-            f"{s}: {', '.join(names)}" for s, names in servers.items()
-        )
-    )
+        lines.append(f"{server}: {len(names)} tools in {len(groups)} groups: {shown}")
+    else:
+      lines += [f"{server}: {', '.join(names)}" for server, names in servers.items()]
+    lines += self.mcp_catalog_status
+    lines.append("Call mcp_find with * and cursor to enumerate all registered names, or with words/exact name to inspect schemas. INCOMPLETE catalogs cannot support claims that a capability is absent.")
+    catalog = "\n".join(lines)
+    if CATALOG_BOUNDED and len(catalog) > MCP_CATALOG_CHARS:
+      suffix = "\n[Overview abbreviated. mcp_find query=* enumerates every registered tool and catalog completeness.]"
+      catalog = catalog[:max(0, MCP_CATALOG_CHARS - len(suffix))] + suffix
+    return MCP_CATALOG.format(catalog=catalog)
+
+  @staticmethod
+  def mcp_terms(text: str) -> list[str]:
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    out = []
+    for word in re.split(r"[^A-Za-z0-9]+", text.lower()):
+      if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+      if word:
+        out.append(word)
+    return out
+
+  def rank_mcp(self, query: str) -> list:
+    """Indexes full original names and nested schemas once per local registry."""
+    key = tuple((name, id(t)) for name, (_, t) in self.mcp.items())
+    if getattr(self, "_mcp_index_key", None) != key:
+      index, df = {}, {}
+      for name, (server, t) in self.mcp.items():
+        weighted: dict[str, float] = {}
+        def add(value, weight):
+          for word in self.mcp_terms(str(value)):
+            weighted[word] = weighted.get(word, 0.0) + weight
+        add(name, 3); add(t.get("name", ""), 3); add(t.get("title", ""), 3)
+        add(getattr(server, "name", ""), 2); add(t.get("description", ""), 1)
+        def schema_terms(schema, depth=0):
+          if not isinstance(schema, dict) or depth > 64:
+            return
+          add(schema.get("description", ""), 0.5)
+          required = schema.get("required") or []
+          for field, value in schema.items():
+            if field in ("properties", "$defs", "definitions") and isinstance(value, dict):
+              for prop, spec in value.items():
+                add(prop, 2 if prop in required else 1)
+                schema_terms(spec, depth + 1)
+            elif field in ("items", "additionalProperties") and isinstance(value, dict):
+              schema_terms(value, depth + 1)
+            elif field in ("anyOf", "oneOf", "allOf", "prefixItems") and isinstance(value, list):
+              for spec in value:
+                schema_terms(spec, depth + 1)
+            elif field == "enum" and isinstance(value, list):
+              for enum in value:
+                add(enum, 1)
+            elif field == "const":
+              add(value, 1)
+        schema_terms(t.get("inputSchema") or {})
+        index[name] = weighted, sum(weighted.values())
+        for word in weighted:
+          df[word] = df.get(word, 0) + 1
+      self._mcp_index_key, self._mcp_index, self._mcp_df = key, index, df
+    index, df = self._mcp_index, self._mcp_df
+    docs = len(index)
+    average = (sum(length for _, length in index.values()) / max(1, docs)) or 1.0
+    stop = {"the", "a", "an", "of", "to", "for", "in", "on", "and", "or", "with", "do", "it", "please", "tool", "task", "use", "using"}
+    terms = set(self.mcp_terms(query)) - stop
+    ranked = []
+    for name, entry in self.mcp.items():
+      t = entry[1]
+      exact = query.casefold() in (name.casefold(), str(t.get("name", "")).casefold())
+      weighted, length = index[name]
+      score = 0.0
+      for word in terms:
+        tf = weighted.get(word, 0.0)
+        if tf:
+          score += (math.log(1 + (docs - df[word] + 0.5) / (df[word] + 0.5)) * tf * 2.2 /
+                    (tf + 1.2 * (0.5 + 0.5 * length / average))) if RANK_BM25 else min(tf, 4)
+      if exact or score:
+        # Exact lookup must dominate any long fuzzy query or large catalog.
+        ranked.append(((name, entry), score + (1e9 if exact else 0)))
+    return sorted(ranked, key=lambda item: (-item[1], item[0][0]))
 
   def find_mcp2(self, query: str, cursor: Any = None, part: Any = None) -> str:
-    """Finds task tools by name, title, parameters and enums, with counts and paging.
-
-    Args:
-      query: Tool name or words; empty or `*` lists the tools grouped by server.
-      cursor: Number of matches already seen.
-      part: For one exact tool name, the character offset in its schema, when
-        the schema was too large for one answer.
-
-    Returns:
-      The matches that fit, how many there are in all, and how to see the rest.
-    """
+    """Returns a bounded page with an explicit cursor and exact schema fallback."""
     try:
-      cursor = max(int(cursor or 0), 0)
-      part = max(int(part or 0), 0)
-    except (TypeError, ValueError):
-      return "error: cursor and part must be whole numbers"
+      if isinstance(cursor, bool) or isinstance(part, bool):
+        raise ValueError
+      cursor = int(cursor or 0)
+      part = int(part or 0)
+      if cursor < 0 or part < 0:
+        raise ValueError
+    except (TypeError, ValueError, OverflowError):
+      return "error: cursor and part must be nonnegative whole numbers"
     query = (query or "").strip()
+    budget = max(1024, TOOL_RESULT_CHARS)
+    status = getattr(self, "mcp_catalog_status", [])
+    incomplete = [line for line in status if "INCOMPLETE" in line or "unavailable" in line]
+    warning = "\n[Catalog incomplete: " + "; ".join(incomplete)[:min(1500, budget // 4)] + "]" if incomplete else ""
     if query in ("", "*", "all", "list"):
-      groups: dict[str, list[str]] = {}
-      for name, (server, _) in self.mcp.items():
-        groups.setdefault(getattr(server, "name", "?"), []).append(name)
-      lines = [f"{len(self.mcp)} tools in {len(groups)} group(s); ask by name or words for the schemas:"]
+      entries = sorted(self.mcp.items())
+      total = len(entries)
+      if cursor >= total and total:
+        return f"[no tools remain at cursor={cursor}; total={total}; restart with cursor=0]" + warning
+      groups, used, returned = {}, 0, 0
+      for name, (server, _) in entries[cursor:]:
+        if returned >= 60 or (returned and used + len(name) + 160 > budget - len(warning) - 600):
+          break
+        group = str(getattr(server, "name", "?"))[:128]
+        groups.setdefault(group, []).append(name)
+        used += len(name) + 160
+        returned += 1
+      lines = [f"{total} tools in {len({getattr(s, 'name', '?') for s, _ in self.mcp.values()})} group(s); showing {cursor + 1 if returned else 0}-{cursor + returned}; ask by name or words for the schemas:"]
       for group, names in groups.items():
-        shown = ", ".join(names[cursor:cursor + 60])
-        lines.append(f"{group} ({len(names)}): {shown}" + (f" ... and {len(names) - cursor - 60} more (cursor={cursor + 60})" if len(names) - cursor > 60 else ""))
-      return clip("\n".join(lines), TOOL_RESULT_CHARS)
+        count = sum(str(getattr(s, "name", "?"))[:128] == group for s, _ in self.mcp.values())
+        lines.append(f"{group} ({count}): {', '.join(names)}")
+      if cursor + returned < total:
+        lines.append(f"[{total - cursor - returned} more tools: ask with the same query and cursor={cursor + returned}]")
+      else:
+        lines.append("[no more tools]")
+      return "\n".join(lines) + warning
 
-    def words_of(text: str) -> set[str]:
-      return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if w}
-
-    def facts(name: str, t: dict) -> tuple[str, str]:
-      schema = t.get("inputSchema") or {}
-      props = schema.get("properties") or {}
-      pieces = []
-      for key, spec in props.items() if isinstance(props, dict) else []:
-        pieces.append(str(key))
-        if isinstance(spec, dict):
-          pieces.append(str(spec.get("description") or ""))
-          pieces += [str(v) for v in spec.get("enum") or []][:30]
-      head = f"{name} {t.get('name') or ''} {t.get('title') or ''}"
-      return head.lower(), f"{head} {t.get('description') or ''} {' '.join(pieces)}".lower()
-
-    qwords = words_of(query)
-
-    def terms(text: str) -> list[str]:
-      # camelCase and snake_case split, a plural folded to its singular
-      text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
-      out = []
-      for w in re.split(r"[^A-Za-z0-9]+", text.lower()):
-        if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
-          w = w[:-1]
-        if w:
-          out.append(w)
-      return out
-
-    index = {}
-    for name, (_, t) in self.mcp.items():
-      schema = t.get("inputSchema") or {}
-      props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-      required = set(schema.get("required") or [])
-      weighted: dict[str, float] = {}
-      def add(text, weight):
-        for w in terms(str(text)):
-          weighted[w] = weighted.get(w, 0.0) + weight
-      add(name, 3); add(t.get("name") or "", 3); add(t.get("title") or "", 3)
-      add(t.get("description") or "", 1)
-      for key, spec in props.items():
-        add(key, 2 if key in required else 1)
-        if isinstance(spec, dict):
-          add(spec.get("description") or "", 0.5)
-          add(" ".join(str(v) for v in (spec.get("enum") or [])[:30]), 1)
-      index[name] = (weighted, sum(weighted.values()))
-    if RANK_BM25:
-      docs = len(index)
-      average = (sum(n for _, n in index.values()) / docs) or 1.0
-      df: dict[str, int] = {}
-      for weighted, _ in index.values():
-        for w in weighted:
-          df[w] = df.get(w, 0) + 1
-    qterms = terms(query)
-
-    def score(item):
-      name, (_, t) = item
-      exact = (query == name or query == t.get("name")) * 100
-      if not RANK_BM25:
-        head, body = facts(name, t)
-        hw, bw = words_of(head), words_of(body)
-        return exact + sum(w in hw for w in qwords) * 3 + sum(w in bw for w in qwords)
-      weighted, length = index[name]
-      k1, b, total = 1.2, 0.5, 0.0
-      for w in set(qterms):
-        tf = weighted.get(w, 0.0)
-        if not tf:
-          continue
-        idf = math.log(1 + (docs - df[w] + 0.5) / (df[w] + 0.5))
-        total += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * length / average))
-      return exact + total
-
-    ranked = [(item, score(item)) for item in self.mcp.items()]
-    ranked = [pair for pair in sorted(ranked, key=lambda p: -p[1]) if pair[1] > 0]
+    ranked = self.rank_mcp(query)
+    if not ranked:
+      return f"no tool matches {query!r}; ask with * to enumerate the registered tools" + warning
+    # An exact alias is an authoritative lookup, independent of lexical ranking.
+    exact_alias = next((item for item in ranked if item[0][0].casefold() == query.casefold()), None)
+    if exact_alias:
+      ranked = [exact_alias]
+    else:
+      exact_originals = [item for item in ranked if str(item[0][1][1].get("name", "")).casefold() == query.casefold()]
+      if exact_originals:
+        ranked = exact_originals
     total = len(ranked)
-    if not total:
-      return f"no tool matches {query!r}; ask with * to list the tools by server"
-    exact = ranked[0][1] >= 100
-    if exact and (part or len(json.dumps(ranked[0][0][1][1].get("inputSchema") or {})) > TOOL_RESULT_CHARS):
-      name, (_, t) = ranked[0][0]
-      schema = json.dumps(t.get("inputSchema") or {})
-      piece = schema[part:part + TOOL_RESULT_CHARS - 600]
-      more = len(schema) - part - len(piece)
-      return (
-          f"{name}: {(t.get('description') or '')[:400]}\nparameters (characters {part}-{part + len(piece)} of {len(schema)}):"
-          f" {piece}"
-          + (f"\n[{more} more characters: ask again with the same query and part={part + len(piece)}]" if more > 0 else "")
-      )
-    chosen = ranked[cursor:cursor + 8]
+    exact = ranked[0][1] >= 1e9 and total == 1
+    if part and not exact:
+      return "error: part requires one exact alias; first select a tool from the matches"
+    if cursor >= total:
+      return f"[no matches remain at cursor={cursor}; total={total}; restart with cursor=0]" + warning
+
+    def block(name, server, t):
+      return (f"{name}: {t.get('description') or t.get('name') or ''}\n"
+              f"original name: {t.get('name')}; server: {getattr(server, 'name', '?')}\n"
+              f"annotations: {json.dumps(t.get('annotations') or {})}\n"
+              f"parameters: {json.dumps(t.get('inputSchema') or {})}")
+
+    payload_budget = budget - len(warning) - 600
+    if exact:
+      name, (server, t) = ranked[0][0]
+      whole = block(name, server, t)
+      if part or len(whole) > payload_budget:
+        if part >= len(whole):
+          return f"{name}: no more characters at part={part}; total={len(whole)}" + warning
+        piece = whole[part:part + payload_budget]
+        end = part + len(piece)
+        return (f"{name}: exact tool record excerpt (characters {part}-{end} of {len(whole)}):\n{piece}"
+                + (f"\n[{len(whole) - end} more characters: ask with the same exact query and part={end}]" if end < len(whole) else "\n[end of exact tool record]")
+                + warning)
     found, used = [], 0
-    for (name, (_, t)), _ in chosen:
-      block = (
-          f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
-          f" {json.dumps(t.get('inputSchema') or {})}"
-      )
-      if found and used + len(block) > TOOL_RESULT_CHARS:
+    for (name, (server, t)), _ in ranked[cursor:cursor + 8]:
+      shown = block(name, server, t)
+      if found and used + len(shown) + 2 > payload_budget:
         break
-      if len(block) > TOOL_RESULT_CHARS:
-        block = block[:TOOL_RESULT_CHARS - 300] + f"\n[schema cut: ask for {name!r} by its exact name for the rest]"
-      found.append(block)
-      used += len(block) + 2
+      if len(shown) > payload_budget:
+        shown = (shown[:max(0, payload_budget - 160)]
+                 + f"\n[record excerpt: ask for {name!r} by exact alias and part=0 to retrieve the complete description/schema]")
+      found.append(shown)
+      used += len(shown) + 2
     left = total - cursor - len(found)
     header = f"[matches {cursor + 1}-{cursor + len(found)} of {total}"
     header += f"; {left} more: ask again with cursor={cursor + len(found)}]" if left > 0 else "; no more]"
-    return header + "\n" + "\n\n".join(found)
+    return header + "\n" + "\n\n".join(found) + warning
 
   def find_mcp(self, query: str) -> str:
     """Finds MCP tools matching `query` and formats their schemas.

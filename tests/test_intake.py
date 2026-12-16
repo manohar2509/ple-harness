@@ -1,4 +1,5 @@
 import json, os, subprocess, sys, tempfile, zipfile
+import hashlib
 HARNESS = os.environ.get("HARNESS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); sys.path.insert(0, HARNESS)
 import intake
 res = []
@@ -78,3 +79,26 @@ it.root = "/w"; it.saw('{"path": "Geometry/section.png"}', "view_image", "image 
 check("viewing it counts as opened", "Geometry/section.png" not in [d["path"] for d in it.unread()])
 it = _in.Intake(out); it.add_images("Write the memo.")
 check("a task that speaks of no picture adds none", [d["path"] for d in it.unread()] == ["a.txt"])
+
+# A source can diverge beyond the extraction limit; it must not merge with its
+# earlier revision, and source-cache identity must cover the complete bytes.
+d4 = tempfile.mkdtemp()
+prefix = b"shared contents\n" * 340000
+for name, tail in (("rev_a.txt", b"limit=9"), ("rev_b.txt", b"limit=12")):
+    open(os.path.join(d4, name), "wb").write(prefix + tail)
+subprocess.run(intake.command(d4, "Check the limit", True), shell=True, check=True)
+idx = json.load(open(intake.INDEX_PATH))
+check("revisions past the extraction limit keep distinct source identities", len(idx["docs"]) == 2)
+for doc in idx["docs"]:
+    expected = hashlib.sha256(open(os.path.join(d4, doc["path"]), "rb").read()).hexdigest()
+    observed = open(f"{intake.TEXT_DIR}/{doc['path']}.txt.sha256").read()
+    check("source cache digest covers every source byte", observed == expected == doc["source_sha256"])
+
+# Terms after the ranking-preview limit must still find their source.
+d5 = tempfile.mkdtemp()
+open(d5 + "/spec.txt", "w").write("general text\n" * 40000 + "Governing Zirconium limit is 42 MPa.\n")
+subprocess.run(intake.command(d5, "Check Zirconium", True), shell=True, check=True)
+idx = json.load(open(intake.INDEX_PATH))
+check("ranking includes governing terms after the preview boundary", bool(idx["docs"][0]["hits"]) and "42 MPa" in idx["docs"][0]["passage"])
+print(f"{sum(res)}/{len(res)}")
+raise SystemExit(0 if all(res) else 1)

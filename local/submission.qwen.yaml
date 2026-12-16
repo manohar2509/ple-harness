@@ -21,6 +21,7 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 # Qwen3.6-35B on llama.cpp (CPU): a 32,768-token window, slow to read. Keep tool results small and compact late.
 env:
+  MODEL_CONTEXT_TOKENS: "32768"
   REASONING_EFFORT: "off"
   MAX_OUTPUT_TOKENS: "4096"
   COMPACT_AT_TOKENS: "22000"

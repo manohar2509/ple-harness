@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import posixpath
 import re
 import openai
@@ -31,6 +33,63 @@ from core.util import named_outputs, clip, image_parts, visible
 class Context:
   """Keeps the conversation inside the model's window: compaction, images, output guard."""
 
+  async def save_evidence(self, text: str | bytes, suffix: str = ".txt") -> dict | None:
+    """Saves an exact task-local copy before a lossy context transformation.
+
+    Only hashes and paths are retained in the harness process. Chunked writes
+    stay below the taskbridge HTTP body limit, including base64 overhead. A
+    failed or partial write is never advertised as a recoverable result.
+    """
+    data = text.encode("utf-8", "replace") if isinstance(text, str) else text
+    digest = hashlib.sha256(data).hexdigest()
+    archives = getattr(self, "_evidence_archives", None)
+    if archives is None:
+      self._evidence_archives = archives = {}
+    key = (digest, suffix)
+    if key in archives:
+      return archives[key]
+    used = getattr(self.session, "_context_archive_bytes", 0)
+    quota = max(0, int(os.environ.get("CONTEXT_ARCHIVE_BYTES", "268435456")))
+    if used + len(data) > quota:
+      if not getattr(self.session, "_context_archive_quota_logged", False):
+        await self.session.log(f"context: archive byte budget exhausted ({used} of {quota} bytes reserved)")
+        self.session._context_archive_quota_logged = True
+      return None
+    # Reserve before I/O: a failed chunked write may still consume task scratch.
+    # The session counter also covers the worker and its isolated reviewer.
+    self.session._context_archive_bytes = used + len(data)
+    self.saved_outputs = max(
+        self.saved_outputs, getattr(self.session, "_context_archive_serial", 0)
+    ) + 1
+    self.session._context_archive_serial = self.saved_outputs
+    path = f"{OUTPUT_DIR}/{self.saved_outputs:04d}{suffix}"
+    try:
+      made = await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
+      if made.get("ok") is False or made.get("exit_code", 0) or made.get("timed_out"):
+        return None
+      # 6 MB becomes 8 MB in base64, leaving room for the request envelope.
+      for offset in range(0, max(1, len(data)), 6_000_000):
+        await self.session.write_file(
+            path, data[offset:offset + 6_000_000], append=offset > 0
+        )
+    except taskbridge.TaskError:
+      return None
+    record = {
+        "path": path, "sha256": digest,
+        "characters": len(text) if isinstance(text, str) else None,
+        "bytes": len(data), "incomplete": isinstance(text, str) and INCOMPLETE in text,
+    }
+    archives[key] = record
+    return record
+
+  def evidence_view(self, text: str, record: dict) -> str:
+    """Registers a shortened view without trusting pointer text from a tool."""
+    views = getattr(self, "_evidence_views", None)
+    if views is None:
+      self._evidence_views = views = {}
+    views[hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()] = record
+    return text
+
   async def guard(self, text: str) -> str:
     """Clips `text`, first saving the whole of a long one in the task container.
 
@@ -42,22 +101,19 @@ class Context:
     """
     if len(text) <= TOOL_RESULT_CHARS:
       return text
-    self.saved_outputs += 1
-    path = f"{OUTPUT_DIR}/{self.saved_outputs:04d}.txt"
-    try:
-      await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
-      await self.session.write_file(path, text.encode("utf-8", "replace"))
-    except taskbridge.TaskError:
-      return clip(text) + (
-          f"\n[clipped: the middle of {len(text)} characters is not shown and could not be saved]"
-          if CLIP_MARK else ""
-      )
+    record = await self.save_evidence(text)
+    if record is None:
+      # Keeping the source lets later compaction retry the save. Silently
+      # clipping here would lose evidence before the model has even read it.
+      return text + "\n[context archive unavailable; this result has been kept whole]"
+    path = record["path"]
     cut = INCOMPLETE in text
     shown = f"[clipped: {len(clip(text))} of {len(text)} characters shown; " if CLIP_MARK else "["
-    return (
+    return self.evidence_view(
         f"{clip(text)}\n{shown}full output saved to {path}"
         + ("; the evaluator cut it first, so this copy is incomplete too" if cut and CLIP_MARK else "")
-        + "; search it with grep or sed -n instead of running the command again]"
+        + "; search it with grep or sed -n instead of running the command again]",
+        record,
     )
 
   def next_tokens(self) -> int:
@@ -70,11 +126,7 @@ class Context:
     at = getattr(self, "measured_at", None)
     if not NEXT_BUDGET or at is None or at > len(self.messages):
       return max(now, self.prompt_tokens)
-    added = sum(
-        len(json.dumps({k: v for k, v in m.items() if k != "output_items"})) // 4
-        for m in self.messages[at:]
-        if not image_parts(m)
-    ) + IMAGE_TOKENS * sum(len(image_parts(m)) for m in self.messages[at:])
+    added = self.message_tokens(self.messages[at:], tools=[])
     return max(now, self.prompt_tokens + added)
 
   async def stub(self, text: str, head: int = 400) -> str:
@@ -89,21 +141,27 @@ class Context:
           text[:400]
           + "\n[... removed to save context; run the tool again if needed ...]"
       )
-    match = re.search(r"full output saved to (\S+?)[;\s]", text)
-    path = match.group(1) if match else None
-    if not path:
-      self.saved_outputs += 1
-      path = f"{OUTPUT_DIR}/{self.saved_outputs:04d}.txt"
-      try:
-        await self.session.exec(f"mkdir -p {OUTPUT_DIR}", 30)
-        await self.session.write_file(path, text.encode("utf-8", "replace"))
-      except taskbridge.TaskError:
-        path = None
-    return (
-        text[:head]
-        + f"\n[... {len(text)} characters cut to save context"
-        + (f"; the whole result is in {path}: read it with grep or sed -n" if path else "")
-        + ". Do not run the tool again to get it back: a call that changed something would change it twice.]"
+    record = getattr(self, "_evidence_views", {}).get(
+        hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    )
+    preview = text
+    if record and text.startswith("[context evidence;"):
+      preview = text.split("\n", 1)[1].rsplit("\n[... cut to save context.", 1)[0]
+      if len(preview) <= head + 80:
+        return text  # already at this excerpt budget; never archive a stub
+    if record is None:
+      record = await self.save_evidence(text)
+    if record is None:
+      return text  # never destroy the sole surviving copy
+    return self.evidence_view(
+        f"[context evidence; {record['characters']} characters; "
+        + ("upstream output incomplete; " if record["incomplete"] else "")
+        + f"sha256={record['sha256']}; the whole result is in {record['path']}: "
+        + "read it with grep or sed -n]\n"
+        + clip(preview, head)
+        + "\n[... cut to save context. Do not run the tool again to get it back: "
+        + "a call that changed something would change it twice.]",
+        record,
     )
 
   def estimate_prompt_tokens(self) -> int:
@@ -116,8 +174,16 @@ class Context:
     Returns:
       Estimated number of tokens in `self.messages`.
     """
+    return self.message_tokens(self.messages)
+
+  def message_tokens(self, messages: list[dict], tools: list | None = None) -> int:
+    """Estimates the actual selected conversation, including multimodal text.
+
+    Passing an empty tool list counts message deltas alone. Schema content is
+    counted afresh: discovery can change a schema without changing list length.
+    """
     characters = images = 0
-    for m in self.messages:
+    for m in messages:
       kept = {k: v for k, v in m.items() if k != "output_items"}
       found = image_parts(m)
       if found:
@@ -128,11 +194,7 @@ class Context:
       characters += len(json.dumps(kept))
     if COUNT_SCHEMAS:
       # the tool definitions go with every request; a large catalog is most of it
-      key = id(self.tools), len(self.tools)
-      if getattr(self, "_schema_key", None) != key:
-        self._schema_key = key
-        self._schema_chars = len(json.dumps(self.tools))
-      characters += self._schema_chars
+      characters += len(json.dumps(self.tools if tools is None else tools))
     return characters // 4 + images * IMAGE_TOKENS
 
   def room(self) -> int | None:
@@ -195,8 +257,35 @@ class Context:
     """Replaces all but the newest `keep` images (before `end`) with a note."""
     held = [(m, n) for m in self.messages[:end] for n in image_parts(m)]
     old = held[: max(0, len(held) - keep)]
+    before = self.estimate_prompt_tokens() if old else 0
+    anchored = self.next_tokens() if old else 0
+    # Intake may have queued a source image just before an overflowing request.
+    # Removing that unseen image must roll back its optimistic read receipt.
+    last = max(
+        (n for n, m in enumerate(self.messages) if m["role"] == "assistant"),
+        default=-1,
+    )
+    unseen = {id(m) for m in self.messages[last + 1:]}
+    source_index = getattr(self, "intake", None)
+    if source_index:
+      for m, n in old:
+        if id(m) not in unseen or n == 0:
+          continue
+        label = m["content"][n - 1].get("text", "")
+        label = re.sub(r", page \d+$", "", label.rsplit(" (", 1)[0])
+        label = posixpath.normpath(label)
+        for doc in source_index.docs:
+          if label in (doc["path"], posixpath.join(self.session.workdir, doc["path"])):
+            source_index.opened.discard(doc["path"])
     for m, n in old:
       m["content"][n] = {"type": "text", "text": IMAGE_GONE}
+    if old:
+      after = self.estimate_prompt_tokens()
+      # Keep the provider-vs-estimator calibration while subtracting the
+      # removed payload. Otherwise a now-fitting retry retains a stale full
+      # prompt count and can be rejected locally forever.
+      self.prompt_tokens = max(after, anchored - max(0, before - after))
+      self.measured_at = len(self.messages)
     return len(old)
 
   def drop_images(self, error: str) -> bool:
@@ -211,16 +300,32 @@ class Context:
     if (
         CONTEXT_FULL.search(error)
         or not IMAGE_ERROR.search(error)
+        or re.search(r"(?:image|pixel)\s+(?:size|resolution|format|type|encoding)|decode|corrupt|base64", error, re.I)
+        # A corrupt individual image or a transient image service error does
+        # not establish that the endpoint lacks vision for the rest of a task.
+        or not re.search(
+            r"(?:not|does not|doesn't|cannot|can't)\s+(?:be\s+)?(?:supported|support|accept)"
+            r"|unsupported|no\s+(?:vision|image|multimodal)\s+(?:support|capability)"
+            r"|(?:provide|missing|load|require\w*)[^.\n]{0,60}mmproj",
+            error, re.I,
+        )
         or not self.drop_old_images(0)
     ):
       return False
-    self.tools = [t for t in self.tools if t is not VIEW_TOOL]
+    self.tools = [t for t in self.tools if t.get("function", {}).get("name") != "view_image"]
+    self.vision_unavailable = True
+    source_index = getattr(self, "intake", None)
+    self.vision_unknown_paths = (
+        [d["path"] for d in source_index.unread() if re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp|pdf)$", d["path"], re.I)]
+        if source_index else []
+    )
     self.messages.append({
         "role": "user",
         "content": (
             "The model endpoint does not accept images, so view_image is no"
             " longer available. Get what you need from text and data instead,"
             " and say in your summary what you could not check."
+            + (" Unviewed source images: " + ", ".join(self.vision_unknown_paths[:12]) if self.vision_unknown_paths else "")
         ),
     })
     return True
@@ -259,15 +364,17 @@ class Context:
     size = max(self.estimate_prompt_tokens(), self.prompt_tokens)
 
     async def cut_old(stop_at: int | None = None) -> int:
-      left, count = size, 0
+      count = processed = 0
       for m in old:
-        if stop_at and left <= stop_at:
+        if stop_at and self.estimate_prompt_tokens() <= stop_at:
           break
-        left -= (len(m["content"]) - 400) // 4
-        m["content"] = await self.stub(m["content"])
-        count += 1
-      if count:
-        old[:count] = []
+        shortened = await self.stub(m["content"])
+        processed += 1
+        if len(shortened) < len(m["content"]):
+          m["content"] = shortened
+          count += 1
+      old[:processed] = []
+      if count or dropped:
         await self.session.log(f"context: cut {count} old tool results")
         self.prompt_tokens = self.estimate_prompt_tokens()
         self.measured_at = None  # this count already includes every message
@@ -295,7 +402,9 @@ class Context:
     if cut < self.pinned + 8:  # too few turns to be worth a notes call
       return await give_up()
     held = self.messages[:cut]
-    if NOTES_KEEP and self.notes_texts and self.messages[self.pinned]["content"].startswith(NOTES_HEAD):
+    if (NOTES_KEEP and self.notes_texts
+        and isinstance(self.messages[self.pinned].get("content"), str)
+        and self.messages[self.pinned]["content"].startswith(NOTES_HEAD)):
       # the earlier notes are kept as they are, not summarized again
       held = self.messages[: self.pinned] + self.messages[self.pinned + 1 : cut]
     try:
@@ -337,11 +446,31 @@ class Context:
         return await give_up()
     elif notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
-    await cut_old()
     before = self.estimate_prompt_tokens()
     backup = self.messages
     saved = ""
     kept_notes = list(self.notes_texts)
+    # Notes are an index of decisions, not the canonical source. Keep the exact
+    # removed messages (call IDs, receipts, signed fields and image labels
+    # included) in task scratch before replacing any of them.
+    history = await self.save_evidence(
+        json.dumps(self.messages[self.pinned:cut], ensure_ascii=False), ".json"
+    )
+    if history is None:
+      await self.session.log("context: exact history could not be saved; keeping the turns")
+      return await give_up()
+    archives = list(getattr(self, "_history_archives", [])) + [history]
+    index_path = f"{OUTPUT_DIR}/history-index.json"
+    try:
+      await self.session.write_file(index_path, json.dumps(archives))
+    except taskbridge.TaskError:
+      await self.session.log("context: history index could not be saved; keeping the turns")
+      return await give_up()
+    history_note = (
+        f"\n\nExact removed messages are saved to {history['path']}. "
+        f"All earlier history archives are indexed in {index_path}. "
+        "Read these task-local files for exact evidence; do not repeat a mutation to recover its result."
+    )
     if NOTES_KEEP:
       self.notes_texts.append(text)
       text = self.joined_notes()
@@ -354,6 +483,7 @@ class Context:
                 NOTES_HEAD + " (earlier "
                 f"turns were removed to save context{saved}):\n"
                 + text
+                + history_note
                 + self.deliverables_note()
                 + self.ledger_note()
             ),
@@ -373,7 +503,13 @@ class Context:
             "\n\n".join(f"## Notes {i + 1}\n{t}" for i, t in enumerate(self.notes_texts)),
         )
       except taskbridge.TaskError:
-        pass
+        # The exact-history archive still preserves the canonical evidence.
+        # Never advertise a notes file that failed to update.
+        self.messages[self.pinned]["content"] = self.messages[self.pinned]["content"].replace(
+            saved, "; the notes file could not be updated", 1
+        )
+        after = self.estimate_prompt_tokens()
+    self._history_archives = archives
     await self.session.log(
         f"context: replaced {cut - self.pinned} messages with notes"
     )
@@ -384,26 +520,40 @@ class Context:
   def deliverables_note(self) -> str:
     """Returns the files the task asks to be written, listed by code after a compaction."""
     names = named_outputs(self.session.instruction)
-    return ("\n\nFiles the task asks to be written: " + ", ".join(names[:12])) if names and COMPACT_TX else ""
+    text = ("\n\nFiles the task asks to be written: " + ", ".join(names[:12])) if names and COMPACT_TX else ""
+    if getattr(self, "vision_unavailable", False):
+      text += "\n\nVision is unavailable. Disclose any image-dependent checks you could not complete."
+      if getattr(self, "vision_unknown_paths", []):
+        text += " Unviewed source images: " + ", ".join(self.vision_unknown_paths[:12])
+    return text
 
   def joined_notes(self) -> str:
-    """Returns the notes of every compaction, the newest whole, within a limit."""
+    """Returns recent notes within the full character budget, labels included.
+
+    Prefer whole blocks over fragments of old notes. When a newest note alone
+    is too large, expose both ends and an explicit omission marker; the exact
+    source messages remain in the history archive.
+    """
     room, parts = NOTES_CHARS, []
     for i in range(len(self.notes_texts) - 1, -1, -1):
       t = self.notes_texts[i]
-      if len(t) > room:
-        if room < 1500:
+      label = f"[notes {i + 1} of {len(self.notes_texts)}]\n"
+      needed = len(label) + len(t) + (2 if parts else 0)
+      if needed > room:
+        if parts or room < len(label) + 100:
           break
-        t = t[:room] + "\n[cut]"
-      parts.append(f"[notes {i + 1} of {len(self.notes_texts)}]\n{t}")
-      room -= len(t)
+        # clip() adds a variable-length marker; reserve room for that too.
+        t = clip(t, max(1, room - len(label) - 80))
+      part = label + t
+      parts.append(part)
+      room -= len(part) + (2 if len(parts) > 1 else 0)
     return "\n\n".join(reversed(parts))
 
   def can_pin(self, size: int) -> bool:
     """Whether the head of the conversation may grow to `size` characters."""
     return size // 4 <= self.compact_at() * (PIN_SHARE if PIN_SHARE else 1)
 
-  def cut_unread(self) -> bool:
+  async def cut_unread(self) -> bool:
     """Truncates unread tool results as a last resort when context is full.
 
     Clips each unread tool output exceeding `2 * UNREAD_KEEP` to an equal share
@@ -413,7 +563,10 @@ class Context:
     Returns:
       `True` if at least one unread tool result was shortened, else `False`.
     """
-    unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+    unread = [
+        m for m in self.unread()
+        if len(m["content"]) > 2 * UNREAD_KEEP
+    ]
     if not unread:
       return bool(self.drop_old_images(1))
     share = None
@@ -423,11 +576,17 @@ class Context:
           - sum(len(m["content"]) for m in unread) // 4
       )
       share = (self.compact_at() - rest) * 4 // len(unread)
+    changed = False
     for m in unread:
       size = len(m["content"])
       # a share within 100 characters of the size would barely shrink it
       keep = size // 2 if share is None or share >= size - 100 else share
-      m["content"] = clip(m["content"], max(UNREAD_KEEP, keep))
+      # New tool results have not been read yet. A bounded excerpt is safe only
+      # when the complete receipt has a stable, visible retrieval address.
+      shortened = await self.stub(m["content"], max(UNREAD_KEEP, keep))
+      if len(shortened) < size:
+        m["content"] = shortened
+        changed = True
     self.prompt_tokens = self.estimate_prompt_tokens()
     self.measured_at = None
-    return True
+    return changed

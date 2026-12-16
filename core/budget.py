@@ -19,7 +19,7 @@ from __future__ import annotations
 import openai
 import taskbridge
 from config import DRAFT_AFTER_CALLS, DRAFT_NOTE, SIDE_EFFORT
-from core.gateway import CutOff, OutOfTime
+from core.gateway import CutOff, OutOfTime, StreamBadRequest, StreamCut
 from core.util import visible
 
 
@@ -75,7 +75,7 @@ class Budget:
                 effort=SIDE_EFFORT or None,
             )).text
         )
-      except (CutOff, openai.OpenAIError, OutOfTime):
+      except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
         return ""
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at
     # least 5
@@ -93,6 +93,8 @@ class Budget:
               )
           ).text
       )
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
       text = ""
+    if not text:
+      self.termination_reason = "the closing summary could not be completed before stopping"
     return text or self.session.final_message

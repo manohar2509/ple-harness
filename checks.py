@@ -91,6 +91,8 @@ CELL = re.compile(r"<c\b([^>]*?)(?<!/)>(.*?)</c>", re.S)
 TEXT = {".txt", ".md", ".csv", ".json", ".html", ".yaml", ".yml"}
 OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
 problems = []
+absence_claims = []
+ABSENCE = re.compile(r"\bno\s+(?:(?:supporting|matching|available|traceable|test|run|simulation|calculation|source|execution|approval|validation|inspection|audit|documented)[ -]){0,3}(?:records?|identifiers?|evidence|documentation|documents?|files?|reports?|logs?)\b|\b(?:record|identifier|evidence|document|file|report)\b[^.!?\n]{0,45}\b(?:not found|could not be (?:found|located)|does not exist)\b", re.I)
 
 def report(path, what):
     problems.append(f"{os.path.relpath(path, root)}: {what}")
@@ -99,6 +101,8 @@ def check_text(name, path, text):
     found = sorted({m.group(0) for m in PLACEHOLDER.finditer(text)})
     if found:
         report(path, f"{name}leftover placeholder text: {', '.join(found[:5])}")
+    if ABSENCE.search(text):
+        absence_claims.append(os.path.relpath(path, root))
 
 def check_ifc(path, text, label):
     head = text[:2000]
@@ -210,12 +214,16 @@ def check_zip_layout(path, z, members):
     names = [i.filename for i in members]
     if len(set(names)) != len(names):
         report(path, "the zip has duplicate member names")
-    unsafe = [n for n in names if n.startswith("/") or ".." in n.split("/")]
+    unsafe = [n for n in names if n.startswith(("/", "\\")) or re.match(r"^[a-z]:", n, re.I)
+              or ".." in n.replace("\\", "/").split("/")]
     if unsafe:
         report(path, f"the zip has unsafe member paths: {', '.join(unsafe[:3])}")
     junk = [n for n in names if n.startswith("__MACOSX/") or os.path.basename(n) in {".DS_Store", "Thumbs.db"}]
     if junk:
         report(path, f"the zip contains stray system files: {', '.join(junk[:3])}")
+    links = [i.filename for i in members if (i.external_attr >> 16) & 0o170000 == 0o120000]
+    if links:
+        report(path, f"the zip contains symbolic links: {', '.join(links[:3])}")
 
 def check_safely(path, data, name=""):
     try:
@@ -283,7 +291,15 @@ def audit_register(path, text, label):
             per["missing"] += 1
             found.append(f"row {n}: '{names[0][:50]}' is not a file in the workspace")
             continue
-        doc = hits[0]
+        exact = [p for p in hits if os.path.relpath(p, root).lower() == names[0].lstrip("./").lower()
+                 or os.path.abspath(p).lower() == names[0].lower()]
+        if len(exact) == 1:
+            doc = exact[0]
+        elif len(hits) == 1:
+            doc = hits[0]
+        else:
+            found.append(f"row {n}: source '{names[0][:50]}' is ambiguous ({len(hits)} files share its name); use its exact path")
+            continue
         text_ = doc_text(doc)
         if OLD_PATH.search(os.path.relpath(doc, root)) or (text_ and OLD_HEAD.search(text_[:1500])):
             per["old"] += 1
@@ -409,7 +425,14 @@ for path in ordered[:MAX_FILES]:
         members = everyone[:MAX_MEMBERS]
         if len(everyone) > MAX_MEMBERS:
             unknown.append("UNKNOWN: %s has %d files and only the first %d were inspected" % (os.path.relpath(path, root), len(everyone), MAX_MEMBERS))
+        inflated = 0
         for info in members:
+            # A small compressed archive can otherwise make the bounded checker
+            # allocate gigabytes before it can return UNKNOWN.
+            if info.file_size > MAX_BYTES or inflated + info.file_size > MAX_BYTES * 2:
+                unknown.append("UNKNOWN: %s member %s was not inspected (uncompressed size limit)" % (os.path.relpath(path, root), info.filename))
+                continue
+            inflated += info.file_size
             try:
                 inside = z.read(info)
             except Exception as exc:
@@ -417,11 +440,20 @@ for path in ordered[:MAX_FILES]:
                 continue
             base = os.path.basename(info.filename)
             loose = by_name.get(base, [])
+            exact = [p for p in loose if os.path.relpath(p, root).endswith(info.filename)]
+            if exact:
+                loose = exact
+            if len(loose) > 1:
+                unknown.append("UNKNOWN: %s member %s has multiple same-named loose files; freshness comparison is ambiguous" % (os.path.relpath(path, root), info.filename))
+                loose = []
             if loose and all(open(p, "rb").read() != inside for p in loose):
                 report(path, f"its copy of {base} differs from the current file; rebuild the zip")
             elif not loose:
                 check_safely(path, inside, info.filename)
-        check_zip_layout(path, z, members)
+            if info.filename.lower().endswith(".zip"):
+                unknown.append("UNKNOWN: %s nested archive %s was not recursively inspected" % (os.path.relpath(path, root), info.filename))
+        # Layout is cheap to inspect for every entry, even when content is capped.
+        check_zip_layout(path, z, everyone)
         if not members:
             report(path, "the zip is empty")
     except Exception as exc:
@@ -429,7 +461,10 @@ for path in ordered[:MAX_FILES]:
 
 if not changed:
     problems.append("no file was created or changed in the workspace")
-print(json.dumps(problems[:40] + unknown[:10]))
+if len(problems) > 40:
+    unknown.insert(0, "UNKNOWN: %d additional faults were omitted from the bounded report" % (len(problems) - 40))
+metadata = ["ABSENCE_REVIEW: negative source-evidence claims occur in " + ", ".join(sorted(set(absence_claims))[:10])] if absence_claims else []
+print(json.dumps(problems[:40] + unknown[:10] + metadata))
 '''
 
 
@@ -457,4 +492,7 @@ def command(
 
 def parse(data: bytes) -> list[str]:
   """Returns the problems in the report the script wrote."""
-  return [str(p) for p in json.loads(data.decode("utf-8", "replace"))]
+  report = json.loads(data.decode("utf-8", "replace"))
+  if not isinstance(report, list) or not all(isinstance(p, str) for p in report):
+    raise ValueError("invalid code check report: expected a list of messages")
+  return report

@@ -47,7 +47,7 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
 
 def named_outputs(instruction: str) -> list[str]:
   """Returns the paths of the files `instruction` asks to be written."""
-  found: dict[str, str] = {}  # by file name: a long and a short path are one
+  found: dict[str, None] = {}
   for match in NAMED_OUTPUT.finditer(instruction):
     path = match.group(1) or match.group(2)
     if NAMED_OPTIONAL:
@@ -61,11 +61,14 @@ def named_outputs(instruction: str) -> list[str]:
       if OPTIONAL_NEAR.search(before + " " + match.group(0) + " " + after):
         continue
     if not re.search(r"(^|/)(input|templates?)/", path):
-      name = posixpath.basename(path)
-      # the fuller path of one file is the one to use
-      if name not in found or len(path) > len(found[name]):
-        found[name] = path
-  return list(found.values())
+      found.setdefault(path, None)
+  # An unqualified name can refer to one explicit path. Two explicit paths
+  # with the same basename are separate required deliverables.
+  explicit: dict[str, list[str]] = {}
+  for path in found:
+    if "/" in path:
+      explicit.setdefault(posixpath.basename(path), []).append(path)
+  return [path for path in found if "/" in path or len(explicit.get(path, [])) != 1]
 
 
 def parse_region(region: Any) -> list[float]:
@@ -131,6 +134,26 @@ def image_parts(message: dict[str, Any]) -> list[int]:
   return [n for n, p in enumerate(content) if p.get("type") == "image_url"]
 
 
+def _json_arguments(raw: str) -> Any:
+  """Loads strict JSON without silently choosing duplicate keys or NaN values."""
+  def reject(value):
+    raise ValueError(f"{value} is not valid JSON")
+
+  def object_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+      if key in out:
+        raise ValueError(f"duplicate argument key {key!r}")
+      out[key] = value
+    return out
+
+  parsed = json.loads(raw, parse_constant=reject, object_pairs_hook=object_pairs)
+  # Escaped unpaired surrogates are accepted by json.loads but cannot be sent
+  # faithfully as UTF-8. Replacing them would change a path, ID or document.
+  json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
+  return parsed
+
+
 def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | None:
   """Returns the arguments with a stray closing bracket or brace taken out, or None.
 
@@ -141,14 +164,16 @@ def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | 
   text = raw
   for _ in range(3):
     pos = error.pos
-    if pos >= len(text) or text[pos] not in "]},)" or text[pos:].strip("]}) \n,") != "":
+    if pos >= len(text) or text[pos] not in "]}" or text[pos:].strip("]} \r\n\t") != "":
       return None
     text = text[:pos] + text[pos + 1:]
     try:
-      out = json.loads(text)
+      out = _json_arguments(text)
       return out if isinstance(out, dict) else None
     except json.JSONDecodeError as exc:
       error = exc
+    except (ValueError, UnicodeError):
+      return None
   return None
 
 
@@ -183,13 +208,12 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     The parsed arguments dictionary, or an error string for the model.
   """
 
-  def reject(constant):
-    raise ValueError(f"{constant} is not valid JSON")
-
-  raw = call["arguments"] or "{}"
+  raw = call.get("arguments") or "{}"
   try:
+    if not isinstance(raw, str):
+      raise ValueError("the arguments field must be JSON text")
     try:
-      args = json.loads(raw, parse_constant=reject)
+      args = _json_arguments(raw)
     except json.JSONDecodeError as exc:
       fixed = repair_arguments(raw, exc) if ARGS_REPAIR else None
       if fixed is None:
@@ -198,13 +222,9 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
       args = fixed
     if not isinstance(args, dict):
       raise ValueError("the arguments must be a JSON object")
-    call["arguments"] = (
-        json.dumps(args, ensure_ascii=False)
-        .encode("utf-8", "replace")
-        .decode("utf-8")
-    )
+    call["arguments"] = json.dumps(args, ensure_ascii=False, allow_nan=False)
     return args
-  except ValueError as exc:
+  except (ValueError, UnicodeError) as exc:
     call["arguments"] = "{}"
     return (
         f"error: the arguments are not a valid JSON object ({exc}); send the"
@@ -238,6 +258,8 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
 
   def fits(spec: dict, value: Any) -> bool:
     want = spec.get("type")
+    if want == "null":
+      return value is None
     wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
     return not wants or (value is None and (not NULL_STRICT or nullable(spec))) or any(
         isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
@@ -248,7 +270,7 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
     spec = props.get(key)
     name = f"{prefix}{key}"
     if spec is None:
-      if props and schema.get("additionalProperties") is False:
+      if schema.get("additionalProperties") is False:
         out.append(f"unknown argument '{name}'")
       continue
     if not isinstance(spec, dict):
@@ -263,7 +285,7 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
         out += schema_problems(spec, value, name, depth + 1)
       elif isinstance(value, list) and isinstance(spec.get("items"), dict):
         item = spec["items"]
-        for n, element in enumerate(value[:50]):
+        for n, element in enumerate(value):
           if not fits(item, element):
             out.append(f"'{name}[{n}]' must be {item.get('type')}, not {type(element).__name__}")
             break

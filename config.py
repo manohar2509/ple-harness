@@ -63,7 +63,9 @@ CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "30000"))
 # MCP tools are offered as functions up to this many characters of JSON in all
-DIRECT_MCP_CHARS = 40_000
+DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "24000"))
+MAX_DIRECT_MCP = int(os.environ.get("MAX_DIRECT_MCP", "16"))
+MCP_CATALOG_CHARS = int(os.environ.get("MCP_CATALOG_CHARS", "6000"))
 # functions one request may offer (OpenAI's limit), the built-in ones included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
@@ -121,7 +123,7 @@ LEDGER_PATH = "/tmp/ple_work/requirements.json"
 # a run that reaches its answer with an empty list is sent back once to make it
 LEDGER_REQUIRED = os.environ.get("LEDGER_REQUIRED", "1") != "0"
 LEDGER_FIELDS = (
-    "source", "clause", "requirement", "value", "kind", "applies_to", "status"
+    "source", "clause", "requirement", "value", "kind", "applies_to", "status", "evidence"
 )
 # characters of the list that are repeated after older turns are summarized
 LEDGER_NOTE_CHARS = 12_000
@@ -431,6 +433,7 @@ or change in the workspace as part of your answer, so leave only deliverables th
 - If the task sets an early-submission milestone, create a valid initial package by the stated step limit. Prioritize the required files and a real, supportable first pass over optional inspection. Improve that package as you learn more.
 - Do not repeat a failed command or API experiment with minor variations more than twice. After a second failure, switch to documented usage, inspect the relevant source or help, or record the limitation and continue with other deliverables.
 - After each useful source read, capture its governing values and decision in the work product or concise notes. Do not reread the task instructions unless you need a specific requirement.
+- Before a negative conclusion (no record, no identifier, no test, or no evidence), search the relevant file inventory, extracted text and available application records. State the scope, terms and result of the search. A failed tool call, empty extraction or unread image leaves the question unverified; it does not prove absence.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - Write each deliverable exactly where, under the name and in the format the task asks for. Write a real, \
 substantive first version early, then improve it. Never use placeholder bytes, empty templates, TODOs, or a file \
@@ -691,9 +694,8 @@ view_image, and zoom with region to read small text.
 
 LEDGER_HINT = """- As you read the governing documents and the task, record every requirement with record_requirements: the file, \
 clause and value as written there. Sweep each governing document for requirements rather than recording only the ones \
-you happen to use. Design and check against the list, and mark each met once you have checked it in the deliverable. \
-It is saved in /tmp/ple_work/requirements.json: if the task asks for a register or compliance matrix, generate it from \
-that file with code, following the task's own rules for which rows belong in it.
+you happen to use. Use source 'task instruction' for the task itself. Mark met only after checking the actual deliverable or application state, and record evidence with the exact target and observed check. Source matching alone does not establish engineering compliance. \
+This is internal working state saved in /tmp/ple_work/requirements.json; keep it there. Generate a register or compliance matrix in the workspace only when the task explicitly asks for one, following its rules for which rows belong in it.
 """
 
 MCP_DIRECT = """
@@ -713,6 +715,7 @@ below. Your tools act in the task container: bash (it starts in {workdir}), read
 Check the work against the task and its source documents, not against the worker's own claims or code:
 - Read the task's requirements and the governing documents yourself, and note which document governs where they differ.
 - Search all the documents for each item the task names. A governing document the worker never used is the most serious kind of problem.
+- Verify negative conclusions against searches with an explicit scope and terms. Empty extraction, unread drawings and failed tools are uncertainty, not proof that a record or evidence does not exist.
 - Open every deliverable. Check that it exists at the path asked for, in the format and layout asked for, and that a \
 packaged file (zip) holds the current versions.
 - Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.

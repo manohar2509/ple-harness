@@ -22,11 +22,12 @@ import itertools
 import email.utils
 import json
 import openai
+import os
 import random
 import re
 import time
 from typing import Any
-from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from config import CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
 
 
@@ -358,6 +359,10 @@ class Gateway:
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
     tries = 0
+    if messages is None and self.next_tokens() > self.compact_at():
+      # This also covers startup/preflight injections, which did not follow a
+      # tool turn and therefore never reached the loop's post-tool trigger.
+      await self.compact()
     while True:
       started = time.monotonic()
       try:
@@ -396,6 +401,9 @@ class Gateway:
           raise
         failure = exc
       except StreamBadRequest as exc:
+        if (messages is None and str(exc).startswith("request body exceeds")
+            and REQUEST_TOO_LARGE and await self.shrink_request()):
+          continue
         if self.drop_images(str(exc)) or await self.remedy(
             str(exc), messages is not None
         ):
@@ -445,7 +453,7 @@ class Gateway:
     """
     await self.session.log("the endpoint refused the request as too large (413); shrinking it")
     return bool(
-        self.drop_old_images(2) or await self.compact(force=True) or self.cut_unread()
+        self.drop_old_images(2) or await self.compact(force=True) or await self.cut_unread()
     )
 
   async def remedy(self, error: str, side: bool = False) -> bool:
@@ -459,6 +467,8 @@ class Gateway:
     Returns:
       True if the request parameters were adjusted and the call can be retried.
     """
+    if self.defer_mcp_tools(error):
+      return True
     if CONTEXT_FULL.search(error):
       if side:
         return False
@@ -479,7 +489,7 @@ class Gateway:
       return bool(
           await self.compact(force=True)
           or (not measured and self.output_limit() < sent)
-          or self.cut_unread()
+          or await self.cut_unread()
       )
     return (
         self.use_responses(error)
@@ -602,7 +612,20 @@ class Gateway:
       self.context_window = int(next(g for g in window.groups() if g))
     if prompt:
       self.prompt_tokens = int(next(g for g in prompt.groups() if g))
+      self.measured_at = len(self.messages)  # this error measured the current request
     return bool(prompt and self.context_window)
+
+  @staticmethod
+  def check_request_bytes(body: dict) -> None:
+    """Separately admits serialized bytes, including images/opaque replay.
+
+    This is a local resource ceiling, not a claim about every model endpoint's
+    limit. Routes can lower it; HTTP 413 recovery still handles tighter limits.
+    """
+    limit = int(os.environ.get("MODEL_REQUEST_BYTES", str(16 * 1024 * 1024)))
+    size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if limit > 0 and size > limit:
+      raise StreamBadRequest(f"request body exceeds local byte budget ({size} > {limit})")
 
   async def stream(
       self,
@@ -632,7 +655,19 @@ class Gateway:
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
     left = self.session.time_left()
-    self.max_output = self.output_limit()
+    if messages is self.messages:
+      self.max_output = self.output_limit()
+      if self.context_window and self.room() < MIN_OUTPUT:
+        raise StreamBadRequest("request exceeds the available context window")
+    elif self.context_window:
+      # A summary/reviewer request has its own history. Worker usage must not
+      # shrink a small side request or admit an oversized one.
+      room = self.context_window - self.message_tokens(messages) - CONTEXT_MARGIN
+      if room < MIN_OUTPUT:
+        raise StreamBadRequest("side request exceeds the available context window")
+      self.max_output = min(self.output_ceiling, room)
+    else:
+      self.max_output = self.output_ceiling
     # an override only changes an effort the worker sends; none is added
     self.sending_effort = (
         {"reasoning_effort": effort} if effort and self.effort else self.effort
@@ -643,7 +678,7 @@ class Gateway:
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
-      stream = await client.chat.completions.create(
+      body = dict(
           model=MODEL,
           messages=marked(messages, False if self.cache_off else None),
           tools=self.tools,
@@ -653,6 +688,8 @@ class Gateway:
           **self.sending_effort,
           **{self.token_limit: self.max_output},
       )
+      self.check_request_bytes(body)
+      stream = await client.chat.completions.create(**body)
       async for chunk in stream:
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
@@ -718,7 +755,7 @@ class Gateway:
       StreamBadRequest: If the stream reports a non-retryable bad request.
     """
     effort = self.sending_effort.get("reasoning_effort")
-    stream = await client.responses.create(
+    body = dict(
         model=MODEL,
         input=response_input(messages),
         tools=[
@@ -732,6 +769,8 @@ class Gateway:
         max_output_tokens=self.max_output,
         **({"reasoning": {"effort": effort}} if effort else {}),
     )
+    self.check_request_bytes(body)
+    stream = await client.responses.create(**body)
     async for event in stream:
       kind = getattr(event, "type", "")
       if kind == "response.output_text.delta":

@@ -32,3 +32,5 @@ print(f"{sum(res)}/{len(res)}")
 d = tempfile.mkdtemp(); os.makedirs(d + "/output"); open(d + "/start", "w").close(); time.sleep(1.1)
 open(d + "/output/p.txt", "w").write("Cost: TBA\n")
 check("TBA is a placeholder", any("p.txt" in x and "placeholder" in x for x in run(d, "")), str(run(d, "")))
+
+raise SystemExit(0 if all(res) else 1)

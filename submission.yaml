@@ -24,4 +24,5 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # window larger than gpt-oss's 131,072 tokens. Settings for the local Qwen
 # server are kept in local/submission.qwen.yaml.
 env:
-  COMPACT_AT_TOKENS: "90000"
+  MODEL_CONTEXT_TOKENS: "131072"
+  COMPACT_AT_TOKENS: "82000"

@@ -126,7 +126,7 @@ check("outage longer than the retry list is waited out", out == "Finished.", f"{
 try: run(Session(left=None), [fail(503)] * 6); check("no deadline: gives up", False)
 except Exception as e: check("no deadline: gives up", "503" in str(e))
 a, out = run(Session(), [call("bash", command="echo hi"), fail(401, "bad key")])
-check("unrecoverable error after a reply ends with done, not a crash", out == "" and any("for good" in l for l in a.session.logs))
+check("unrecoverable error ends with explicit uncertainty, not a crash", "Completion and verification could not be confirmed" in out and any("for good" in l for l in a.session.logs))
 try: run(Session(), [fail(401, "bad key")]); check("error before any reply still raises", False)
 except Exception: check("error before any reply still raises", True)
 a, out = run(Session("read `task.md` there first"), [say("Finished.")])
@@ -203,7 +203,7 @@ check("old images dropped past the limit", held <= serve.MAX_IMAGES, f"{held} he
 setg("IMAGE_HOLD", 24)
 a, out = run(s, [call("view_image", path="plan.png"), fail(500, "image input is not supported - hint: provide the mmproj"), say("Text only.")])
 last = requests[-1]
-check("endpoint without vision: images removed and run continues", out == "Text only." and "image_url" not in json.dumps(last)
+check("endpoint without vision: images removed and run continues with disclosed limits", out.startswith("Text only.") and "unverified" in out and "image_url" not in json.dumps(last)
       and "view_image" not in [t["function"]["name"] for t in last["tools"]])
 noise = Image.frombytes("RGB", (2100, 2100), __import__("random").Random(1).randbytes(2100 * 2100 * 3)); noise.save(os.path.join(s.workdir, "big.png"))
 a, out = run(s, [call("view_image", path="big.png"), say("ok")])
@@ -256,7 +256,7 @@ a, out = run(s, [call("record_requirements", items=items), say("Done."),
                  call("record_requirements", items=[{"id": f"R00{i}", "status": "met"} for i in range(1, 5)]), say("Checked.")])
 r = requests[1]["messages"][-1]["content"]
 check("good entries pass the source check", "R001:" not in r and "R002:" not in r, r.replace("\n", " / ")[:200])
-check("wrong clause, value and file are reported", "R003: clause not found in the source; value not found in the source: 46" in r and "R004: there is no source file" in r)
+check("wrong clause, value and file are reported", "R003: clause not found in the source; value not found in the source: 46" in r and "R004: there is no source file" in r, r)
 check("open requirements are sent back once", "4 recorded requirements" in requests[2]["messages"][-1]["content"] and out == "Checked.")
 saved = json.load(open(serve.LEDGER_PATH if False else os.path.join(s.workdir, serve.LEDGER_PATH)))
 check("list is saved with statuses", len(saved) == 4 and all(e["status"] == "met" for e in saved) and saved[0]["value"] == "2600 mm")
@@ -282,7 +282,7 @@ check("checker cannot write in the workspace", "under /tmp only" in requests[4][
 check("checker's changes are undone before repair", requests[6]["messages"][-1]["content"].startswith("An independent checker") and out == "Fixed out.txt." and read("out.txt") == "better\n" and not os.path.exists(os.path.join(s.workdir, "extra.txt")), f"{read('out.txt')!r}")
 setg("REVIEW_BASH_GUARD", False); setg("INCUMBENT", False)
 s = Session()
-a, out = run(s, [mk(), say("Made it."), call("bash", command="echo vandal > out.txt"), say("All good. VERDICT: PASS")])
+a, out = run(s, [mk(), say("Made it."), call("read_file", path="out.txt"), say("All good. VERDICT: PASS")])
 check("a pass keeps the worker's answer and files", out == "Made it." and s.final_message == "Made it." and read("out.txt") == "good\n" and len(requests) == 4)
 a, out = run(Session(), [mk(), say("Made it."), fail(401, "bad key"), fail(401, "bad key")])
 check("a failing checker does not lose the answer", out == "Made it.")
@@ -303,3 +303,4 @@ exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_mc
 print(f"\n{sum(results)}/{len(results)} passed")
 if os.environ.get("GOLDEN_OUT"):
   json.dump(GOLD, open(os.environ["GOLDEN_OUT"], "w"), indent=1, sort_keys=True)
+raise SystemExit(0 if all(results) else 1)

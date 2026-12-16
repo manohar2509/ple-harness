@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import openai
+import json
+import copy
 import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import EMPTY_FALLBACK, SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import LEDGER_PATH, EMPTY_FALLBACK, SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip, named_outputs, visible
 
 
@@ -32,6 +34,14 @@ def weight(fault: str) -> int:
 
 class Review:
   """The independent reviewer that checks the worker's result."""
+
+  async def restore_ledger(self, ledger: dict) -> None:
+    """Restores the RAM ledger and its task-local copy to the same candidate."""
+    self.ledger = copy.deepcopy(ledger)
+    try:
+      await self.session.write_file(LEDGER_PATH, json.dumps([{"id": k, **v} for k, v in self.ledger.items()], indent=1))
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      await self.session.log("restored ledger remains in memory; its working copy could not be refreshed")
 
   def review_due(self) -> bool:
     """Whether a review should follow this final answer."""
@@ -44,25 +54,62 @@ class Review:
 
   async def changed_files(self) -> list[str]:
     """Returns the workspace files created or changed during the task."""
+    self.artifact_scope_unknown = ""
     root = shlex.quote(self.session.workdir)
     if HASH_FULL:
       # every file changed since the start, and every file in the declared
       # output folders and named outputs whatever its time stamp
-      declared = " ".join(
-          shlex.quote(p if p.startswith("/") else f"{self.session.workdir}/{p}")
-          for p in named_outputs(self.session.instruction)
-      )
-      command = (
-          f"( find {root} -type f -newer {START_MARK} 2>/dev/null;"
-          f" find {root}/output {root}/submission -type f 2>/dev/null;"
-          f" for f in {declared or '/dev/null/none'}; do [ -f \"$f\" ] && echo \"$f\"; done"
-          f" ) | sort -u | head -{HASH_FILES}"
-      )
+      script = r'''
+import hashlib,json,os,sys
+root,mark,manifest,cap=sys.argv[1:5]
+named=json.loads(sys.argv[5]); cap=int(cap)
+since=os.path.getmtime(mark) if os.path.exists(mark) else 0
+try:
+    start=json.load(open(manifest))
+except (OSError,ValueError):
+    start={}
+found=set()
+for folder,dirs,names in os.walk(root):
+    dirs[:]=[d for d in dirs if d not in {'.git','node_modules','__pycache__','.venv'}]
+    for name in names:
+        p=os.path.join(folder,name)
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        rel=os.path.relpath(p,root); old=start.get('files',{}).get(rel)
+        declared=rel.split('/')[0] in {'output','outputs','submission'}
+        changed=os.path.getmtime(p)>since or (start.get('complete') and old is None)
+        if not changed and old and os.path.getsize(p)<=20_000_000:
+            h=hashlib.sha256()
+            with open(p,'rb') as f:
+                for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+            changed=old[0]!=os.path.getsize(p) or old[1]!=h.hexdigest()
+        if declared or changed:found.add(p)
+for name in named:
+    p=os.path.join(root,name)
+    if os.path.isfile(p) and not os.path.islink(p):found.add(p)
+ordered=sorted(found)
+print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
+'''
+      command = "python3 -c " + shlex.quote(script) + " " + " ".join(shlex.quote(str(v)) for v in (
+          self.session.workdir, START_MARK, "/tmp/ple_work/start_manifest.json", HASH_FILES,
+          json.dumps(named_outputs(self.session.instruction))))
     else:
       command = (
           f"find {root} -type f -newer {START_MARK} 2>/dev/null | head -200"
       )
     result = await self.session.exec(command, 120)
+    if result.get("timed_out") or result.get("exit_code", 0) != 0:
+      self.artifact_scope_unknown = "file enumeration did not complete"
+      return []
+    if HASH_FULL:
+      try:
+        data = json.loads(result.get("output", "").strip())
+        if data.get("omitted"):
+          self.artifact_scope_unknown = f"{data['omitted']} file(s) were omitted from the review identity"
+        return list(data["files"])
+      except (ValueError, KeyError, TypeError):
+        self.artifact_scope_unknown = "file enumeration returned an invalid result"
+        return []
     return result.get("output", "").splitlines()
 
   async def review_messages(self, left: float | None) -> list[dict[str, Any]]:
@@ -99,18 +146,24 @@ class Review:
   async def fault_list(self) -> list[str] | None:
     """Returns the faults the checks find now, or None if they could not run."""
     try:
-      return list(await self.code_faults()) + [
+      faults = list(await self.code_faults()) + [
           f"missing output: {p}" for p in await self.missing_outputs()
       ]
+      if getattr(self, "code_check_unknown", "") or getattr(self, "output_check_unknown", ""):
+        return None
+      await self.refresh_requirement_evidence()
+      open_ids = set(self.open_requirements())
+      faults += [f"missing verification for hard requirement {key}"
+                 for key, row in self.ledger.items()
+                 if key in open_ids and row.get("kind", "").casefold() == "hard"]
+      return faults
     except (taskbridge.TaskError, ValueError):
       return None
 
-  async def fault_count(self) -> int:
+  async def fault_count(self) -> int | None:
     """Returns how many faults the code checks and missing outputs find now."""
-    try:
-      return len(await self.code_faults()) + len(await self.missing_outputs())
-    except (taskbridge.TaskError, ValueError):
-      return 0
+    faults = await self.fault_list()
+    return None if faults is None else len(faults)
 
   async def check_repair(self, answer: str) -> str:
     """Undoes a repair that left the files with more faults than before it.
@@ -134,18 +187,25 @@ class Review:
       heavier = SEVERITY_LEVELS and sum(weight(f) for f in now) > sum(weight(f) for f in self.review_faults)
       await self.session.log(
           f"checker: faults before the repair {before}, after {after}"
-          + (f"; new serious: {'; '.join(new_hard[:3])[:300]}" if new_hard else "")
+          + (f"; {len(new_hard)} new serious fault(s)" if new_hard else "")
       )
       worse = bool(new_hard) or (heavier if SEVERITY_LEVELS else after > before)
       if not worse:
         return answer
     else:
       after = await self.fault_count()
+      if after is None:
+        return answer
       await self.session.log(f"checker: faults before the repair {before}, after {after}")
       if after <= before:
         return answer
     await self.session.log("checker: the repair made things worse; the files are put back")
-    await self.put_back()
+    restored = await self.put_back()
+    if restored is False:
+      await self.session.log("checker: restore was incomplete; the earlier answer is not substituted")
+      return answer
+    if hasattr(self, "review_ledger"):
+      await self.restore_ledger(self.review_ledger)
     self.session.final_message = self.review_answer
     return self.review_answer
 
@@ -170,11 +230,18 @@ class Review:
         self.repairing = False  # out of time: leave the files as they are
     try:
       text = await self.settle_incumbent(text)
-      await self.final_verification()
     except (taskbridge.TaskError, taskbridge.Cancelled):
       pass
     if EMPTY_FALLBACK and not reviewing and not visible(text):
       text = await self.fallback_answer()
+    try:
+      text = await self.settle_final_claims(text)
+      if getattr(self, "termination_reason", ""):
+        text += ("\n\n" if text else "") + "Completion and verification could not be confirmed: " + str(self.termination_reason)[:180] + "."
+      self.session.final_message = text
+      await self.final_verification()
+    except (taskbridge.TaskError, taskbridge.Cancelled):
+      pass
     await self.flush_events(True)
     return text
 
@@ -189,6 +256,8 @@ class Review:
     except taskbridge.TaskError:
       return ""
     done = [p for p in named_outputs(self.session.instruction) if p not in missing]
+    if getattr(self, "output_check_unknown", ""):
+      return "Work ended. Output existence could not be verified."
     if not done:
       return ""
     await self.session.log("the run ended with no answer text; the closing message lists the files")
@@ -205,15 +274,27 @@ class Review:
     if not INCUMBENT or self.tool_calls_run == 0:
       return
     faults = await self.fault_list()
-    if faults is None or any(HARD_FAULT.search(f) for f in faults):
+    if faults is None or self.unchecked or any(HARD_FAULT.search(f) for f in faults):
+      return
+    open_ids = set(self.open_requirements())
+    if any(k in open_ids and v.get("kind", "").casefold() == "hard" for k, v in self.ledger.items()):
       return
     try:
+      candidate = INCUMBENT_TAR + ".candidate"
       saved = snapshot.parse(await self.session.exec(
-          snapshot.save_command(self.session.workdir, START_MARK, INCUMBENT_TAR, REVIEW_BACKUP_MB, INCUMBENT_TAR + ".list", INCUMBENT_TAR + ".json"), 300))
+          snapshot.save_command(self.session.workdir, START_MARK, candidate, REVIEW_BACKUP_MB, candidate + ".list", candidate + ".json"), 300))
     except (taskbridge.TaskError, taskbridge.Cancelled):
       return
-    if saved.get("rc") == 0:
-      self.incumbent = {"answer": answer, "faults": faults}
+    if saved.get("rc") == 0 and saved.get("whole", False):
+      promote = "import os,sys; a,b=sys.argv[1:]; " + "; ".join(
+          f"os.replace(a+{suffix!r},b+{suffix!r})" for suffix in ("", ".list", ".json"))
+      promoted = await self.session.exec(
+          "python3 -c " + shlex.quote(promote) + " " + shlex.quote(candidate) + " " + shlex.quote(INCUMBENT_TAR),
+          self.gate_timeout(60))
+      if promoted.get("timed_out") or promoted.get("exit_code", 0) != 0:
+        await self.session.log("incumbent: candidate snapshot could not be promoted")
+        return
+      self.incumbent = {"answer": answer, "faults": faults, "ledger": copy.deepcopy(self.ledger)}
       await self.session.log(f"incumbent: saved {saved.get('saved')} files, {len(faults)} minor fault(s)")
 
   async def settle_incumbent(self, answer: str) -> str:
@@ -234,49 +315,55 @@ class Review:
     new = [f for f in now if f not in before and HARD_FAULT.search(f)]
     if not new:
       return answer
-    await self.session.log(f"incumbent: the final state has new serious fault(s): {'; '.join(new[:3])[:300]}; the earlier passing files are put back")
+    await self.session.log(f"incumbent: the final state has {len(new)} new serious fault(s); restoring the earlier structurally checked files")
     try:
       back = snapshot.parse(await self.session.exec(
           snapshot.restore_command(self.session.workdir, INCUMBENT_TAR, INCUMBENT_TAR + ".list", INCUMBENT_TAR + ".json"), self.gate_timeout(300)))
     except (taskbridge.TaskError, taskbridge.Cancelled):
       return answer
-    if back.get("rc") != 0:
-      await self.session.log(f"incumbent: restoring failed ({back.get('error', '')[:200]})")
+    if back.get("rc") != 0 or back.get("damaged_count", 0):
+      await self.session.log("incumbent: restoring failed or left damaged files")
       return answer
+    if "ledger" in self.incumbent:
+      await self.restore_ledger(self.incumbent["ledger"])
     self.session.final_message = self.incumbent["answer"]
     return self.incumbent["answer"]
 
-  async def put_back(self) -> None:
+  async def put_back(self) -> bool:
     """Restores the workspace to what `review` saved, and logs any damage."""
     try:
       back = snapshot.parse(await self.session.exec(
           snapshot.restore_command(self.session.workdir, SNAPSHOT),
           self.gate_timeout(300)))
     except taskbridge.Cancelled:
-      return  # the task is over; there is nobody to put the files back for
+      return False
     except taskbridge.TaskError as exc:
-      await self.session.log(f"checker: could not restore the files ({str(exc)[:200]})")
-      return
+      await self.session.log(f"checker: could not restore the files ({type(exc).__name__})")
+      return False
     if back.get("rc") != 0:
       await self.session.log(
-          f"checker: restoring the files failed ({back.get('error', '')[:200]})"
+          "checker: restoring the files failed"
       )
     if back.get("damaged"):
       await self.session.log(
-          f"checker: {back['damaged_count']} file(s) differ from before the review:"
-          f" {', '.join(back['damaged'][:5])}"
+          f"checker: {back['damaged_count']} file(s) differ from before the review"
       )
+    return back.get("rc") == 0 and not back.get("damaged_count", 0)
 
   async def artifact_hash(self, files: list[str]) -> str:
     """Returns one sha256 over the paths and contents of `files`, or ""."""
     if not files:
       return ""
     try:
+      paths_file = "/tmp/ple_work/review_hash_files.json"
+      await self.session.write_file(paths_file, json.dumps(sorted(files)))
+      script = "import json,sys\nsys.argv = [sys.argv[0]] + json.load(open(sys.argv[1]))\n" + ARTIFACT_HASH
       result = await self.session.exec(
-          "python3 -c " + shlex.quote(ARTIFACT_HASH) + " "
-          + " ".join(shlex.quote(f) for f in sorted(files)),
+          "python3 -c " + shlex.quote(script) + " " + paths_file,
           120,
       )
+      if result.get("timed_out") or result.get("exit_code", 0) != 0:
+        return ""
       return result.get("output", "").strip().splitlines()[-1][:16]
     except (taskbridge.TaskError, IndexError):
       return ""
@@ -294,6 +381,10 @@ class Review:
     if REVIEW_SKIP_EMPTY and not self.session.mcp_servers:
       try:
         if not await self.changed_files():
+          if getattr(self, "artifact_scope_unknown", ""):
+            self.verdict = {"state": "UNKNOWN", "artifacts": ""}
+            await self.session.log("checker: UNKNOWN, " + self.artifact_scope_unknown)
+            return ""
           await self.session.log("checker: skipped, no file was created or changed")
           return ""
       except taskbridge.TaskError:
@@ -319,10 +410,15 @@ class Review:
     except taskbridge.TaskError:
       return
     same = now == self.verdict["artifacts"]
+    answer_same = self.verdict.get("answer", self.session.final_message) == self.session.final_message
+    previous = self.verdict["state"]
+    if not same or not answer_same or getattr(self, "artifact_scope_unknown", ""):
+      self.verdict["state"] = "UNKNOWN"
     await self.session.log(
-        f"verification: {self.verdict['state']}, "
+        f"verification: {self.verdict['state']} (review was {previous}), "
         + ("the files are those it looked at" if same else
            "the files changed after it (not re-reviewed)")
+        + ("; final answer changed after review" if not answer_same else "")
     )
 
   async def review_once(self) -> tuple[str, str]:
@@ -337,20 +433,23 @@ class Review:
     workdir = self.session.workdir
     try:
       changed = await self.changed_files()
+      scope_unknown = getattr(self, "artifact_scope_unknown", "")
       # keep the files as they are now, to put back after the review
       saved = snapshot.parse(await self.session.exec(
           snapshot.save_command(workdir, START_MARK, SNAPSHOT, REVIEW_BACKUP_MB), 300))
     except taskbridge.TaskError as exc:
-      await self.session.log(f"checker: failed ({str(exc)[:300]})")
+      await self.session.log(f"checker: failed ({type(exc).__name__})")
       return "UNKNOWN", ""
-    if saved.get("rc") != 0:
+    if saved.get("rc") != 0 or not saved.get("whole", False):
       # without a copy the reviewer's changes could not be undone
       await self.session.log(
-          f"checker: skipped, the files could not be saved ({saved.get('error', '')[:200]})"
+          "checker: skipped, a complete reversible workspace snapshot could not be saved"
       )
+      self.verdict = {"state": "UNKNOWN", "artifacts": ""}
       return "UNKNOWN", ""
     # the faults the work has now, to compare with after the worker's repair
     self.review_answer = worker_said
+    self.review_ledger = copy.deepcopy(self.ledger)
     artifacts = await self.artifact_hash(changed) if REVIEW_TYPED else ""
     self.review_faults = await self.fault_list() if REPAIR_GUARD and FAULT_IDENTITY else None
     self.review_baseline = (
@@ -383,14 +482,14 @@ class Review:
       )
       await self.session.log("checker: started")
       report = await reviewer.run()
-      looked = reviewer.tools_ok if SOURCE_TYPED else reviewer.tools_used
+      looked = getattr(reviewer, "inspection_ok", 0) if SOURCE_TYPED else reviewer.tools_used
     except (openai.OpenAIError, taskbridge.TaskError) as exc:
-      await self.session.log(f"checker: failed ({str(exc)[:300]})")
+      await self.session.log(f"checker: failed ({type(exc).__name__})")
       self.verdict = {"state": "UNKNOWN", "artifacts": artifacts}
       return "UNKNOWN", ""
     finally:
       # undo anything it changed, and remove what it added
-      await self.put_back()
+      restored = await self.put_back()
     verdicts = VERDICT.findall(report)
     await self.session.log(
         f"checker: {verdicts[-1].upper() if verdicts else 'no verdict'}"
@@ -399,7 +498,9 @@ class Review:
     state = "PASS" if passed else "FIX" if report and verdicts else "UNKNOWN"
     if REVIEW_TYPED and (not report or (passed and looked == 0)):
       state = "UNKNOWN"  # nothing was inspected, so nothing was verified
-    self.verdict = {"state": state, "artifacts": artifacts}
+    if REVIEW_TYPED and (scope_unknown or restored is False or self.unchecked or not artifacts):
+      state = "UNKNOWN"
+    self.verdict = {"state": state, "artifacts": artifacts, "answer": worker_said}
     if REVIEW_TYPED and state == "UNKNOWN" and (not report or passed):
       return state, ""
     if not report or passed:
