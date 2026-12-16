@@ -76,6 +76,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.cache_off = False
     self.saved_outputs = 0
     self.tool_calls_run = 0
+    self.tools_ok = 0  # the calls that did not fail
     self.tools_used = 0  # every tool call this agent made, a reviewer's too
     self.half_time_noted = False
     # messages at the head of the conversation that compaction never removes
@@ -405,6 +406,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         )
         if self.intake and STRICT_READS:
           self.intake.saw(call["arguments"], call["name"], result, True)
+        if isinstance(args, dict) and not str(result).startswith("error"):
+          self.tools_ok += 1
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"

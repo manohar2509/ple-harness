@@ -21,7 +21,7 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip
 
 
@@ -250,7 +250,7 @@ class Review:
       )
       await self.session.log("checker: started")
       report = await reviewer.run()
-      looked = reviewer.tools_used
+      looked = reviewer.tools_ok if SOURCE_TYPED else reviewer.tools_used
     except (openai.OpenAIError, taskbridge.TaskError) as exc:
       await self.session.log(f"checker: failed ({str(exc)[:300]})")
       self.verdict = {"state": "UNKNOWN", "artifacts": artifacts}

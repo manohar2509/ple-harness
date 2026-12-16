@@ -315,7 +315,7 @@ check("value on another page than the clause is reported", "not on the page of t
 check("clause and value on the same page pass", src_check("4.2.2", "900 mm") == "")
 check("a clause that is nowhere is still reported", "clause not found" in src_check("9.9", "900 mm"))
 setg("SOURCE_PAGES", False)
-check("SOURCE_PAGES=0 matches over the whole document", src_check("4.2.1", "2600 mm") == "")
+check("SOURCE_PAGES=0 does not use the page text (the stub pdf has none: UNKNOWN)", "not on the page" not in src_check("4.2.1", "2600 mm"))
 setg("SOURCE_PAGES", True)
 class BadExec(Session):
   async def exec(self, command, timeout_sec=120):
@@ -959,3 +959,23 @@ check("met with no source and no value stays open", a.open_requirements() == ["R
 setg("LEDGER_EVIDENCE", False)
 check("LEDGER_EVIDENCE=0: met closes it", a.open_requirements() == [])
 setg("LEDGER_EVIDENCE", True)
+
+# --- review 3, item 4: typed grounding; a PASS needs inspections that worked
+s = Session(); a = serve.Agent(s)
+open(os.path.join(s.workdir, "pg_test.pdf"), "wb").write(b"%PDF-1.4")
+open(os.path.join(_in2.TEXT_DIR, "pg_test.pdf.txt"), "w").write("[page 1]\n7.1 Strength: concrete at +5.0 kPa. Beams: 12.5 mm cover. Tie span >= 40 m. Gap 3 mm.\n")
+def src2(clause, value):
+  a.ledger = {"R001": {"source": "pg_test.pdf", "clause": clause, "value": value, "requirement": "x", "status": "open"}}
+  return asyncio.run(a.check_sources(["R001"]))
+r = src2("7.1", "-5.0 MPa")
+check("typed: -5.0 MPa does not pass against +5.0 kPa", "is there, but not as" in r, r.replace("\n", " ")[:200])
+check("typed: the right sign and unit pass", src2("7.1", "5.0 kPa") == "")
+check("typed: a plain number with no unit in the source passes", src2("7.1", "3 mm") == "")
+check("typed: a wrong unit is reported", "not as" in src2("7.1", "12.5 m"))
+check("typed: a wrong operator is reported", "not as" in src2("7.1", "<= 40 m"), src2("7.1", "<= 40 m"))
+check("typed: the right operator passes", src2("7.1", ">= 40 m") == "")
+open(os.path.join(_in2.TEXT_DIR, "pg_test.pdf.txt"), "w").write("")
+check("typed: a source with no text is UNKNOWN, not clean", "UNKNOWN" in src2("7.1", "5 kPa"))
+setg("SOURCE_TYPED", False)
+check("SOURCE_TYPED=0: a source with no text is skipped", src2("7.1", "5 kPa") == "")
+setg("SOURCE_TYPED", True)

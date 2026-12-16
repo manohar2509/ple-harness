@@ -188,6 +188,36 @@ def has_clause(clause, numbers, text):
         # 3.2 is not in 13.25
         return not clause or has_number(clause, text) or (bool(numbers) and all(has_number(n, text) for n in numbers))
     return not clause or clause in text or (bool(numbers) and all(n in text for n in numbers))
+typed = len(sys.argv) > 6 and sys.argv[6] == "1"
+MINUS = "-−–"
+UNIT = re.compile(r"\s{0,2}([a-zµ%°][a-zµ%°/²³^0-9]*)")
+def context(text, start, end):
+    # the sign, operator and unit written around the number at text[start:end]
+    before, after = text[max(0, start - 14):start], text[end:end + 14]
+    sign = ""
+    if before[-1:] in tuple(MINUS) and not re.search(r"[\w)]$", before[:-1]):
+        sign = "-"
+    elif before[-1:] == "+" and not re.search(r"[\w)]$", before[:-1]):
+        sign = "+"
+    op = re.search(r"(>=|<=|[<>≤≥])\s*[-+−]?$", before)
+    op = {"≤": "<=", "≥": ">="}.get(op.group(1), op.group(1)) if op else ""
+    unit = UNIT.match(after)
+    return sign.replace("+", ""), op, (unit.group(1) if unit else "")
+def typed_problems(value, text):
+    bad = []
+    for m in re.finditer(r"(?<![\d.])\d+(?:\.\d+)?", value):
+        want = context(value, m.start(), m.end())
+        found = [context(text, o.start(), o.end()) for o in re.finditer(r"(?<![\d.])" + re.escape(m.group(0)) + r"(?!\.?\d)", text)]
+        if not found:
+            continue  # absence is reported elsewhere
+        def fits(have):
+            return (have[0] == want[0]
+                    and (not want[1] or not have[1] or have[1] == want[1])
+                    and (not want[2] or not have[2] or have[2] == want[2]))
+        if not any(fits(h) for h in found):
+            seen = ", ".join(sorted({(h[1] + " " + h[0] + m.group(0) + " " + h[2]).strip() for h in found})[:3])
+            bad.append("the number " + m.group(0) + " is there, but not as " + (" ".join(x for x in (want[1], want[0] + m.group(0), want[2]) if x)) + " (the source has " + seen + ")")
+    return bad
 OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
 OLD_HEAD = re.compile(r"\b(?:superseded|cancell?ed|withdrawn|obsolete|void)\b", re.I)
 workdir, pages_on, copies = sys.argv[2], sys.argv[3] == "1", sys.argv[4]
@@ -211,6 +241,8 @@ for item in json.load(open(sys.argv[1])):
     raw = texts[path]
     text = plain(raw)
     if not text.strip():
+        if typed:
+            out.append([item["id"], "UNKNOWN: the source gave no text (a scan or a drawing, or it could not be read), so the clause and value are not verified"])
         continue  # a drawing or a scan: nothing to look up
     if strict:
         why = OLD_PATH.search(os.path.relpath(path, workdir)) or OLD_HEAD.search(raw[:1500])
@@ -237,10 +269,16 @@ for item in json.load(open(sys.argv[1])):
         missing = [n for n in values if not has_number(n, text)]
         if missing:
             problems.append("value not found in the source: " + ", ".join(missing))
+        elif typed and item.get("value"):
+            problems += typed_problems(plain(item["value"]), text)
     if problems:
         out.append([item["id"], "; ".join(problems)])
 print(json.dumps({"problems": out, "errors": errors}))
 """
+# the requirement's value must be found with its sign, operator and unit, and a
+# source that gave no text is UNKNOWN; a reviewer's PASS needs inspections that
+# succeeded (0: numbers only, an attempt counts)
+SOURCE_TYPED = os.environ.get("SOURCE_TYPED", "1") != "0"
 # where the full text of a clipped tool result is kept, in the task container
 OUTPUT_DIR = "/tmp/ple_out"
 # turns with tool calls after which the model is told to have a first draft on disk (0: never)
