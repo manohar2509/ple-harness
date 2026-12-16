@@ -640,6 +640,14 @@ MCP_IMAGE_SAVE = os.environ.get("MCP_IMAGE_SAVE", "1") != "0"
 # a read of some lines moves only those lines from the container, not the whole file
 # (0: the whole file is read and cut here)
 RANGED_READS = os.environ.get("RANGED_READS", "1") != "0"
+# the argument check goes into nested objects and the items of arrays (0: the top level)
+NESTED_VALIDATE = os.environ.get("NESTED_VALIDATE", "1") != "0"
+# how serious a fault is: 3 the file is unusable or missing, 2 wrong content, 1 the rest;
+# a repair is undone when its faults weigh more than before (weights 9, 3, 1), or when it
+# brings a new fault of level 2 or 3 (0: the keyword test only)
+SEVERITY_LEVELS = os.environ.get("SEVERITY_LEVELS", "1") != "0"
+SEV3 = re.compile(r"empty|missing|no body|corrupt|cannot|could not|unreadable|not a valid|invalid|no file was created|not a readable", re.I)
+SEV2 = re.compile(r"error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|formula without|differs from", re.I)
 SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
 SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
 the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.

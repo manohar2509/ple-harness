@@ -21,8 +21,13 @@ import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
-from config import INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
+from config import SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
 from core.util import clip, named_outputs
+
+
+def weight(fault: str) -> int:
+  """The weight of a fault: 9 if it makes a file unusable or missing, 3 if its content is wrong, else 1."""
+  return 9 if SEV3.search(fault) else 3 if SEV2.search(fault) else 1
 
 
 class Review:
@@ -126,11 +131,13 @@ class Review:
         return answer  # the checks could not run: nothing to compare
       new_hard = [f for f in now if f not in self.review_faults and HARD_FAULT.search(f)]
       after = len(now)
+      heavier = SEVERITY_LEVELS and sum(weight(f) for f in now) > sum(weight(f) for f in self.review_faults)
       await self.session.log(
           f"checker: faults before the repair {before}, after {after}"
           + (f"; new serious: {'; '.join(new_hard[:3])[:300]}" if new_hard else "")
       )
-      if after <= before and not new_hard:
+      worse = bool(new_hard) or (heavier if SEVERITY_LEVELS else after > before)
+      if not worse:
         return answer
     else:
       after = await self.fault_count()

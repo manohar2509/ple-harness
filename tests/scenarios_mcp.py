@@ -170,3 +170,20 @@ check("mcp time: never below 5 s", srv.timeout_sec == 5, str(srv.timeout_sec))
 setg("MCP_TIME_CAP", False); s.left = 100.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
 check("MCP_TIME_CAP=0: left as it was", srv.timeout_sec == 5)
 setg("MCP_TIME_CAP", True)
+
+# --- nested argument validation
+nest = {"type": "object", "properties": {
+  "rows": {"type": "array", "items": {"type": "object", "properties": {"cell": {"type": "string"}, "value": {"type": "number"}}, "required": ["cell"]}},
+  "style": {"type": "object", "properties": {"bold": {"type": "boolean"}, "align": {"type": "string", "enum": ["left", "right"]}}, "required": ["bold"]},
+  "tags": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}}, "required": ["rows"]}
+from core.util import schema_problems as _sp
+check("nested: a valid nested call has no problems", _sp(nest, {"rows": [{"cell": "A1", "value": 2}], "style": {"bold": True}, "tags": ["a"]}) == [])
+check("nested: a row missing its required field", any("missing required 'rows[1].cell'" in p for p in _sp(nest, {"rows": [{"cell": "A1"}, {"value": 1}]})), str(_sp(nest, {"rows": [{"cell": "A1"}, {"value": 1}]})))
+check("nested: a wrong type inside a row", any("'rows[0].value' must be number" in p for p in _sp(nest, {"rows": [{"cell": "A1", "value": "x"}]})))
+check("nested: a nested object's required field", any("missing required 'style.bold'" in p for p in _sp(nest, {"rows": [], "style": {}})))
+check("nested: a nested enum", any("'style.align' must be one of" in p for p in _sp(nest, {"rows": [], "style": {"bold": True, "align": "up"}})))
+check("nested: an array item enum", any("'tags[1]' must be one of" in p for p in _sp(nest, {"rows": [], "tags": ["a", "z"]})))
+check("nested: an array of the wrong item type", any("'tags[0]' must be string" in p for p in _sp(nest, {"rows": [], "tags": [3]})))
+setg("NESTED_VALIDATE", False)
+check("NESTED_VALIDATE=0: the top level only", _sp(nest, {"rows": [{"value": "x"}]}) == [])
+setg("NESTED_VALIDATE", True)

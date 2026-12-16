@@ -23,7 +23,7 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import NESTED_VALIDATE, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -165,35 +165,61 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     )
 
 
-def schema_problems(schema: Any, args: Any) -> list[str]:
-  """Returns what is wrong with `args` against a tool's input schema (the top level)."""
+def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> list[str]:
+  """Returns what is wrong with `args` against a tool's input schema.
+
+  Checks required fields, types, enums and, in nested objects and in the items of
+  arrays, the same again (down to `depth` 4).
+  """
+  here = f"{path} " if path else ""
   if not isinstance(args, dict):
-    return ["the arguments must be an object"]
+    return [f"{here}must be an object"] if path else ["the arguments must be an object"]
   if not isinstance(schema, dict):
     return []
   props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-  out = [f"missing required {k!r}" for k in schema.get("required") or [] if k not in args]
+  prefix = f"{path}." if path else ""
+  out = [f"missing required '{prefix}{k}'" for k in schema.get("required") or [] if k not in args]
   kinds = {
       "string": str, "boolean": bool, "array": list, "object": dict,
       "integer": int, "number": (int, float),
   }
+
+  def fits(spec: dict, value: Any) -> bool:
+    want = spec.get("type")
+    wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
+    return not wants or value is None or any(
+        isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
+        for w in wants
+    )
+
   for key, value in args.items():
     spec = props.get(key)
+    name = f"{prefix}{key}"
     if spec is None:
       if props and schema.get("additionalProperties") is False:
-        out.append(f"unknown argument {key!r}")
+        out.append(f"unknown argument '{name}'")
       continue
     if not isinstance(spec, dict):
       continue
-    want = spec.get("type")
-    wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
-    if wants and value is not None and not any(
-        isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
-        for w in wants
-    ):
-      out.append(f"{key!r} must be {' or '.join(wants)}, not {type(value).__name__}")
+    if not fits(spec, value):
+      want = spec.get("type")
+      out.append(f"'{name}' must be {' or '.join([want] if isinstance(want, str) else want)}, not {type(value).__name__}")
     elif isinstance(spec.get("enum"), list) and value not in spec["enum"]:
-      out.append(f"{key!r} must be one of {spec['enum'][:12]}")
+      out.append(f"'{name}' must be one of {spec['enum'][:12]}")
+    elif depth < 4 and NESTED_VALIDATE:
+      if isinstance(value, dict) and (spec.get("properties") or spec.get("required")):
+        out += schema_problems(spec, value, name, depth + 1)
+      elif isinstance(value, list) and isinstance(spec.get("items"), dict):
+        item = spec["items"]
+        for n, element in enumerate(value[:50]):
+          if not fits(item, element):
+            out.append(f"'{name}[{n}]' must be {item.get('type')}, not {type(element).__name__}")
+            break
+          if isinstance(item.get("enum"), list) and element not in item["enum"]:
+            out.append(f"'{name}[{n}]' must be one of {item['enum'][:12]}")
+            break
+          if isinstance(element, dict) and (item.get("properties") or item.get("required")):
+            out += schema_problems(item, element, f"{name}[{n}]", depth + 1)
   return out[:6]
 
 
