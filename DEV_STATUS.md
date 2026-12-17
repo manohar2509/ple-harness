@@ -63,6 +63,12 @@ and most of the summary stays; an unknown tool's error lists the tools):
   seeded from the task's asks and its open rows are not faults; lenient JSON
   strings and a tool list for an unknown tool; unviewed images named.
 
+**Run 15 (2026-12-17, first run with these fixes):** mean 0.023 (run 14: 0.033); all five
+tasks wrote their files to the graded path, but gpt-oss wrote placeholder deliverables on its
+first call without reading any project document, and the audit only patched surface faults.
+Added `READ_GUARD` (a write before any project document is read is sent back, twice at most;
+`READ_GUARD=0` turns it off). Not yet measured in a real run.
+
 The test suites now remove the temporary folders they make (each scenario run
 used to leave about 500 behind).
 

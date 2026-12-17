@@ -78,6 +78,7 @@ if os.environ.get("PROFILE") != "production":
 setg("EARLY_ROUNDS", 0)
 setg("EMPTY_PERSIST", 2)
 setg("START_ROUNDS", 0)
+setg("READ_GUARD", False)  # scripted runs write first; the guard's own scenarios set it on themselves
 # The completion audit replaces the separate finish gates (unread, requirement list, output, code
 # checks, early finish, instruction, claims). The scenarios of those gates run with it off.
 AUDIT_DEFAULT = serve.AUDIT

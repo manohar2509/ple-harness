@@ -97,12 +97,14 @@ class Intake:
   def credit_preflight(self) -> None:
     """Counts the files the preflight showed in full as read, so no check asks for them again."""
     shown = getattr(self, "preflight_shown", set())
-    if not self.intake or not shown:
+    if not self.intake:
       return
-    root = self.intake.root.rstrip("/")
-    for doc in self.intake.docs:
-      if posixpath.join(root, doc["path"]) in shown or doc["path"] in shown:
-        self.intake.opened.add(doc["path"])
+    if shown:
+      root = self.intake.root.rstrip("/")
+      for doc in self.intake.docs:
+        if posixpath.join(root, doc["path"]) in shown or doc["path"] in shown:
+          self.intake.opened.add(doc["path"])
+    self.preflight_opened = set(self.intake.opened)  # what the model has not itself read
 
   def audit_unread(self) -> str:
     """The key project documents not yet read, for the completion audit, or "".

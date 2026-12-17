@@ -22,7 +22,7 @@ import openai
 import os
 import taskbridge
 from typing import Any
-from config import AUDIT, AUDIT_ROUNDS, AUDIT_STALL, FOLDER_NOTE, LEDGER_SEED, START_ROUNDS, TASK_ROOT
+from config import AUDIT, AUDIT_ROUNDS, AUDIT_STALL, FOLDER_NOTE, LEDGER_SEED, READ_GUARD, READ_GUARD_ROUNDS, START_ROUNDS, TASK_ROOT
 from config import CLAIM_ROUNDS, EARLY_ROUNDS, EARLY_SHARE, EMPTY_PERSIST, EMPTY_TIME_SHARE, INSTRUCTION_ROUNDS, INTAKE_IMAGES, LEDGER_FRESH, REVIEW_MCP, NEXT_BUDGET, TURN_RESULT_CHARS, TEXT_CALLS, EMPTY_GATES, FINAL_ONLY_ANSWERS, HEAD_RESET, UNREAD_CYCLE, REPAIR_GUARD, REPAIR_RECHECK, LEDGER_REQUIRED, TEXT_CALLS_STRICT, START_MANIFEST_ON, LENGTH_EFFORT, LENGTH_PERSIST, STRICT_READS, TOOL_ERROR_CLASSES, TOOL_ERRORS_CLASSED, TOOL_ERRORS_PLAIN, SHEET_HINT, SHEET_VALUES, ANNOUNCE_ROUNDS, ANNOUNCES_WORK, CHECK_ROUNDS, CODE_CHECK_ROUNDS, EFFORT, FINISH_MARGIN_SEC, LEDGER, LEDGER_HINT, LEDGER_PATH, MODEL, OUTPUT_CHECK, RESPONSES_MODELS, START_MARK, SYSTEM, UNREAD_CHARS, UNREAD_ROUNDS, VIEW_IMAGES, VISION_HINT
 from core.actions import Actions, is_read_only, text_calls_on
 from core.budget import Budget
@@ -113,6 +113,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.audit_stalls = 0  # audits answered without running a tool
     self.audit_calls_at = -1  # tool_calls_run when the last audit was sent
     self.audit_open: list[str] = []  # the deficits the last audit found
+    self.read_guard_hits = 0  # tool calls sent back for writing before reading
     self.audit_noted: set[str] = set()  # the check notes already sent (each is sent once)
 
   async def run(self) -> str:
@@ -539,8 +540,11 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         if self.intake and not STRICT_READS:
           self.intake.saw(call["arguments"])
         self.tools_used += isinstance(args, dict)
+        early = self.write_before_read(call["name"], args) if isinstance(args, dict) else ""
+        if early:
+          await self.session.log(f"read guard: a write before any project document was read, sent back ({self.read_guard_hits} of {READ_GUARD_ROUNDS})")
         result = (
-            await self.timed_tool(call["name"], args)
+            early or await self.timed_tool(call["name"], args)
             if isinstance(args, dict)
             else args
         )

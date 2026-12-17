@@ -717,6 +717,11 @@ SCRATCH_DIR = "/tmp/ple_work/scratch"
 # Before any tool has run, a reply without a tool call is sent back with a nudge to start,
 # START_ROUNDS times, and no finish check runs on it (0: the finish checks run as before).
 START_ROUNDS = int(os.environ.get("START_ROUNDS", "3"))
+# Read before writing: a command or file write that creates deliverables while none of the project's
+# documents has been read is sent back (at most READ_GUARD_ROUNDS times) with the list to read first.
+# gpt-oss wrote placeholder deliverables on its first call in run 15 (0: no guard).
+READ_GUARD = os.environ.get("READ_GUARD", "1") != "0"
+READ_GUARD_ROUNDS = int(os.environ.get("READ_GUARD_ROUNDS", "2"))
 # One completion audit replaces the separate finish checks (unread documents, the
 # requirement list, missing outputs, code checks, early finish, the task's asks, claims).
 # It runs when the model answers without a tool call after work has started, and lists

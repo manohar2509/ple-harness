@@ -23,7 +23,7 @@ import re
 import shlex
 import taskbridge
 from config import INSTRUCTION_MIN_ASKS, INSTRUCTION_MIN_SEC, UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
-from config import AUDIT, AUDIT_ROUNDS, AUDIT_STALL, AUDIT_UNREAD_ROUNDS, CONTENT_CHECKS, HARD_FAULT, LEDGER_PATH, SCRATCH_DIR
+from config import READ_GUARD, READ_GUARD_ROUNDS, AUDIT, AUDIT_ROUNDS, AUDIT_STALL, AUDIT_UNREAD_ROUNDS, CONTENT_CHECKS, HARD_FAULT, LEDGER_PATH, SCRATCH_DIR
 from core.util import instruction_asks, named_outputs
 import intake as intake_scan
 
@@ -245,6 +245,35 @@ print(json.dumps([p for p in paths if not exists(p)]))
                  f" {where}, and build any zip from there")
       lines.append(line)
     return lines
+
+  def write_before_read(self, name: str, args: dict) -> str:
+    """Returns a message that sends a write back when no project document has been read, else "".
+
+    A model that writes the deliverables first has nothing to derive them from and
+    fills the files with placeholders. The guard fires at most READ_GUARD_ROUNDS times,
+    and only while the scan found project documents that are still unread.
+    """
+    if not READ_GUARD or self.reserve is not None or not self.intake or self.read_guard_hits >= READ_GUARD_ROUNDS:
+      return ""
+    if self.intake.opened - getattr(self, "preflight_opened", set()):
+      return ""  # something was read already
+    if name in ("write_file", "edit_file"):
+      writes = not str(args.get("path", "")).startswith("/tmp/")
+    elif name == "bash":
+      command = str(args.get("command", ""))
+      writes = bool(re.search(r"output", command)) and bool(re.search(r"[^<]>|open\(|\.save|zip|tee |\bcp\b|\bmv\b|write", command)) \
+          and not re.search(r"\b(cat|grep|rg|head|sed|pdftotext)\b|/tmp/ple_work/text", command)
+    else:
+      writes = False
+    unread = self.audit_unread() if writes else ""
+    if not unread:
+      return ""
+    self.read_guard_hits += 1
+    return (
+        "Not yet: none of the project's documents has been read, so the deliverables would hold values you have not"
+        " derived. Read the documents below first (their text copies are searchable with grep), work out the values,"
+        " then write the files. Repeat this command afterwards.\n" + unread
+    )
 
   async def audit_note(self, text: str) -> str:
     """The completion audit: what the code finds unfinished, in one message, or "" to accept the answer.

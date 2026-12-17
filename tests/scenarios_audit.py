@@ -2,7 +2,7 @@
 # (review D1-D13). Run by run_scenarios.py, in both profiles: these scenarios set the flags
 # they test and put the profile's values back at the end.
 _audit_flags = ("AUDIT", "START_ROUNDS", "TASK_ROOT", "CONTENT_CHECKS", "LEDGER_SEED", "FAULTS_CONTENT_ONLY",
-                "OUTPUT_CHECK", "CHECK_ROUNDS", "INSTRUCTION_ROUNDS", "ARGS_LENIENT")
+                "OUTPUT_CHECK", "CHECK_ROUNDS", "INSTRUCTION_ROUNDS", "ARGS_LENIENT", "READ_GUARD")
 _audit_was = {n: getattr(serve, n) for n in _audit_flags}
 for _n in ("AUDIT", "TASK_ROOT", "CONTENT_CHECKS", "LEDGER_SEED", "FAULTS_CONTENT_ONLY", "OUTPUT_CHECK", "ARGS_LENIENT"):
   setg(_n, True)
@@ -61,6 +61,30 @@ check("start: the nudges end, then the audit, then the run ends with an honest s
       sum(l.startswith("start:") for l in s.logs) == 3 and len(audits()) == 2 and "Open issues" in out and "output/a.md" in out,
       f"{len(requests)} {out!r}")
 setg("START_ROUNDS", 0)
+
+# --- read before write: a write while no project document has been read is sent back, at most twice
+setg("READ_GUARD", True)
+def guard_session():
+  s = Session("Compare the submittal with criterion L-4 in the agency comments and write `output/report.md`.")
+  os.makedirs(os.path.join(s.workdir, "docs"))
+  open(os.path.join(s.workdir, "docs", "agency.txt"), "w").write("Agency comments\nL-4 Landscape: 208 trees required; 58 shown on sheet L-1.\n")
+  return s
+s = guard_session()
+a, out = run(s, [call("bash", command="mkdir -p output && printf '# R\\nTrees: 150\\n' > output/report.md"),
+                 call("bash", command="mkdir -p output && printf '# R\\nTrees: 150\\n' > output/report.md"),
+                 call("bash", command="mkdir -p output && printf '# R\\nTrees: 150\\n' > output/report.md"), say("Done.")])
+guard = [l for l in s.logs if l.startswith("read guard:")]
+check("read guard: sent back twice, then let through", len(guard) == 2 and os.path.isfile(os.path.join(s.workdir, "output", "report.md")),
+      f"{guard} {os.path.isfile(os.path.join(s.workdir, 'output', 'report.md'))}")
+s = guard_session()
+a, out = run(s, [call("read_file", path="docs/agency.txt"),
+                 call("bash", command="mkdir -p output && printf '# R\\nTrees: 208 required, 58 shown\\n' > output/report.md"), say("Done.")])
+check("read guard: after a document is read, a write goes through", not [l for l in s.logs if l.startswith("read guard:")]
+      and os.path.isfile(os.path.join(s.workdir, "output", "report.md")))
+s = guard_session()
+a, out = run(s, [call("bash", command="ls docs; cat docs/agency.txt"), say("Read it.")])
+check("read guard: a read-only command is not held", not [l for l in s.logs if l.startswith("read guard:")])
+setg("READ_GUARD", False)
 
 # --- the completion audit (D9)
 s = Session("Write `output/report.md` with the result.")
