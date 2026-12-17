@@ -130,7 +130,7 @@ SLOT = re.compile(r"(?:^|\|)[ \t]*(" + DEFER + r")[ \t]*(?=\||$)|^[ \t]*(?:[-*+]
                   r"|[:=][ \t]*(" + DEFER + r")[ \t]*$", re.I | re.M)
 WHOLE = re.compile(r"^[ \t]*(TBC|to be confirmed|nan|-?inf|\?{2,})[ \t]*$", re.I | re.M)
 CELL_DEFER = re.compile(DEFER + r"|TBC|to be confirmed|nan|-?inf|\?{2,}", re.I)
-UNRESOLVED = re.compile(r"\bUNRESOLVED\([^)\n]{0,80}\)?")
+UNRESOLVED = re.compile(r"\bUNRESOLVED(?:\([^)\n]{0,80}\)?)?(?![A-Za-z])")
 CELL = re.compile(r"<c\b([^>]*?)(?<!/)>(.*?)</c>", re.S)
 TEXT = {".txt", ".md", ".csv", ".json", ".html", ".yaml", ".yml"}
 OFFICE = {".docx": "word/document.xml", ".xlsx": "xl/workbook.xml", ".pptx": "ppt/presentation.xml"}
@@ -661,7 +661,14 @@ def check(path, data, name=""):
                     if ENTITIES:
                         TABLES.append((path, label, f"sheet {sheet}: ", rows[:5000]))
         if CONTENT and ext == ".docx":
-            body = re.sub(r"<[^>]+>", "", re.sub(r"</w:p>", "\n", z.read("word/document.xml").decode("utf-8", "replace")))
+            raw = z.read("word/document.xml").decode("utf-8", "replace")
+            # Readers that look for the usual w: prefix see no paragraphs when a writer used another prefix (ns0:)
+            if not re.search(r"<w:p[\s>/]", raw) and re.search(r"<[A-Za-z0-9]+:p[\s>/]", raw):
+                report(path, label + "paragraphs use a non-standard XML prefix (e.g. ns0:) instead of w:; many readers"
+                       " see an empty document. Write the main namespace with the w: prefix"
+                       " (ET.register_namespace('w', 'http://schemas.openxmlformats.org/wordprocessingml/2006/main')"
+                       " before writing)")
+            body = re.sub(r"<[^>]+>", "", re.sub(r"</(?:\w+:)?p>", "\n", raw))
             short_report(path, label, html.unescape(body), 0, "document")
         check_text(label, path, re.sub(r"<[^>]+>", "", re.sub(r"</(w:p|a:p|si|c)>", "\n", xml)))
     elif ext == ".ifc":

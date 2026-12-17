@@ -355,5 +355,26 @@ cooling = replay("cooling-water-flush-plan")
 if cooling is not None:
     check("replay cooling: no false alarm on a complete-looking package", not any("missing from it" in x for x in cooling), str(cooling)[:300])
 
+# --- a .docx whose paragraphs use another XML prefix (ns0:), and a bare UNRESOLVED cell
+def docx_bytes(prefix):
+    ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    body = "".join(f"<{prefix}:p><{prefix}:r><{prefix}:t>PART {i} text of the section</{prefix}:t></{prefix}:r></{prefix}:p>" for i in range(1, 40))
+    doc = f'<?xml version="1.0"?><{prefix}:document xmlns:{prefix}="{ns}"><{prefix}:body>{body}</{prefix}:body></{prefix}:document>'
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>"); z.writestr("_rels/.rels", "<Relationships/>"); z.writestr("word/document.xml", doc)
+    return b.getvalue()
+for prefix, bad in (("ns0", True), ("w", False)):
+    d, task, start = workspace()
+    os.makedirs(os.path.join(task, "output"), exist_ok=True)
+    open(os.path.join(task, "output", "sec.docx"), "wb").write(docx_bytes(prefix))
+    r = run(d, start, "Write output/sec.docx.", task)
+    check(f"a docx using the {prefix}: prefix " + ("is a fault" if bad else "passes"),
+          any("non-standard XML prefix" in x for x in r) == bad, str(r)[:300])
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {"basis.md": "Quantity: UNRESOLVED\nNothing else is open here, the load is 12 psf from survey.\n"})
+r = run(d, start, INSTR, task)
+check("a bare UNRESOLVED value is a fault", any("UNRESOLVED marker" in x for x in r), str(r)[:300])
+
 print(f"\n{sum(res)}/{len(res)} passed")
 raise SystemExit(0 if all(res) else 1)
