@@ -23,7 +23,7 @@ import re
 import shlex
 import taskbridge
 from config import INSTRUCTION_MIN_ASKS, INSTRUCTION_MIN_SEC, UNCHECKED_UNKNOWN, OUTPUT_EXACT, REGISTER_AUDIT, OUTPUT_CHECK, OUTPUT_MUST_BE_NEW, START_MARK
-from config import READ_GUARD, READ_GUARD_ROUNDS, AUDIT, AUDIT_ROUNDS, AUDIT_STALL, AUDIT_UNREAD_ROUNDS, CONTENT_CHECKS, HARD_FAULT, LEDGER_PATH, SCRATCH_DIR
+from config import READ_GUARD, READ_GUARD_ROUNDS, AUDIT, AUDIT_ROUNDS, AUDIT_STALL, AUDIT_UNREAD_ROUNDS, CONTENT_CHECKS, HARD_FAULT, LEDGER_PATH, SCRATCH_DIR, REVIEW_WRITES
 from core.util import instruction_asks, named_outputs
 import intake as intake_scan
 
@@ -253,20 +253,33 @@ print(json.dumps([p for p in paths if not exists(p)]))
     fills the files with placeholders. The guard fires at most READ_GUARD_ROUNDS times,
     and only while the scan found project documents that are still unread.
     """
-    if not READ_GUARD or self.reserve is not None or not self.intake or self.read_guard_hits >= READ_GUARD_ROUNDS:
+    if not READ_GUARD or self.reserve is not None or not self.intake:
       return ""
-    if self.intake.opened - getattr(self, "preflight_opened", set()):
-      return ""  # something was read already
+    if any(posixpath.basename(p).casefold() != "task.md" for p in self.intake.opened):
+      return ""  # includes complete project sources actually shown in preflight
     if name in ("write_file", "edit_file"):
-      writes = not str(args.get("path", "")).startswith("/tmp/")
+      writes = not self.path(str(args.get("path", ""))).startswith("/tmp/")
     elif name == "bash":
       command = str(args.get("command", ""))
-      writes = bool(re.search(r"output", command)) and bool(re.search(r"[^<]>|open\(|\.save|zip|tee |\bcp\b|\bmv\b|write", command)) \
-          and not re.search(r"\b(cat|grep|rg|head|sed|pdftotext)\b|/tmp/ple_work/text", command)
+      shell = self.without_tmp_writes(self.shell_part(command))
+      # A read elsewhere in a compound command does not make its writes safe.
+      # 'unzip -l' only lists; zip, save(), write_text(), redirects and copies
+      # can create deliverables even when no output/ literal appears.
+      writes = bool(REVIEW_WRITES.search(shell) or self.python_writes_outside_tmp(command)
+                    or re.search(r"(?:^|[;&|\n])\s*zip\b|\.(?:save|saveas|writestr|write_bytes|write_text)\s*\(", shell))
+      if re.search(r"\bpython[0-9.]*\b", command):
+        writes = writes or bool(re.search(r"\.(?:save|saveas|writestr|write_bytes|write_text)\s*\(", command)
+                               and not re.search(r"['\"]/tmp/", command))
     else:
       writes = False
     unread = self.audit_unread() if writes else ""
     if not unread:
+      return ""
+    if self.read_guard_hits >= READ_GUARD_ROUNDS:
+      # Bounded retries preserve the task's early-artifact strategy. Keep the
+      # missing source coverage visible to the completion audit instead of
+      # recording an exhausted guard as a successful read.
+      self.read_guard_bypassed = True
       return ""
     self.read_guard_hits += 1
     return (
@@ -278,18 +291,12 @@ print(json.dumps([p for p in paths if not exists(p)]))
   async def audit_note(self, text: str) -> str:
     """The completion audit: what the code finds unfinished, in one message, or "" to accept the answer.
 
-    It lists only what the code checked: missing or misplaced outputs, faults in
-    the files (zip members, placeholders and UNRESOLVED markers among them),
-    claims of files that do not exist, notes worth a look, and, in the first
-    AUDIT_UNREAD_ROUNDS rounds, the key project documents not read yet. The
-    task's own asks go with the first round. Two answers in a row that ran no
-    tool end it (the harness counts the rounds).
+    Unread sources, open requirements and unknown checks remain deficits even
+    when the bounded repair prompts end. A bounded stop is recorded explicitly;
+    it must never be logged as a clean completion.
     """
     if self.tool_calls_run == self.audit_calls_at:
       self.audit_stalls += 1
-      if self.audit_stalls >= AUDIT_STALL:
-        await self.session.log(f"audit: stopped, {self.audit_stalls} answers in a row ran no tool")
-        return ""
     else:
       self.audit_stalls = 0
     round_ = self.audit_rounds + 1
@@ -297,13 +304,27 @@ print(json.dumps([p for p in paths if not exists(p)]))
     faults = await self.code_faults()
     await self.final_claim_note(text)
     claims = [p for p in getattr(self, "claim_problems", []) if not p.startswith("UNKNOWN")]
+    unknown = list(dict.fromkeys(
+        getattr(self, "unchecked", [])
+        + [p for p in getattr(self, "claim_problems", []) if p.startswith("UNKNOWN")]))
     # a note is sent once: it asks for a look, and the model may find the file right
     sent = getattr(self, "audit_noted", set())
     notes = [n for n in getattr(self, "check_notes", []) if n not in sent]
-    unread = self.audit_unread() if round_ <= AUDIT_UNREAD_ROUNDS else ""
+    unread = self.audit_unread()
     unread_count = len(self.intake.unread()) if unread and self.intake else 0
-    if not (missing or faults or claims or notes or unread):
+    open_ids = self.open_requirements() if self.ledger else []
+    self.audit_open = (self.output_lines(missing) + faults + claims + unknown
+                       + ([f"{len(open_ids)} requirements remain unverified: {', '.join(open_ids[:30])}"] if open_ids else [])
+                       + ([f"{unread_count} key project documents remain unread"] if unread else []))
+    if not (self.audit_open or notes):
+      self.audit_stop_reason = ""
       await self.session.log(f"audit: nothing to fix after {self.audit_rounds} round(s); the answer stands")
+      return ""
+    if self.audit_stalls >= AUDIT_STALL or self.audit_rounds >= AUDIT_ROUNDS:
+      self.audit_stop_reason = (
+          f"{self.audit_stalls} answers in a row ran no tool" if self.audit_stalls >= AUDIT_STALL
+          else f"the {AUDIT_ROUNDS}-round repair limit was reached")
+      await self.session.log(f"audit: stopped incomplete ({self.audit_stop_reason}); {len(self.audit_open)} unresolved item(s)")
       return ""
     self.audit_rounds = round_
     self.audit_calls_at = self.tool_calls_run
@@ -319,12 +340,14 @@ print(json.dumps([p for p in paths if not exists(p)]))
       parts.append("Faults in the files:\n" + "\n".join(f"- {f}" for f in faults[:25]))
     if claims:
       parts.append("Your answer:\n" + "\n".join(f"- {c}" for c in claims))
+    if unknown:
+      parts.append("Checks that did not establish correctness (UNKNOWN is not a pass):\n"
+                   + "\n".join(f"- {p}" for p in unknown[:12])
+                   + "\nMake these contents inspectable and rerun the checks, or report the exact verification limitation.")
     if notes:
       parts.append("Worth checking (not faults; fix them only if they are wrong):\n" + "\n".join(f"- {n}" for n in notes[:10]))
     if unread:
-      parts.append(unread + await self.audit_unread_excerpt())
-    open_ids = [k for k in self.open_requirements() if not k.startswith("T")] if self.ledger else []
-    task_open = [k for k in self.open_requirements() if k.startswith("T")] if self.ledger else []
+      parts.append(unread + (await self.audit_unread_excerpt() if round_ <= AUDIT_UNREAD_ROUNDS else ""))
     if round_ == 1:
       left = self.session.time_left()
       asks = instruction_asks(self.session.instruction)
@@ -335,24 +358,44 @@ print(json.dumps([p for p in paths if not exists(p)]))
             + ": check each against the deliverable itself, not your memory of it, and fix what is missing or"
             + " wrong" + (", then mark it met with record_requirements" if seeded else "") + ":\n"
             + "\n".join(f"{('T%02d. ' % i) if seeded else f'{i}. '}{a}" for i, a in enumerate(asks, 1)))
-    elif task_open or open_ids:
-      parts.append(f"Requirement list ({LEDGER_PATH}): {len(task_open) + len(open_ids)} rows not yet marked met"
-                   f" ({', '.join((task_open + open_ids)[:30])}); update them as you check each against the files.")
+    if open_ids:
+      parts.append(f"Requirement list ({LEDGER_PATH}): {len(open_ids)} rows remain unverified"
+                   f" ({', '.join(open_ids[:30])}). Open the current deliverables, check each requirement, and update"
+                   " it with its source and concrete file/readback or calculation evidence. A met label alone"
+                   " does not establish compliance; do not mark a required task ask n/a to end the audit.")
+    if self.audit_stalls:
+      if unread and self.intake:
+        doc = self.intake.unread()
+        if doc:
+          parts.append("Your last answer ran no tool. Next action: call read_file with path="
+                       + json.dumps(self.intake.text_path(doc[0])) + ", then apply the relevant source values to the deliverables.")
+      elif missing:
+        parts.append("Your last answer ran no tool. Next action: create the required file at "
+                     + self.path(missing[0]) + " with write_file or bash, then open and check it.")
+      elif open_ids:
+        parts.append("Your last answer ran no tool. Next action: read " + LEDGER_PATH
+                     + " and open the deliverable for " + open_ids[0] + "; record what the current bytes actually establish.")
     await self.session.log(
         f"audit: round {round_}, {len(missing)} missing output(s), {len(faults)} fault(s), {len(claims)} claim"
-        f" problem(s), {len(notes)} note(s), unread {unread_count}")
-    self.audit_open = self.output_lines(missing) + [f for f in faults if HARD_FAULT.search(f)]
+        f" problem(s), {len(notes)} note(s), unread {unread_count}, {len(open_ids)} unverified requirement(s), {len(unknown)} unknown check(s)")
     return "\n\n".join(parts)
 
   async def open_gaps(self, exclude: list[str] = ()) -> list[str]:
     """The serious deficits the checks find at the end, for an honest final status."""
     missing = [p for p in (await self.missing_outputs() if OUTPUT_CHECK else []) if p not in exclude]
-    faults = [f for f in await self.code_faults() if HARD_FAULT.search(f)]
+    faults = await self.code_faults()
     gaps = self.output_lines(missing) + faults
+    gaps += getattr(self, "unchecked", [])
+    if getattr(self, "output_check_unknown", ""):
+      gaps.append("UNKNOWN: " + self.output_check_unknown)
+    if getattr(self, "code_check_unknown", ""):
+      gaps.append("UNKNOWN: " + self.code_check_unknown)
+    gaps = list(dict.fromkeys(gaps))
     return [g if len(g) <= 220 else g[:217] + "..." for g in gaps[:6]]
 
   async def settle_final_claims(self, text: str) -> str:
     """Leaves truthful file status even when bounded repair nudges are exhausted."""
+    unchecked_before = list(getattr(self, "unchecked", []))
     await self.final_claim_note(text)
     missing = getattr(self, "final_claim_missing", [])
     if missing:
@@ -367,10 +410,27 @@ print(json.dumps([p for p in paths if not exists(p)]))
         lines = [line for line in lines if line not in claimed]
       text = "\n".join(lines).strip()
       text += ("\n\n" if text else "") + "Incomplete deliverables. These output files do not exist: " + ", ".join(missing) + "."
-    if AUDIT and getattr(self, "audit_rounds", 0):
+    if AUDIT:
       gaps = await self.open_gaps(exclude=missing)
+      if not getattr(self, "audit_rounds", 0):
+        # A run that never reached its completion audit must retain already
+        # observed scope gaps; a closing existence pass is not their review.
+        self.unchecked = list(dict.fromkeys(self.unchecked + unchecked_before))
       if gaps:
         text += ("\n\n" if text else "") + "Open issues the automatic checks still find: " + "; ".join(gaps) + "."
+      requirements = self.open_requirements()
+      unread = self.intake.unread() if self.intake else []
+      if requirements or unread:
+        details = []
+        if requirements:
+          details.append(f"{len(requirements)} requirements lack verified evidence ({', '.join(requirements[:12])})")
+        if unread:
+          details.append(f"{len(unread)} key project sources remain unread ({', '.join(d['path'] for d in unread[:5])})")
+        text += ("\n\n" if text else "") + "Completion remains unverified: " + "; ".join(details) + "."
+      if getattr(self, "audit_stop_reason", ""):
+        text += ("\n\n" if text else "") + "The completion audit stopped with unresolved work because " + self.audit_stop_reason + "."
+    if getattr(self, "reviews", 0) and getattr(self, "verdict", {}).get("state") == "UNKNOWN":
+      text += ("\n\n" if text else "") + "The independent review did not establish that the deliverables are correct."
     if getattr(self, "final_claim_unknown", False) or getattr(self, "output_check_unknown", ""):
       text += ("\n\n" if text else "") + "Output file existence could not be verified."
     if getattr(self, "code_check_unknown", ""):
@@ -400,6 +460,10 @@ print(json.dumps([p for p in paths if not exists(p)]))
 
     Returns the message to send the model, or "" when every check is clean.
     """
+    if AUDIT:
+      note = await self.audit_note(self.session.final_message)
+      if note:
+        return note
     problems = []
     missing = await self.missing_outputs() if OUTPUT_CHECK else []
     if missing:

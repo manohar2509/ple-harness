@@ -119,18 +119,27 @@ are not counted as faults (`FAULTS_CONTENT_ONLY`).
 ### Independent check
 After the first final answer a second agent with a fresh context checks the
 deliverables against the task and its sources. It has no write tools for the task's applications (with `REVIEW_MCP` it gets their read-only tools),
-writes only under `/tmp` (`REVIEW_BASH_GUARD` refuses its shell writes elsewhere), and any change it makes to workspace files is undone.
+is instructed to write only under `/tmp`, and has a heuristic shell-write guard.
+Complete file snapshots and verified restores protect workspace files; these do
+not reverse external application changes.
 A PASS needs a successful inspection and applies only to the reviewed artifact
 and answer versions. Review starts only with a complete recoverable snapshot;
-restores are verified. A repair that adds serious faults can be rolled back to
-a saved incumbent. These are consistency safeguards, not a proof of compliance.
+restores are verified. A repair that adds faults without removing a baseline
+fault can be rolled back. Mixed improvements and regressions are retained for
+targeted repair, since counts alone cannot rank engineering quality. These are
+consistency safeguards, not a proof of compliance.
 If it finds problems, they go back to the worker to confirm and fix. It may use
 half of the remaining time, and is skipped when little is left. It runs one
 reasoning-effort level above the worker (`REVIEW_EFFORT`, default `auto`: low
 becomes medium, medium becomes high), is given the members each zip is to hold
 and what the last completion audit still found, and is asked for the command and
 output behind each finding. The fault score that judges a repair counts the code
-checks' faults and missing outputs, not open requirement rows.
+checks' faults and missing outputs, not open requirement rows. Inspection is
+bounded by `REVIEW_MAX_CALLS` (24; zero disables the cap). Repeated failed or
+duplicate observations trigger a different-method prompt after
+`REVIEW_STALL_CALLS` (3), then a tool-free findings report. Missing verdicts get
+one tool-free format repair, rather than a full repeated review. Incomplete
+inspection remains UNKNOWN.
 
 ### Task folder
 Many tasks say "You are working in `/filesystem/<task>`" while the evaluator starts
@@ -153,10 +162,12 @@ is still wrong and sends it in one message:
 - files the answer claims that do not exist;
 - notes worth a look, each sent once (rows that repeat one another, items a source
   table lists that a "one row per X" table lacks);
-- in the first two rounds, key project documents not yet read (a short one whole);
+- key project documents not yet read (source excerpts only in the first two rounds);
+- unchecked requirement rows and failed or incomplete automatic checks;
 - in the first round, the task's own asks.
 
-With nothing found the answer stands. There are at most `AUDIT_ROUNDS` (3) rounds,
+With no unresolved deficits the answer stands. Open task requirements cannot
+be dismissed by replacing their identity or marking them n/a. There are at most `AUDIT_ROUNDS` (3) rounds,
 and two answers in a row that run no tool end them (`AUDIT_STALL`); the final
 answer then says what is still open. A summary line that claims a missing file is
 removed only when most of the summary remains; the missing file is named. The
@@ -266,7 +277,7 @@ Each stage has an environment switch for ablations (all default to on):
 `REVIEW_BACKUP_MB` (default 500) is how much of the workspace is saved before a review so that anything the reviewer changes or deletes is put back (0: only the files the worker changed; damage to others is then logged). The put-back runs even if the reviewer fails, and a review is skipped if the files cannot be saved.
 `REPAIR_GUARD` (default on): after a reviewer's FIX and the worker's repair, the code checks and missing-output check run once more without using up a round; if they find more faults than before the review, the saved files are put back and the answer from before the review is kept.
 `SHEET_VALUES` (default on) adds a prompt rule to write computed values into spreadsheets, since a library like openpyxl stores formulas without results. The code check flags `.xlsx` formula cells with no stored value, and flags error values only in real error cells.
-`TURN_LOG` (default on) logs one line per model call (prompt tokens, cached share, cache written, output tokens, effort, finish reason, seconds) and one per tool call (seconds, ok or error). `python3 local/turn_summary.py <serve.log>` adds them up per role.
+`TURN_LOG` (default on) logs one line per model call (prompt tokens, cached share, cache written, output tokens, effort, finish reason, seconds) and one per tool call (seconds, ok or error). Visible intermediate replies are retained up to `TURN_TEXT_CHARS` (12,000; zero disables text), with full length, a digest and an explicit truncation flag. Hidden reasoning and tool argument values are excluded. Structured usage events and call IDs do not depend on `TURN_LOG`. `python3 local/turn_summary.py <serve.log>` adds costs up per role; include checker calls when comparing runs.
 `TOOL_ERROR_CLASSES` (default on) marks a failed tool call `error[permanent]` (fix the input), `error[transient]` (repeat once if it only reads) or `error[unknown outcome]` (a timeout: look at the effect before repeating), and a timed-out command says it may have partly run. The prompt rule about errors matches. `0` restores the plain `error:` text and the old rule.
 `ACTION_LOG` (default on) records changing MCP calls in task-local `/tmp/ple_work/actions.jsonl`. A repeated call that succeeded returns the earlier result; an unknown outcome requires an observation on the same server and an explicit retry. The observation must still refer to the intended object. Pre-send refusals can be corrected immediately. This does not undo application changes.
 `IMAGE_HOLD` (default 24) is how many images the conversation keeps before the old ones are replaced by a note. Replacing one rewrites an old message, which makes the prompt cache miss from that message on, so the limit is high; a small window needs a low one (the Qwen settings use 8).
@@ -321,9 +332,9 @@ The scan marks a text copy cut at 400,000 characters, `INTAKE_RICH` adds PDF com
 `RANGED_READS` (default on): `read_file` with a line range runs a small script in the task container that returns only those lines and the file's line count, so a large file is not transferred to read a few lines. A binary file, an image or a failed command falls back to the whole-file read. `0` reads the whole file and cuts it here.
 `CHECK_MAX_FILES` (400), `CHECK_MAX_MB` (200) and `CHECK_MAX_MEMBERS` (1000), set in `checks.py` or the environment: how many files one run of the code checks looks at, the largest file it opens, and how many members of a zip it inspects. Whatever is past them is reported UNKNOWN (see `UNCHECKED_UNKNOWN`). The old limits were 100, 50 MB and 200.
 `NESTED_VALIDATE` (default on): the argument check of `MCP_VALIDATE` also goes into nested objects and the items of arrays (required fields, types, enums, to a depth of 4). `0`: top level only.
-`SEVERITY_LEVELS` (default on): faults carry a weight (9 for an unusable or missing file, 3 for wrong content, 1 for the rest, patterns `SEV3` and `SEV2` in `config.py`), and a repair is undone when its faults weigh more than before or it brings a new serious one, whatever the count. `0`: by count (and any new serious fault).
+`SEVERITY_LEVELS` (default on): faults carry a weight (9 for an unusable or missing file, 3 for wrong content, 1 for the rest, patterns `SEV3` and `SEV2` in `config.py`), and a worse repair is undone only when it has not also resolved a baseline fault. Mixed improvements and regressions remain available for targeted repair. `0`: compare counts rather than weights, with the same protection for mixed improvements.
 `EVENTS` (default on): a structured event for each model call (tokens, cache read and written, effort, finish, seconds; a call whose endpoint reported no usage says so and carries no counts), each failed attempt (error, retry-after, wait, attempt number) and each tool run (name, seconds, ok, error, `exit N` or timed out, size) is written as a line of JSON to `/tmp/ple_work/events.jsonl` in the task container. It stays in that task's container only. `0`: off.
-`BINARY_EXT` (default on): a PDF, Office file or archive is never shown by `read_file` as raw text, even when its first 8 KB has no NUL byte; the text copy is pointed to instead. `NULL_STRICT` (default on): a null is refused for a task-tool argument whose schema does not allow null. `EMPTY_FALLBACK` (default on): a run that ends with no answer text sends a closing message, built by code, that lists the files the task named and that exist (and those not found). `0` for each restores the old behaviour. A cache mark is no longer put beside the content of a message that has no text; read-only tool names now exclude more write words (lock, commit, push, deploy, ...); `read_file` ranges are capped to fit the evaluator's output limit; paths are trimmed and normalized; `TBA` and 'to be determined' count as placeholders.
+`BINARY_EXT` (default on): a PDF, Office file or archive is never shown by `read_file` as raw text, even when its first 8 KB has no NUL byte; a text extraction is returned when both source and extraction hashes match the workspace scan, including duplicate aliases. Otherwise the result gives format guidance and a text-copy path when available. `NULL_STRICT` (default on): a null is refused for a task-tool argument whose schema does not allow null. `EMPTY_FALLBACK` (default on): a run that ends with no answer text sends a closing message, built by code, that lists the files the task named and that exist (and those not found). `0` for each restores the old behaviour. A cache mark is no longer put beside the content of a message that has no text; read-only tool names now exclude more write words (lock, commit, push, deploy, ...); `read_file` ranges are capped to fit the evaluator's output limit; paths are trimmed and normalized; `TBA` and 'to be determined' count as placeholders.
 `ARGS_REPAIR` (default on): only stray closing brackets after an otherwise complete valid JSON object can be repaired. Duplicate keys, nonfinite numbers, invalid Unicode and internal structural errors are refused. The model sees parse details in its tool result; retained logs contain only rejection metadata, not raw arguments. `0`: reject every invalid call.
 `INSTRUCTION_ROUNDS` (default 1): after a final answer and the code checks, before the review, a task that asks for at least `INSTRUCTION_MIN_ASKS` (3) things gets its own asking sentences back as a numbered list. The worker must open the deliverable, find where each ask is stated, and fix what is missing. Skipped with under `INSTRUCTION_MIN_SEC` (600) left. `0` turns it off. Found on a real run: the model stopped after 3 minutes of a 6-hour budget with rubric items about wording the task asked for left out.
 `KEY_DOCS` (default 12, was 8) and `UNREAD_ROUNDS` (default 6, was 3): the unread-documents gate tracks more ranked documents and sends the model back more times. `INTAKE_IMAGES` (default on): the code itself shows up to three such images (the model, told to look, did not on a real run); when the task speaks of a drawing, figure, photo, sheet, plan, diagram or the like, the image files in the workspace (none under `output/`) count as key documents and the model is sent back until it has looked at each with `view_image`. Found on a real run: the model never opened the assembly drawing the task named, the QA checklist it needed, or the test report, and the gate gave up after 3 rounds with 3 ranked documents unread.
@@ -336,7 +347,31 @@ For Claude models the cache mark goes on the last text part of the system prompt
 
 Each is on by default; `0` restores the earlier behaviour.
 `TASK_ROOT`: the task folder (see Task folder). `READ_GUARD`, `READ_GUARD_ROUNDS` (2): a command or file write that creates deliverables while no project document has been read is sent back with the list to read first (found in run 15). `START_ROUNDS` (3): an answer before any tool ran is sent back. `AUDIT`, `AUDIT_ROUNDS` (3), `AUDIT_STALL` (2), `AUDIT_UNREAD_ROUNDS` (2): the completion audit (see Finishing). `CONTENT_CHECKS`: the content checks (see Deliverable checks). `REFERENCE_DOCS`, `RANK_NORM`, `INVENTORY_FULL`: the scan's reference documents, length-aware ranking and full inventory (see Workspace scan). `LEDGER_SEED`: the requirement list starts with the task's asks. `FAULTS_CONTENT_ONLY`: open requirement rows are not faults. `REVIEW_EFFORT` (`auto`; a level name sets it, `same` keeps the worker's). `ARGS_LENIENT`: tool-call arguments with a raw newline or tab inside a string are read (`json.loads(strict=False)`), and a rejected call's log line gives the parse error. An unknown tool's error lists the tools. When the endpoint has no vision, the final answer names the source images that were not viewed.
-The system prompt now says: plan the deliverables, read the project documents and search the reference ones, compute every number with code from the sources, never invent a value or a row, and write `UNRESOLVED(<what is missing>)` until a value is derived; an early package may hold those markers, never invented values; before the end every marker is replaced by a derived value or a stated assumption. The lines that said to limit discovery and not to reread the instructions are gone.
+The system prompt now says: plan the deliverables, read the project documents and search the reference ones, compute every number with code from the sources, never invent a value or a row, and write `UNRESOLVED(<what is missing>)` until a value is derived; an early package may hold those markers, never invented values; before the end every marker is replaced by a derived value or a task-permitted stated assumption; unresolved source gaps are disclosed. The lines that said to limit discovery and not to reread the instructions are gone.
+
+### Follow-up review of run 16 (2026-12-17)
+
+Checks and intake reserve stdout for their machine-readable report; PDF-library
+notices go to stderr. A failed or incomplete check remains UNKNOWN through the
+completion audit and final status. Source deficits do not expire when excerpt
+injection ends, and seeded task identities cannot be replaced to close the list.
+
+Deliverable checks enforce the public capture limits (95 MiB per file, 256 MiB
+per task), stream ZIP metadata and bound member expansion, validate CRCs, and
+detect recursive archive members or an Office package masquerading as a ZIP.
+Explicit workbook sheet/header and per-entity row requirements come from task
+instructions. Formatting language and conditional logs do not impose a minimum
+record count. Safe ZIP construction is explained in the worker prompt; the
+harness does not silently rewrite the worker's archive or solve its calculations.
+
+Oversized evidence and snapshots are rejected before expensive hashing or tar
+creation. Source-instruction evidence is written once per check batch. Task-folder
+`cd` failure stops the command. Deadline summaries retain an unconfirmed-completion
+receipt, and provider streams close on success, failure and cancellation.
+
+The historical review and reproducible inventory are in
+`../review-evidence-2026-12-17/`. No development grader, expected answer or prior
+candidate is consulted by the runtime harness. Score changes remain unmeasured.
 
 ### Empty turns, early finish and long documents (found on runs of other dev tasks)
 

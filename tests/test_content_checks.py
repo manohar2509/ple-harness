@@ -78,6 +78,10 @@ check("zip list: a name in the sentence itself", spec and spec[0]["members"] == 
 MILESTONE = "Write a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it."
 check("a milestone sentence is not a zip list", checks.archive_specs(MILESTONE) == [])
 check("no zip, no list", checks.archive_specs("Write `output/report.md` with the results.") == [])
+check("zip limit is separate from inspection and member count", checks.archive_specs(LV)[0].get("max_bytes") == 25_000_000
+      and checks.archive_specs(LV)[0].get("max_files") == 200)
+check("zip with an explicit size limit needs no fixed member list", checks.archive_specs(
+    "Write `output/submission.zip` (at most 1 MB and 2 files) containing the results.")[0].get("max_files") == 2)
 
 # the 29 dev instructions, where present: every package task parses
 tasks = glob.glob(os.path.join(HARNESS, "..", "ple", "runs", "base29-gptoss", "tasks", "*", "instruction.md"))
@@ -115,6 +119,23 @@ def write_zip(path, members):
     with zipfile.ZipFile(path, "w") as z:
         for name, data in members.items():
             z.writestr(name, data)
+
+def workbook(sheets):
+    """Small real OOXML fixture, independent of optional openpyxl."""
+    import html
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("xl/workbook.xml", '<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                   + "".join(f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>' for i, name in enumerate(sheets, 1))
+                   + "</sheets></workbook>")
+        z.writestr("xl/_rels/workbook.xml.rels", "<Relationships>" + "".join(
+            f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1)) + "</Relationships>")
+        for i, rows in enumerate(sheets.values(), 1):
+            z.writestr(f"xl/worksheets/sheet{i}.xml", "<worksheet><sheetData>" + "".join(
+                '<row>' + "".join(f'<c t="inlineStr"><is><t>{html.escape(str(value))}</t></is></c>' for value in row) + '</row>'
+                for row in rows) + "</sheetData></worksheet>")
+    return out.getvalue()
 
 def pdf_with(text):
     stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
@@ -157,6 +178,111 @@ d, task, start = workspace()
 write_zip(os.path.join(task, "output", "submission.zip"), {"schedule.csv": good_rows, "calcs.pdf": pdf_with(long_text), "basis.md": "ok " * 20})
 r = run(d, start, INSTR, task, content=False)
 check("CONTENT_CHECKS off: no member check", not any("missing from it" in x for x in r), str(r)[:200])
+
+# A repair of a package may fail after truncating the final output. It can even
+# leave a valid inner workbook ZIP at the end of gigabytes of recursive data.
+d, task, start = workspace()
+dest = os.path.join(task, "output", "submission.zip")
+with open(dest, "wb") as sparse:
+    sparse.seek(8 << 30)
+    with zipfile.ZipFile(sparse, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("xl/workbook.xml", "<workbook/>")
+r = run(d, start, DIV, task)
+check("8 GiB recursive output is a hard export fault, with bounded ZIP inspection", any(
+    "artifact export limit" in x and not x.startswith("UNKNOWN:") for x in r), str(r)[:400])
+check("an inner workbook central directory is not accepted as a submission ZIP", any("renamed to .zip" in x for x in r))
+check("oversized zip still gets its cheap required member checks", any("missing from it: specs/, design_basis.xlsx" in x for x in r))
+
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {"submission.zip": b"previous output", "basis.md": "actual basis"})
+r = run(d, start, "Write `output/submission.zip` containing `basis.md`.", task)
+check("accidental recursive member is a fault", any("own output name" in x for x in r), str(r)[:250])
+
+d, task, start = workspace()
+path = os.path.join(task, "output", "submission.zip")
+write_zip(path, {"basis.md": b"basis with corrupt payload"})
+raw = open(path, "rb").read().replace(b"basis with corrupt payload", b"basis with invalid payload")
+open(path, "wb").write(raw)
+r = run(d, start, "Write `output/submission.zip` containing `basis.md`.", task)
+check("a ZIP member with a bad CRC is a fault", any("cannot be read" in x and "CRC" in x for x in r), str(r)[:250])
+
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {"a.txt": "a", "b.txt": "b", "c.txt": "c"})
+r = run(d, start, "Write `output/submission.zip` (at most 1 MB and 2 files) containing the results.", task)
+check("an explicit task archive member limit is enforced", any("at most 2 files" in x for x in r), str(r)[:250])
+
+d, task, start = workspace()
+old_file_limit, old_task_limit = checks.ARTIFACT_MAX_FILE_BYTES, checks.ARTIFACT_MAX_TASK_BYTES
+try:
+    checks.ARTIFACT_MAX_FILE_BYTES, checks.ARTIFACT_MAX_TASK_BYTES = 100, 120
+    open(os.path.join(task, "output", "a.txt"), "w").write("a" * 80)
+    open(os.path.join(task, "output", "b.txt"), "w").write("b" * 80)
+    r = run(d, start, "Write `output/a.txt` and `output/b.txt`.", task)
+finally:
+    checks.ARTIFACT_MAX_FILE_BYTES, checks.ARTIFACT_MAX_TASK_BYTES = old_file_limit, old_task_limit
+check("total export size is a hard fault even when each file fits", any("task export limit" in x for x in r), str(r)[:250])
+
+SCHEMA = """Write `output/submission.zip` containing `design_basis.xlsx`.
+
+`design_basis.xlsx`: the workbook, with these sheets (header in row 1, one record per row):
+
+| sheet | columns |
+|---|---|
+| `Feeders` | `feeder`, `length_ft`, `sets` (one row per feeder) |
+| `Findings` | `finding_id`, `defect` |
+"""
+books = checks.workbook_specs(SCHEMA)
+check("sheet table: explicit headers, explanatory prose, and conditional Findings", books == {
+    "design_basis.xlsx": {"Feeders": {"columns": ["feeder", "length_ft", "sets"], "data": True},
+                          "Findings": {"columns": ["finding_id", "defect"], "data": False}}}, str(books))
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {"design_basis.xlsx": workbook({"Feeders": [["feeder", "length_ft"]]})})
+r = run(d, start, SCHEMA, task)
+check("required sheet headers and header-only required tables are faults", any("missing required columns: sets" in x for x in r)
+      and any("no data rows" in x for x in r) and any("required sheet Findings is missing" in x for x in r), str(r)[:400])
+write_zip(os.path.join(task, "output", "submission.zip"), {"design_basis.xlsx": workbook({
+    "Feeders": [["feeder", "length_ft", "sets"], ["F-1", 125, 2]], "Findings": [["finding_id", "defect"]]})})
+r = run(d, start, SCHEMA, task)
+check("a populated required sheet and an empty conditional findings log pass", r == [], str(r)[:400])
+check("Sheet heading with fenced header is parsed", checks.workbook_specs("`book.xlsx`\nSheet `front`:\n\n```\nparameter, value, unit\n```\none row per parameter")
+      == {"book.xlsx": {"front": {"columns": ["parameter", "value", "unit"], "data": True}}})
+check("sheet bullet with a multiline code header is parsed", checks.workbook_specs("`book.xlsx`\n* `Runs`: one row per run — `id, length,\n  result`.\n")
+      == {"book.xlsx": {"Runs": {"columns": ["id", "length", "result"], "data": True}}})
+FORMAT_ONLY = """`audit.xlsx`: header in row 1, one record per row.
+
+| sheet | columns |
+|---|---|
+| `Observations` | `id`, `description` |
+"""
+check("table layout language does not impose a minimum data row count", checks.workbook_specs(FORMAT_ONLY)
+      == {"audit.xlsx": {"Observations": {"columns": ["id", "description"], "data": False}}})
+check("entity row requirement in a schema-table description requires data", checks.workbook_specs(
+    FORMAT_ONLY.replace('`id`, `description`', '`id`, `description`: one row per feeder'))
+      == {"audit.xlsx": {"Observations": {"columns": ["id", "description"], "data": True}}})
+check("conditional entity log may be empty regardless of sheet name", checks.workbook_specs(
+    FORMAT_ONLY.replace('`id`, `description`', '`id`, `description`: one row per discrepancy you find, if any'))
+      == {"audit.xlsx": {"Observations": {"columns": ["id", "description"], "data": False}}})
+
+d, task, start = workspace()
+# Reproduce an optional library that prints on import. The machine report must
+# remain valid JSON, and the actual PDF fault must survive the diagnostic.
+module = os.path.join(d, "pymupdf.py")
+open(module, "w").write("print('warning: noisy optional PDF library')\ndef open(*args, **kwargs):\n    raise ImportError('use text fallback')\n")
+os.utime(module, (time.time() - 100, time.time() - 100))
+open(os.path.join(task, "output", "short.pdf"), "wb").write(pdf_with("Only a title"))
+r = run(d, start, "Write `output/short.pdf`.", task)
+check("library stdout cannot corrupt the machine report or hide PDF faults", any("nearly empty" in x for x in r)
+      and not any("NO OUTPUT" in x for x in r), str(r)[:250])
+check("old warning-prefixed captured reports retain their faults", checks.parse(
+    b'warning: The `fitz` API is deprecated.\n["output/report.pdf: nearly empty"]\n') == ["output/report.pdf: nearly empty"])
+for payload in (b'garbled\n[]', b'[]\n["hidden fault"]', b'warning: noisy\n["truncated"'):
+    try:
+        checks.parse(payload)
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("arbitrary or ambiguous machine output remains an error " + repr(payload), rejected)
 
 d, task, start = workspace()
 open(os.path.join(task, "output", "results.csv"), "w").write("item,value\nA,TBC\nB,nan\nC,(from survey)\nD,4\n")

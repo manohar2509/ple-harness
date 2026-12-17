@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import posixpath
@@ -374,7 +375,9 @@ class Tools:
         if name not in REVIEW_TOOLS:
           return f"error: {name} is not available to the checker"
         target = posixpath.normpath(self.path(str(args.get("path", ""))))
-        if name == "write_file" and not target.startswith("/tmp/"):
+        workspace = posixpath.normpath(self.root()).rstrip("/")
+        in_workspace = target == workspace or target.startswith(workspace + "/")
+        if name == "write_file" and (not target.startswith("/tmp/") or in_workspace):
           return "error: the checker writes under /tmp only"
         if name == "bash" and REVIEW_BASH_GUARD:
           command = str(args.get("command", ""))
@@ -632,8 +635,9 @@ class Tools:
       cap = min(cap, max(1, int(left - self.finish_margin)))
     if self.root() != self.session.workdir:
       # the evaluator starts every command in its own folder; the task's
-      # relative paths (output/...) belong to the task folder
-      command = f"cd -- {shlex.quote(self.root())} 2>/dev/null\n{command}"
+      # relative paths (output/...) belong to the task folder. Never continue
+      # in the evaluator root if that folder was removed or became unreadable.
+      command = f"cd -- {shlex.quote(self.root())} || exit 1\n{command}"
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
@@ -666,11 +670,48 @@ class Tools:
       return ""
     full = self.path(path)
     rel = posixpath.relpath(full, self.intake.root or self.session.workdir)
-    have = {d["path"] for d in self.intake.docs}
+    have = {name: d["path"] for d in self.intake.docs for name in [d["path"]] + d.get("copies", [])}
     for name in (rel, rel[:-4] if rel.endswith(".txt") else None):
       if name and not name.startswith("..") and name in have:
-        return f"{TEXT_DIR}/{name}.txt"
+        return f"{TEXT_DIR}/{have[name]}.txt"
     return ""
+
+  async def extracted_read(self, path: str, source: bytes, start_line=None, end_line=None) -> str:
+    """A fresh, verified extraction for a binary source, or an empty result.
+
+    A cache notice alone is not reading a document. Returning its actual text
+    removes an unnecessary second call and prevents raw `strings`/grep workarounds.
+    Both identities must match the scan; changed source or extraction falls back
+    to format guidance rather than treating stale text as current evidence.
+    """
+    if not self.intake:
+      return ""
+    rel = posixpath.relpath(self.path(path), self.intake.root or self.session.workdir)
+    doc = next((d for d in self.intake.docs if rel == d["path"] or rel in d.get("copies", [])), None)
+    if not doc or doc.get("source_sha256") != hashlib.sha256(source).hexdigest() or not doc.get("text_sha256"):
+      return ""
+    copy = f"{TEXT_DIR}/{doc['path']}.txt"
+    try:
+      data = await self.session.read_file(copy)
+    except taskbridge.TaskError:
+      return ""
+    if hashlib.sha256(data).hexdigest() != doc["text_sha256"]:
+      return ""
+    text = data.decode("utf-8", "replace")
+    if not text.strip():
+      return ""  # scans need view_image, not an empty extraction
+    header = f"[text extracted from {path}; source and extraction match the workspace scan]"
+    if doc.get("cut"):
+      header += "\n[extraction is incomplete; inspect remaining source pages or data]"
+    if start_line or end_line:
+      lines = text.splitlines()
+      first, last = max(1, int(start_line or 1)), min(len(lines), int(end_line or len(lines)))
+      if first > len(lines):
+        return f"error: the extracted text of {path} has only {len(lines)} lines"
+      # Keep range receipts first so source coverage counts exactly the exposed
+      # lines; the provenance header follows them instead of becoming data.
+      return f"[lines {first}-{last} of {len(lines)}]\n" + "\n".join(lines[first - 1:last]) + "\n" + header
+    return header + "\n" + text
 
   async def read_range(self, path: str, start_line: Any, end_line: Any) -> str | None:
     """Reads some lines of a text file in the container, moving only those lines.
@@ -753,10 +794,18 @@ class Tools:
       return f"{path} is an image ({len(data)} bytes); look at it with view_image"
     if b"\0" in data[:8192] or (BINARY_EXT and re.search(r"\.(pdf|docx?|xlsx?|pptx?|zip|ifc?zip|dwg|png|jpe?g)$", path, re.I)):
       copy = await self.text_copy(path) if READ_HINTS else ""
+      if copy:
+        extracted = await self.extracted_read(path, data, start_line, end_line)
+        if extracted:
+          return extracted
+      ext = posixpath.splitext(path)[1].lower()
+      hint = ("look at its pages with view_image or use pdftotext -layout" if ext == ".pdf" else
+              "inspect workbook values with Python/openpyxl (data_only=True)" if ext in {".xlsx", ".xlsm", ".xls"} else
+              "extract paragraph text with Python or unzip word/document.xml" if ext in {".docx", ".doc"} else
+              "inspect it with bash (python3, unzip -l, ...)")
       return (
           f"{path} is a binary file ({len(data)} bytes); "
-          + (f"its text is at {copy}; read that" if copy else
-             "inspect it with bash (python3, unzip -l, ...)")
+          + (f"its text is at {copy}; read that (verify it against the current source if edited)" if copy else hint)
       )
     text = data.decode("utf-8", "replace")
     if READ_SLICES and (start_line or end_line):

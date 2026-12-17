@@ -16,6 +16,11 @@ import shlex
 CHECK_MAX_FILES = int(os.environ.get("CHECK_MAX_FILES", "400"))
 CHECK_MAX_MB = int(os.environ.get("CHECK_MAX_MB", "200"))
 CHECK_MAX_MEMBERS = int(os.environ.get("CHECK_MAX_MEMBERS", "1000"))
+# Public PLE artifact capture/export limits, independent of inspection bounds.
+# A file may be readable in the live container yet be dropped from the submitted
+# artifacts altogether when it exceeds these limits (ple/kit/artifacts.py).
+ARTIFACT_MAX_FILE_BYTES = int(os.environ.get("ARTIFACT_MAX_FILE_BYTES", str(95 << 20)))
+ARTIFACT_MAX_TASK_BYTES = int(os.environ.get("ARTIFACT_MAX_TASK_BYTES", str(256 << 20)))
 
 REPORT_PATH = "/tmp/ple_work/checks.json"
 NO_FILES = "no file was created or changed in the workspace"
@@ -59,18 +64,24 @@ def manifest_command(workdir: str) -> str:
 # manifest, then the files the instruction names (an empty one is a fault even if never touched)
 SCRIPT = r'''
 import csv, hashlib, html, io, json, os, re, sys, zipfile
+# Reserve stdout for the machine report. Optional libraries sometimes print
+# import-time notices (PyMuPDF's old fitz alias did so in real runs).
+REPORT_STDOUT, sys.stdout = sys.stdout, sys.stderr
 
 REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
 # what one run looks at; the rest is reported UNKNOWN (set by command())
 MAX_FILES = int(os.environ.get("CHECK_MAX_FILES", "100"))
 MAX_BYTES = int(os.environ.get("CHECK_MAX_MB", "50")) * 1_000_000
 MAX_MEMBERS = int(os.environ.get("CHECK_MAX_MEMBERS", "200"))
+EXPORT_FILE_BYTES = int(os.environ.get("ARTIFACT_MAX_FILE_BYTES", str(95 << 20)))
+EXPORT_TASK_BYTES = int(os.environ.get("ARTIFACT_MAX_TASK_BYTES", str(256 << 20)))
 root, mark, manifest_path, named = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 since = os.path.getmtime(mark)
 # the content checks (zip members, more placeholder forms, repeated rows, near-empty reports)
 CONTENT = os.environ.get("CHECK_CONTENT") == "1"
 # what each zip the task asks for is to hold, by its absolute path
 SPEC = {os.path.normpath(os.path.join(root, s["zip"])): s for s in json.loads(os.environ.get("CHECK_SPEC") or "[]")}
+WORKBOOKS = json.loads(os.environ.get("CHECK_WORKBOOKS") or "{}")
 # the task folder: paths in the report are shown relative to it, as the task writes them
 TASK_ROOT = os.environ.get("CHECK_TASK_ROOT") or root
 notes = []  # "CHECK: ..." lines: worth a look, not faults
@@ -88,8 +99,11 @@ except (OSError, ValueError):
 start_files = start["files"] if start else {}
 
 def digest(path):
+    h = hashlib.sha256()
     with open(path, "rb") as f:
-        return hashlib.sha256(f.read()).hexdigest()
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
 
 def moved_in(path):
     # an old time but not the file the task shipped with: copied or moved here
@@ -216,7 +230,10 @@ def xlsx_rows(z):
 def pdf_text(data):
     """The text of a PDF and its page count, or (None, 0) when it cannot be read here."""
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(stream=data, filetype="pdf") as doc:
             return "".join(p.get_text() for p in doc), len(doc)
     except ImportError:
@@ -397,6 +414,25 @@ def check_csv(path, text, label):
             report(path, label + f"placeholder values where a value belongs: {', '.join(cells[:6])}")
         repeated_rows(path, label, rows)
 
+def check_workbook_schema(path, name, sheets, label):
+    """Only requirements stated explicitly in the task's workbook schema."""
+    schema = WORKBOOKS.get(os.path.basename(name or path).lower())
+    if not schema:
+        return
+    norm = lambda value: re.sub(r"[\s_-]+", "", str(value).strip().lower())
+    actual = {norm(sheet): (sheet, rows) for sheet, rows in sheets.items()}
+    for sheet, rule in schema.items():
+        if norm(sheet) not in actual:
+            report(path, label + f"required sheet {sheet} is missing (the task names it)")
+            continue
+        title, rows = actual[norm(sheet)]
+        header = rows[0] if rows else []
+        missing = [col for col in rule["columns"] if norm(col) not in {norm(c) for c in header}]
+        if missing:
+            report(path, label + f"sheet {title}: row 1 is missing required columns: " + ", ".join(missing[:12]))
+        if rule.get("data") and not any(any(str(c).strip() for c in row) for row in rows[1:]):
+            report(path, label + f"sheet {title} has a header row and no data rows; the task requires records")
+
 def check_zip_layout(path, z, members):
     names = [i.filename for i in members]
     if len(set(names)) != len(names):
@@ -411,10 +447,23 @@ def check_zip_layout(path, z, members):
     links = [i.filename for i in members if (i.external_attr >> 16) & 0o170000 == 0o120000]
     if links:
         report(path, f"the zip contains symbolic links: {', '.join(links[:3])}")
+    recursive = [n for n in names if os.path.basename(n) == os.path.basename(path)]
+    if recursive:
+        report(path, "the zip contains a copy of its own output name: " + ", ".join(recursive[:3])
+               + "; build from an explicit member list that excludes the destination and temporary archive")
+    office = next((kind for kind, member in OFFICE.items() if member in names), "")
+    if "[Content_Types].xml" in names and office:
+        report(path, f"this is a {office} package renamed to .zip, not a deliverable archive;"
+               " put the workbook/document itself inside the submission zip")
 
 def check_zip_spec(path, entries, spec):
     """The members the task lists for this zip: missing, at a different place inside it, or extra."""
     files = [n for n in entries if not n.endswith("/")]
+    if spec.get("max_files") is not None and len(files) > spec["max_files"]:
+        report(path, f"the task permits at most {spec['max_files']} files in this zip; it holds {len(files)}")
+    if spec.get("max_bytes") is not None and os.path.getsize(path) > spec["max_bytes"]:
+        report(path, f"the task permits at most {spec['max_bytes']:,} bytes for this zip;"
+               f" it is {os.path.getsize(path):,} bytes")
     low = {n.lower(): n for n in files}
     missing, nested = [], []
     for member in spec["members"]:
@@ -579,6 +628,14 @@ def check(path, data, name=""):
         except (zipfile.BadZipFile, KeyError):
             report(path, label + f"not a real {ext} file")
             return
+        contents = z.infolist()
+        if len(contents) > MAX_MEMBERS or any(i.file_size > MAX_BYTES for i in contents) or sum(i.file_size for i in contents) > MAX_BYTES * 2:
+            unknown.append(f"UNKNOWN: {rel(path)}: {label}{ext} package exceeds bounded member inspection limits")
+            return
+        bad_crc = z.testzip()
+        if bad_crc:
+            report(path, label + f"{ext} package has a bad CRC in {bad_crc}")
+            return
         xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist()
                       if re.match(r"(word/(document|header\d*|footer\d*)|xl/(sharedStrings|worksheets/[^/]+)|ppt/slides/[^/]+)\.xml$", n))
         if ext == ".xlsx":
@@ -597,7 +654,9 @@ def check(path, data, name=""):
                        " the file without calculating sees them empty; write the computed values unless the"
                        " task needs live formulas")
             if CONTENT:
-                for sheet, rows in xlsx_rows(z).items():
+                sheets = xlsx_rows(z)
+                check_workbook_schema(path, name, sheets, label)
+                for sheet, rows in sheets.items():
                     repeated_rows(path, label, rows, f"sheet {sheet}: ")
                     if ENTITIES:
                         TABLES.append((path, label, f"sheet {sheet}: ", rows[:5000]))
@@ -651,7 +710,7 @@ for wanted in named:
         was = start_files.get(os.path.relpath(path, root))
         if os.path.getsize(path) == 0:
             report(path, "the file is empty; the task names it as a deliverable")
-        elif was and was[1] == digest(path):
+        elif was and os.path.getsize(path) == was[0] and was[1] == digest(path):
             report(path, "is identical to the starter file the task shipped with; the task names it as a"
                    " deliverable, so write the real content (or leave it if it truly needs no change)")
 
@@ -661,19 +720,33 @@ for path in changed:
 named_first = lambda p: (0 if any(p.endswith("/" + n) or os.path.basename(p) == os.path.basename(n) for n in named) else 1, p)
 ordered = sorted(changed + [p for p in untouched if os.path.getsize(p)], key=named_first)
 unknown = []
+# Capture excludes oversized changed files even if the grader's live-container
+# hook can still see them. Report this as a fault before any bounded read.
+exportable = list(dict.fromkeys(ordered))
+for path in exportable:
+    size = os.path.getsize(path)
+    if size > EXPORT_FILE_BYTES:
+        report(path, f"{size:,} bytes exceeds the artifact export limit of {EXPORT_FILE_BYTES:,} bytes;"
+               " it will be omitted from submitted files. Rebuild the package without self-inclusion or unnecessary data")
+total_export = sum(os.path.getsize(path) for path in exportable if os.path.getsize(path) <= EXPORT_FILE_BYTES)
+if total_export > EXPORT_TASK_BYTES:
+    problems.append(f"changed artifacts total {total_export:,} bytes, above the task export limit of"
+                    f" {EXPORT_TASK_BYTES:,} bytes; remove scratch files from the workspace and retain only deliverables")
 if len(ordered) > MAX_FILES:
     unknown.append("UNKNOWN: %d files were not inspected (only the first %d are): %s" % (len(ordered) - MAX_FILES, MAX_FILES, ", ".join(rel(p) for p in ordered[MAX_FILES:MAX_FILES + 4])))
 for path in ordered[:MAX_FILES]:
-    if os.path.getsize(path) > MAX_BYTES:
-        unknown.append("UNKNOWN: %s is over %d MB and was not inspected" % (rel(path), MAX_BYTES // 1_000_000))
-        continue
-    with open(path, "rb") as f:
-        data = f.read()
     if not path.lower().endswith(".zip"):
+        if os.path.getsize(path) > MAX_BYTES:
+            unknown.append("UNKNOWN: %s is over %d MB and was not inspected" % (rel(path), MAX_BYTES // 1_000_000))
+            continue
+        with open(path, "rb") as f:
+            data = f.read()
         check_safely(path, data)
         continue
     try:
-        z = zipfile.ZipFile(io.BytesIO(data))
+        # Seek to the central directory instead of reading a multi-gigabyte
+        # partial/self-including zip into memory. Member reads stay bounded.
+        z = zipfile.ZipFile(path)
         everyone = [i for i in z.infolist() if not i.is_dir()]
         members = everyone[:MAX_MEMBERS]
         if len(everyone) > MAX_MEMBERS:
@@ -699,7 +772,7 @@ for path in ordered[:MAX_FILES]:
             if len(loose) > 1:
                 unknown.append("UNKNOWN: %s member %s has multiple same-named loose files; freshness comparison is ambiguous" % (rel(path), info.filename))
                 loose = []
-            if loose and all(open(p, "rb").read() != inside for p in loose):
+            if loose and all(os.path.getsize(p) != len(inside) or digest(p) != hashlib.sha256(inside).hexdigest() for p in loose):
                 report(path, f"its copy of {base} differs from the current file; rebuild the zip")
             elif not loose:
                 check_safely(path, inside, info.filename)
@@ -715,6 +788,7 @@ for path in ordered[:MAX_FILES]:
                 check_zip_nesting(path, [i.filename for i in everyone])
         if not members:
             report(path, "the zip is empty")
+        z.close()
     except Exception as exc:
         report(path, f"not a readable zip: {exc}")
 
@@ -803,7 +877,7 @@ if not changed:
 if len(problems) > 40:
     unknown.insert(0, "UNKNOWN: %d additional faults were omitted from the bounded report" % (len(problems) - 40))
 metadata = ["ABSENCE_REVIEW: negative source-evidence claims occur in " + ", ".join(sorted(set(absence_claims))[:10])] if absence_claims else []
-print(json.dumps(problems[:40] + unknown[:10] + notes[:12] + metadata))
+print(json.dumps(problems[:40] + unknown[:10] + notes[:12] + metadata), file=REPORT_STDOUT)
 '''
 
 
@@ -841,6 +915,69 @@ def entity_nouns(instruction: str) -> list[str]:
 def named_files(instruction: str) -> list[str]:
   """Returns the files under an output folder that the instruction names."""
   return sorted(set(NAMED.findall(instruction)))[:30]
+
+
+def workbook_specs(instruction: str) -> dict[str, dict]:
+  """Explicit workbook sheet/header contracts in the instruction, not inferred engineering rules.
+
+  Recognises a ``sheet | columns`` table, ``Sheet `name`:`` plus a fenced
+  comma-separated header, and sheet bullets with a comma-separated code span.
+  Ambiguous prose or a name with no stated header is left for the worker.
+  """
+  books = list(re.finditer(r"`([^`\n]+\.xlsx)`", instruction, re.I))
+  out: dict[str, dict] = {}
+
+  def book_before(pos: int) -> str:
+    prior = [m for m in books if m.start() < pos]
+    return posixpath.basename(prior[-1].group(1)).lower() if prior else ""
+
+  def columns(text: str) -> list[str]:
+    quoted = re.findall(r"`([^`\n]+)`", text)
+    if len(quoted) >= 2 and all(re.fullmatch(r"[\w -]+", v) for v in quoted):
+      return quoted
+    values = [v.strip().strip("`*").strip() for v in re.split(r",|\s+·\s+", text)]
+    return values if len(values) >= 2 and all(re.fullmatch(r"[\w -]+", v) for v in values) else []
+
+  def add(pos: int, sheet: str, header: str, prose: str):
+    book, cols = book_before(pos), columns(header)
+    if not book or not cols:
+      return
+    # A layout rule ('one record per row') supplies no minimum row count.
+    # Conditional logs may also be legitimately empty, regardless of the
+    # sheet's name. Require data only for an explicit unconditional entity rule.
+    data = False
+    row_rule = re.compile(r"\bone\s+(?:row|record|line)\s+(?:per|for each)\s+(?:(?:the|each|every)\s+)?([A-Za-z]+)", re.I)
+    for rule in row_rule.finditer(prose):
+      entity = rule.group(1).lower().rstrip("s")
+      tail = re.split(r"[.;\n]", prose[rule.end():], maxsplit=1)[0]
+      conditional = re.search(r"\bif\b|\b(?:where|when|as) applicable\b|\byou (?:find|identify|observe)\b|\b(?:found|identified|observed)\b", tail, re.I)
+      if entity not in {"row", "record", "line", "entry", "cell", "header"} and not conditional:
+        data = True
+        break
+    out.setdefault(book, {})[sheet.strip().strip("`*")] = {"columns": cols, "data": data}
+
+  table = re.compile(r"^\s*\|\s*sheet\s*\|\s*columns\s*\|[^\n]*\n[^\n]*\n(?P<rows>(?:[ \t]*\|[^\n]+\n?)+)", re.I | re.M)
+  for match in table.finditer(instruction):
+    intro = instruction[max(0, match.start() - 450):match.start()]
+    for line in match.group("rows").splitlines():
+      cells = [c.strip() for c in line.strip().strip("|").split("|")]
+      if len(cells) == 2:
+        add(match.start(), cells[0], cells[1], intro + "\n" + cells[1])
+  sheet = re.compile(r"\bSheet\s+`([^`\n]+)`\s*:\s*\n\s*```[^\n]*\n([^`]+)```", re.I)
+  for match in sheet.finditer(instruction):
+    tail = instruction[match.end():match.end() + 220]
+    add(match.start(), match.group(1), match.group(2), tail)
+  bullet = re.compile(r"^[ \t]*[-*+]\s+`([^`\n]+)`\s*:\s*([^\n]*(?:\n(?!\s*(?:[-*+]\s|\*\*\d|#{1,6}\s))[^\n]*)*)", re.M)
+  for match in bullet.finditer(instruction):
+    for span in re.findall(r"`([^`]+)`", match.group(2)):
+      if columns(span):
+        add(match.start(), match.group(1), span, match.group(2))
+        break
+  # A single named sheet followed by 'columns `a, b`'.
+  single = re.compile(r"\bsheet\s+`([^`\n]+)`\s*,\s*columns\s+`([^`]+)`", re.I)
+  for match in single.finditer(instruction):
+    add(match.start(), match.group(1), match.group(2), instruction[match.end():match.end() + 160])
+  return out
 
 
 # --- what a zip the task asks for is to hold, read from the instruction's own words
@@ -923,6 +1060,13 @@ def archive_specs(instruction: str) -> list[dict]:
     if not (ZIP_HOLDS.search(after[:160]) or ZIP_THEM.search(before)):
       continue
     window = before + " " + after
+    limits = re.search(r"\(\s*(?:at most|up to|maximum(?: of)?)\s+(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|KB|MB|GB)\s*(?:and|,)?\s*(?:(\d+)\s+files)?\s*\)", after[:300], re.I)
+    max_bytes = max_files = None
+    if limits:
+      unit = limits.group(2).lower()
+      scale = (1024 if "i" in unit else 1000) ** ({"k": 1, "m": 2, "g": 3}[unit[0]])
+      max_bytes = int(float(limits.group(1)) * scale)
+      max_files = int(limits.group(3)) if limits.group(3) else None
     counts = [(NUMBER_WORDS.get(c.group(2).lower()) if not c.group(2).isdigit() else int(c.group(2)), bool(c.group(1)))
               for c in COUNT.finditer(after)]
     counts = [c for c in counts if c[0] and c[0] <= 40]
@@ -960,13 +1104,15 @@ def archive_specs(instruction: str) -> list[dict]:
       members = [n for n in (_member(x) for x in re.findall(r"`([^`\n]+)`", sentence)) if n]
       first_gap = 0 if members else None
     members = list(dict.fromkeys(members))
-    if not members and not AT_ROOT.search(window):
+    if not members and not AT_ROOT.search(window) and not limits:
       continue
     sure = bool(members) and ((count is not None and count == len(members))
                               or (count is None and first_gap is not None and first_gap < 800))
     specs[zip_path] = {"zip": zip_path, "members": members, "count": count, "exact": exact and sure,
                        "root": bool(AT_ROOT.search(window)), "per_item": bool(PER_ITEM.search(after[:200])),
                        "sure": sure}
+    if max_bytes is not None:
+      specs[zip_path].update(max_bytes=max_bytes, max_files=max_files)
   return list(specs.values())
 
 
@@ -995,20 +1141,32 @@ def command(
   )
   env = ("" if audit else "REGISTER_AUDIT=0 ") + (
       f"CHECK_MAX_FILES={CHECK_MAX_FILES} CHECK_MAX_MB={CHECK_MAX_MB} CHECK_MAX_MEMBERS={CHECK_MAX_MEMBERS} "
+      f"ARTIFACT_MAX_FILE_BYTES={ARTIFACT_MAX_FILE_BYTES} ARTIFACT_MAX_TASK_BYTES={ARTIFACT_MAX_TASK_BYTES} "
   )
   if task_root:
     env += f"CHECK_TASK_ROOT={shlex.quote(task_root)} "
   if content:
     specs = [{**spec, "zip": resolved(spec["zip"])} for spec in archive_specs(instruction)]
     nouns = entity_nouns(instruction)
+    books = workbook_specs(instruction)
     env += ("CHECK_CONTENT=1 " + (f"CHECK_SPEC={shlex.quote(json.dumps(specs))} " if specs else "")
+            + (f"CHECK_WORKBOOKS={shlex.quote(json.dumps(books))} " if books else "")
             + (f"CHECK_ENTITIES={shlex.quote(json.dumps(nouns))} " if nouns else ""))
   return f"{env}python3 - {args} > {REPORT_PATH} <<'PLE_CHECKS'\n{SCRIPT}\nPLE_CHECKS"
 
 
 def parse(data: bytes) -> list[str]:
   """Returns the problems in the report the script wrote."""
-  report = json.loads(data.decode("utf-8", "replace"))
+  text = data.decode("utf-8", "replace").strip()
+  try:
+    report = json.loads(text)
+  except json.JSONDecodeError:
+    # Read old captured reports whose optional PDF library printed a notice
+    # ahead of valid JSON. Never discard arbitrary text or an earlier report.
+    lines = text.splitlines()
+    while lines and re.match(r"^(?:warning|deprecationwarning|userwarning):\s", lines[0], re.I):
+      lines.pop(0)
+    report = json.loads("\n".join(lines))
   if not isinstance(report, list) or not all(isinstance(p, str) for p in report):
     raise ValueError("invalid code check report: expected a list of messages")
   return report

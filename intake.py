@@ -24,6 +24,8 @@ INDEX_PATH = "/tmp/ple_work/intake.json"
 SCRIPT = r'''
 import email, hashlib, html, json, math, os, re, subprocess, sys, zipfile
 from email import policy
+# Keep library notices out of the JSON index redirected by command().
+INDEX_STDOUT, sys.stdout = sys.stdout, sys.stderr
 
 root, out, terms = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 RICH = len(sys.argv) > 4 and sys.argv[4] == "1"
@@ -57,7 +59,10 @@ def notes(page):
 
 def pdf(path):
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(path) as doc:
             return "\n".join(f"[page {i + 1}]\n{p.get_text()}{notes(p)}" for i, p in enumerate(doc))
     except ImportError:
@@ -286,7 +291,7 @@ for d in docs:
                 size += len(d["lines"][j][:300])
     d["passage"] = "\n".join("  " + d["lines"][j][:300] for j in sorted(keep))
     del d["lines"]
-print(json.dumps({"docs": docs, "other": other[:100], "scanned": scanned[:50]}))
+print(json.dumps({"docs": docs, "other": other[:100], "scanned": scanned[:50]}), file=INDEX_STDOUT)
 '''
 
 _STOP = set(

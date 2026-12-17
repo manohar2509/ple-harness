@@ -20,6 +20,7 @@ import json
 import re
 import shlex
 import taskbridge
+import checks
 from typing import Any
 from config import SOURCE_TYPED, LEDGER_EVIDENCE, LEDGER_FIELDS, LEDGER_NOTE_CHARS, LEDGER_PATH, SOURCE_AUTHORITY, SOURCE_CHECK, SOURCE_PAGES
 from intake import TEXT_DIR
@@ -60,7 +61,7 @@ LEDGER_TOOL = tool(
                 },
                 "status": {
                     "type": "string",
-                    "description": "open, met (requires evidence from the current deliverable) or n/a (explain why in evidence). Source text matching alone does not prove met.",
+                    "description": "open, met (requires evidence from the current deliverable) or n/a (explain why in evidence). For seeded T task asks, verify the requested disposition and mark met with evidence; n/a leaves that task ask open. Source text matching alone does not prove met.",
                 },
             },
         },
@@ -163,6 +164,7 @@ class Ledger:
     if not isinstance(items, list):
       raise ValueError("items must be a list")
     ids, changed, bind_ids, rejected = [], [], [], 0
+    identity_rejected = []
     for item in items:
       if not isinstance(item, dict):
         rejected += 1
@@ -185,6 +187,14 @@ class Ledger:
         ]
         key = same[0] if same else f"R{len(self.ledger) + 1:03d}"
       entry = self.ledger.setdefault(key, {"status": "open"})
+      if key.startswith("T") and entry.get("kind") == "task":
+        # Task asks are seeded from the actual instruction. A status update
+        # must not replace the ask with an easier requirement or a different
+        # source and then declare that replacement satisfied.
+        for field in ("source", "requirement", "kind"):
+          if field in fields and fields[field] != entry.get(field):
+            identity_rejected.append(key)
+            fields.pop(field)
       if {"source", "clause", "requirement", "value"} & fields.keys():
         entry.pop("source_check", None)
       entry.update(fields)
@@ -204,6 +214,8 @@ class Ledger:
     said = f"recorded {', '.join(ids[:40])}; {len(self.ledger)} in the list"
     if rejected:
       said += f"; {rejected} entries without a requirement were skipped"
+    if identity_rejected:
+      said += "; task requirement identities preserved for " + ", ".join(dict.fromkeys(identity_rejected))
     return said + source_note
 
   async def refresh_requirement_evidence(self, bind: list[str] | None = None) -> list[str]:
@@ -240,9 +252,15 @@ class Ledger:
     script = r'''
 import hashlib,json,os,sys
 digests={}
+unknown=set()
+cap=int(sys.argv[2])
 def digest(p):
     if p in digests:return digests[p]
     if not os.path.isfile(p) or os.path.islink(p):
+        digests[p]=None
+        return None
+    if os.path.getsize(p)>cap:
+        unknown.add(p)
         digests[p]=None
         return None
     h=hashlib.sha256()
@@ -253,16 +271,18 @@ def digest(p):
 out=[]
 for row in json.load(open(sys.argv[1])):
     files={p:digest(target) for p,target in row['paths'].items()}
-    missing=any(v is None for v in files.values())
+    missing=any(v is None and target not in unknown for p,target in row['paths'].items() for v in [files[p]])
     stale=bool(row['before']) and row['before']!=files and not row['bind']
     source_changed=bool(row['source_sha256']) and digest(row['source'])!=row['source_sha256']
-    out.append({'id':row['id'],'files':files,'missing':missing,'stale':stale,'source_changed':source_changed})
+    out.append({'id':row['id'],'files':files,'missing':missing,'stale':stale,'source_changed':source_changed,
+                'unknown':any(p in unknown for p in row['paths'].values()) or row['source'] in unknown})
 print(json.dumps(out))
 '''
     try:
       evidence_path = "/tmp/ple_work/evidence_check.json"
       await self.session.write_file(evidence_path, json.dumps(records))
-      result = await self.session.exec("python3 -c " + shlex.quote(script) + " " + evidence_path, 120)
+      cap = getattr(checks, "ARTIFACT_MAX_FILE_BYTES", 95 << 20)
+      result = await self.session.exec("python3 -c " + shlex.quote(script) + " " + evidence_path + " " + str(cap), self.gate_timeout(120))
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         raise ValueError("evidence identity check did not complete")
       observed = json.loads(result.get("output", "").strip())
@@ -275,7 +295,11 @@ print(json.dumps(out))
     invalid = []
     for row in observed:
       entry = self.ledger[row["id"]]
-      if row["missing"] or row["stale"] or row["source_changed"]:
+      if row.get("unknown"):
+        entry["evidence_check"] = "unknown"
+        entry["status"] = "open"
+        invalid.append(row["id"])
+      elif row["missing"] or row["stale"] or row["source_changed"]:
         entry["evidence_check"] = "stale" if row["stale"] or row["source_changed"] else "missing"
         entry["status"] = "open"
         invalid.append(row["id"])
@@ -292,6 +316,7 @@ print(json.dumps(out))
     """Returns what of these entries their source files do not show."""
     items = []
     instruction_path = "/tmp/ple_work/task_instruction.txt"
+    instruction_written = False
     for key in ids:
       entry = self.ledger[key]
       source = entry.get("source", "")
@@ -299,7 +324,9 @@ print(json.dumps(out))
         entry["source_check"] = "unknown"
         continue
       if source.strip().casefold() in {"task", "task instruction", "task instructions", "instruction", "instructions"}:
-        await self.session.write_file(instruction_path, self.session.instruction)
+        if not instruction_written:
+          await self.session.write_file(instruction_path, self.session.instruction)
+          instruction_written = True
         path = instruction_path
       else:
         path = self.path(source)
@@ -393,12 +420,17 @@ print(json.dumps(out))
         k
         for k, v in self.ledger.items()
         if v.get("status", "").lower() not in ("met", "n/a", "na")
+        # A task ask still needs a checked disposition, including when it is
+        # conditional. Mark it met with evidence explaining the disposition;
+        # n/a cannot silently delete a seeded ask from the completion contract.
+        or (k.startswith("T") and v.get("kind") == "task" and v.get("status", "").lower() in ("n/a", "na"))
         or (
             LEDGER_EVIDENCE
             and v.get("status", "").lower() == "met"
             and (not v.get("evidence") or not v.get("source")
                  or v.get("source_check") in {"unknown", "failed"}
-                 or v.get("evidence_check") in {"unknown", "stale", "missing"})
+                 or v.get("evidence_check") in {"unknown", "stale", "missing"}
+                 or (v.get("evidence_check") == "model_assertion" and bool(self.required_outputs())))
         )
         or (LEDGER_EVIDENCE and v.get("status", "").lower() in ("n/a", "na") and not v.get("evidence"))
     ]

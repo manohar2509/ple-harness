@@ -4,10 +4,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
 import sys
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -278,6 +282,47 @@ class ToolBrokerTests(unittest.TestCase):
     self.assertEqual(named_outputs(text), ['output/a/report.md', 'output/b/report.md'])
     self.assertEqual(named_outputs('Write `output/report.md`. The `report.md` contains results.'), ['output/report.md'])
 
+  def test_missing_task_directory_never_runs_in_evaluator_root(self):
+    with tempfile.TemporaryDirectory() as workdir:
+      class ShellSession(MemorySession):
+        async def exec(self, command, timeout_sec=120):
+          result = subprocess.run(['bash', '-c', command], cwd=self.workdir, text=True, capture_output=True)
+          return {'exit_code': result.returncode, 'output': result.stdout + result.stderr}
+      session = ShellSession(servers=0)
+      session.workdir = workdir
+      agent = Agent(session)
+      agent.task_root = str(Path(workdir) / 'removed-task')
+      result = asyncio.run(agent.bash('mkdir -p output; printf design > output/report.md'))
+      self.assertTrue(result.startswith('exit code 1\n'), result)
+      self.assertIn('removed-task', result)
+      self.assertFalse((Path(workdir) / 'output').exists())
+
+  def test_binary_source_read_uses_only_fresh_verified_extraction(self):
+    session = MemorySession(servers=0)
+    agent = Agent(session)
+    source, extracted = b'%PDF-1.4 source bytes', b'Validation criterion\nClause 2.2: report error and uncertainty in minutes.\n'
+    doc = {'path': 'criterion.pdf', 'copies': ['archive/criterion-copy.pdf'],
+           'source_sha256': hashlib.sha256(source).hexdigest(),
+           'text_sha256': hashlib.sha256(extracted).hexdigest(), 'cut': False}
+    agent.intake = SimpleNamespace(root='/app', docs=[doc])
+    session.files.update({'/app/criterion.pdf': source, '/app/archive/criterion-copy.pdf': source,
+                          '/tmp/ple_work/text/criterion.pdf.txt': extracted})
+    result = asyncio.run(agent.read_file('criterion.pdf'))
+    self.assertIn('Clause 2.2: report error', result)
+    self.assertIn('source and extraction match', result)
+    sliced = asyncio.run(agent.read_file('criterion.pdf', 2, 2))
+    self.assertTrue(sliced.startswith('[lines 2-2 of 2]'), sliced)
+    self.assertIn('Clause 2.2:', sliced)
+    self.assertIn('Clause 2.2:', asyncio.run(agent.read_file('archive/criterion-copy.pdf')))
+    self.assertEqual(asyncio.run(agent.text_copy('archive/criterion-copy.pdf')), '/tmp/ple_work/text/criterion.pdf.txt')
+    session.files['/app/criterion.pdf'] = b'%PDF-1.4 changed source bytes'
+    stale = asyncio.run(agent.read_file('criterion.pdf'))
+    self.assertIn('binary file', stale)
+    self.assertNotIn('Clause 2.2:', stale)
+    session.files['/app/criterion.pdf'] = source
+    session.files['/tmp/ple_work/text/criterion.pdf.txt'] = b'cache was changed'
+    self.assertNotIn('cache was changed', asyncio.run(agent.read_file('criterion.pdf')))
+
   def test_validation_checks_closed_empty_objects_and_all_array_items(self):
     self.assertTrue(schema_problems({'type': 'object', 'properties': {}, 'additionalProperties': False}, {'surprise': 1}))
     schema = {'type': 'object', 'properties': {'x': {'type': 'null'}, 'rows': {'type': 'array', 'items': {'type': 'integer'}}}}
@@ -320,6 +365,17 @@ class ToolBrokerTests(unittest.TestCase):
         agent.reserve = 100
         result = asyncio.run(agent.run_tool('bash', {'command': command}))
         self.assertTrue(result.startswith('exit code 0'), result)
+
+  def test_reviewer_cannot_write_task_files_even_when_workspace_is_under_tmp(self):
+    session = MemorySession()
+    session.workdir = '/tmp/task-workspace'
+    agent = Agent(session)
+    agent.reserve = 100
+    result = asyncio.run(agent.run_tool('write_file', {'path': 'output/result.txt', 'content': 'changed'}))
+    self.assertTrue(result.startswith('error'), result)
+    self.assertNotIn('/tmp/task-workspace/output/result.txt', session.files)
+    scratch = asyncio.run(agent.run_tool('write_file', {'path': '/tmp/ple_check/notes.txt', 'content': 'notes'}))
+    self.assertFalse(scratch.startswith('error'), scratch)
 
   def test_reviewer_nested_shell_and_actual_workspace_writes_stay_blocked(self):
     cases = [

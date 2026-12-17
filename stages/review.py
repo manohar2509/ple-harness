@@ -19,12 +19,14 @@ from __future__ import annotations
 import openai
 import json
 import copy
+import re
 import shlex
 import taskbridge
 from stages import snapshot
 from typing import Any
 from config import LEDGER_PATH, EMPTY_FALLBACK, SEV2, SEV3, SEVERITY_LEVELS, INCUMBENT, INCUMBENT_TAR, REVIEW_MCP, FAULT_IDENTITY, HARD_FAULT, HASH_FILES, HASH_FULL, SOURCE_TYPED, ARTIFACT_HASH, EXIT_CHECK, REVIEW_SKIP_EMPTY, REVIEW_NO_TAR, CHECK_MIN_SEC, CHECK_ROUNDS, REPAIR_GUARD, REVIEW_TYPED, REVIEW_BACKUP_MB, REVIEW_SYSTEM, REVIEW_TOOLS, SNAPSHOT, START_MARK, TOOL_RESULT_CHARS, VERDICT, VIEW_IMAGES
-from config import AUDIT, CONTENT_CHECKS, FAULTS_CONTENT_ONLY, FOLDER_NOTE, REVIEW_EFFORT, TASK_ROOT
+from config import AUDIT, CONTENT_CHECKS, FAULTS_CONTENT_ONLY, FOLDER_NOTE, REVIEW_EFFORT, TASK_ROOT, REVIEW_MAX_CALLS, REVIEW_STALL_CALLS
+from core.gateway import CutOff, OutOfTime, StreamBadRequest, StreamCut
 from core.util import clip, named_outputs, visible
 import checks
 
@@ -50,6 +52,45 @@ def weight(fault: str) -> int:
 
 class Review:
   """The independent reviewer that checks the worker's result."""
+
+  def review_progress_note(self, result: str) -> str:
+    """Bounds failed/repeated inspection loops without treating tool counts as evidence."""
+    if not REVIEW_STALL_CALLS:
+      return ""
+    result = str(result).strip()
+    seen = getattr(self, "review_results_seen", set())
+    failed = bool(re.match(r"error(?:\[|:)|exit code [1-9]", result))
+    no_progress = failed or not result or result in seen or result.endswith("\n(no output)")
+    seen.add(result)
+    self.review_results_seen = seen
+    self.review_stall_calls = getattr(self, "review_stall_calls", 0) + 1 if no_progress else 0
+    if self.review_stall_calls < REVIEW_STALL_CALLS:
+      return ""
+    self.review_stall_calls = 0
+    self.review_stall_rounds = getattr(self, "review_stall_rounds", 0) + 1
+    if self.review_stall_rounds >= 2:
+      self.review_stop_requested = True
+    return (
+        "Your recent inspection calls failed or returned evidence already shown. Do not repeat the same"
+        " extraction. Inspect the actual header/schema and opening lines, including comments before tabular"
+        " headers; search extracted PDF/Office text rather than the binary file. Use a different valid approach"
+        " or report the precise verification gap. End with VERDICT: FIX for supported defects; use VERDICT: PASS"
+        " only if the required work was checked."
+    )
+
+  async def review_finish(self, why: str) -> str:
+    """Collects the findings already supported when the review must stop."""
+    self.review_scope_limited = True
+    self.messages.append({"role": "user", "content": (
+        why + " Stop inspecting now. Report only defects supported by the evidence already observed, with"
+        " file/source locations and actionable corrections. State remaining verification gaps. End with"
+        " VERDICT: FIX if supported defects remain, or VERDICT: PASS only if every required check was completed."
+        " If correctness cannot be established, explicitly say UNKNOWN and do not claim PASS."
+    )})
+    try:
+      return visible((await self.complete(tool_choice="none", head=None)).text)
+    except (CutOff, OutOfTime, openai.OpenAIError, StreamBadRequest, StreamCut):
+      return ""
 
   async def restore_ledger(self, ledger: dict) -> None:
     """Restores the RAM ledger and its task-local copy to the same candidate."""
@@ -81,6 +122,17 @@ class Review:
       lines += [f"- still open at the last completion audit: {item}" for item in self.audit_open[:8]]
     if getattr(self, "check_notes", None):
       lines += [f"- worth checking: {n}" for n in self.check_notes[:6]]
+    if self.ledger:
+      unverified = self.open_requirements()
+      if unverified:
+        lines += [f"- requirement {key} has no verified completion evidence: "
+                  + self.ledger[key].get("requirement", "")[:300] for key in unverified[:20]]
+    if self.intake:
+      unread = self.intake.unread()
+      if unread:
+        lines.append("- project sources not yet covered by the worker: " + ", ".join(d["path"] for d in unread[:12]))
+    if self.unchecked:
+      lines += ["- unresolved check scope: " + item for item in self.unchecked[:8]]
     return ("\n\nWhat the task's output specification and the automatic checks say (confirm each yourself):\n"
             + "\n".join(lines)) if lines else ""
 
@@ -177,12 +229,13 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     ]
 
   async def fault_list(self) -> list[str] | None:
-    """Returns the faults the checks find now, or None if they could not run."""
+    """Returns comparable faults, or None when checks did not cover the candidate."""
     try:
       faults = list(await self.code_faults()) + [
           f"missing output: {p}" for p in await self.missing_outputs()
       ]
-      if getattr(self, "code_check_unknown", "") or getattr(self, "output_check_unknown", ""):
+      if (getattr(self, "code_check_unknown", "") or getattr(self, "output_check_unknown", "")
+          or getattr(self, "unchecked", [])):
         return None
       if FAULTS_CONTENT_ONLY:
         # open rows of the requirement list are reported in the audit, not counted as faults
@@ -225,7 +278,15 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
           f"checker: faults before the repair {before}, after {after}"
           + (f"; {len(new_hard)} new serious fault(s)" if new_hard else "")
       )
-      worse = bool(new_hard) or (heavier if SEVERITY_LEVELS else after > before)
+      removed = [f for f in self.review_faults if f not in now]
+      # Fault counts cannot compare engineering improvements with regressions.
+      # A mixed repair may replace invented rows with sourced rows while leaving
+      # a packaging/DXF defect; rolling the entire workspace back erases that
+      # improvement. Revert only a dominated candidate: new defects, no baseline
+      # defect actually repaired. Mixed changes remain available for targeted repair.
+      worse = not removed and (bool(new_hard) or (heavier if SEVERITY_LEVELS else after > before))
+      if removed and (new_hard or heavier or after > before):
+        await self.session.log("checker: mixed repair retained; resolved baseline faults must not be erased by whole-workspace rollback")
       if not worse:
         return answer
     else:
@@ -313,7 +374,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     if faults is None or self.unchecked or any(HARD_FAULT.search(f) for f in faults):
       return
     open_ids = set(self.open_requirements())
-    if any(k in open_ids and v.get("kind", "").casefold() == "hard" for k, v in self.ledger.items()):
+    if (AUDIT and open_ids) or any(k in open_ids and v.get("kind", "").casefold() == "hard" for k, v in self.ledger.items()):
       return
     try:
       candidate = INCUMBENT_TAR + ".candidate"
@@ -393,14 +454,21 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     try:
       paths_file = "/tmp/ple_work/review_hash_files.json"
       await self.session.write_file(paths_file, json.dumps(sorted(files)))
-      script = "import json,sys\nsys.argv = [sys.argv[0]] + json.load(open(sys.argv[1]))\n" + ARTIFACT_HASH
+      script = ("import json,sys,os\npaths=json.load(open(sys.argv[1]))\n"
+                + "if any(os.path.isfile(p) and os.path.getsize(p)>" + str(checks.ARTIFACT_MAX_FILE_BYTES) + " for p in paths):\n"
+                + "    print('PLE_HASH_UNKNOWN_SIZE');sys.exit(0)\n"
+                + "sys.argv = [sys.argv[0]] + paths\n" + ARTIFACT_HASH)
       result = await self.session.exec(
           "python3 -c " + shlex.quote(script) + " " + paths_file,
           120,
       )
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         return ""
-      return result.get("output", "").strip().splitlines()[-1][:16]
+      output = result.get("output", "").strip().splitlines()[-1]
+      if output == "PLE_HASH_UNKNOWN_SIZE":
+        self.artifact_scope_unknown = "an oversized file could not be admitted to the review identity"
+        return ""
+      return output[:16]
     except (taskbridge.TaskError, IndexError):
       return ""
 
@@ -426,7 +494,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
       except taskbridge.TaskError:
         pass
     state, text = await self.review_once()
-    if REVIEW_TYPED and state == "UNKNOWN":
+    if REVIEW_TYPED and state == "UNKNOWN" and not getattr(self, "review_retry_blocked", False):
       left = self.session.time_left()
       if left is None or left >= CHECK_MIN_SEC:
         await self.session.log("checker: UNKNOWN, running it once more")
@@ -465,6 +533,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
       back to the worker, or an empty string if there are none.
     """
     self.reviews += 1
+    self.review_retry_blocked = False
     worker_said = self.session.final_message
     workdir = self.session.workdir
     try:
@@ -482,6 +551,7 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
           "checker: skipped, a complete reversible workspace snapshot could not be saved"
       )
       self.verdict = {"state": "UNKNOWN", "artifacts": ""}
+      self.review_retry_blocked = True  # the same workspace cannot fit on an immediate retry
       return "UNKNOWN", ""
     # the faults the work has now, to compare with after the worker's repair
     self.review_answer = worker_said
@@ -499,6 +569,9 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     try:
       reviewer = type(self)(self.session)
       reviewer.task_root = self.task_root
+      # Reuse the immutable source/extraction identities without letting the
+      # reviewer's coverage receipts mutate the worker's source history.
+      reviewer.intake = copy.deepcopy(self.intake)
       reviewer.saved_outputs = 1000  # leave the worker's saved outputs alone
       effort = review_effort(self.effort.get("reasoning_effort", ""))
       if effort:
@@ -524,6 +597,23 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
       await self.session.log("checker: started")
       report = await reviewer.run()
       looked = getattr(reviewer, "inspection_ok", 0) if SOURCE_TYPED else reviewer.tools_used
+      if report and not VERDICT.search(report):
+        # A formatting omission must not restart the whole expensive review.
+        # Ask once, with tools disabled, using only the evidence already read.
+        reviewer.messages.append({"role": "user", "content": (
+            "Your report omitted the required verdict. Using only the evidence already observed, append"
+            " VERDICT: FIX if you identified supported defects, or VERDICT: PASS only if all required checks"
+            " were completed and passed. If verification remains incomplete say UNKNOWN. Do not inspect again."
+        )})
+        try:
+          normalized = visible((await reviewer.complete(tool_choice="none", head=None)).text)
+          if normalized:
+            report += "\n\n" + normalized
+        except (CutOff, OutOfTime, openai.OpenAIError, StreamBadRequest, StreamCut):
+          pass
+        self.review_retry_blocked = True
+      if getattr(reviewer, "review_scope_limited", False):
+        self.review_retry_blocked = True
     except (openai.OpenAIError, taskbridge.TaskError) as exc:
       await self.session.log(f"checker: failed ({type(exc).__name__})")
       self.verdict = {"state": "UNKNOWN", "artifacts": artifacts}
@@ -540,6 +630,8 @@ print(json.dumps({'files':ordered[:cap],'omitted':max(0,len(ordered)-cap)}))
     if REVIEW_TYPED and (not report or (passed and looked == 0)):
       state = "UNKNOWN"  # nothing was inspected, so nothing was verified
     if REVIEW_TYPED and (scope_unknown or restored is False or self.unchecked or not artifacts):
+      state = "UNKNOWN"
+    if REVIEW_TYPED and getattr(reviewer, "review_scope_limited", False) and passed:
       state = "UNKNOWN"
     self.verdict = {"state": state, "artifacts": artifacts, "answer": worker_said}
     if REVIEW_TYPED and state == "UNKNOWN" and (not report or passed):

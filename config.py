@@ -150,10 +150,14 @@ import hashlib, sys
 h = hashlib.sha256()
 for p in sys.argv[1:]:
     try:
-        d = open(p, "rb").read()
+        item = hashlib.sha256()
+        with open(p, "rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                item.update(block)
+        digest = item.digest()
     except OSError:
-        d = b"?"
-    h.update(p.encode() + b"\0" + hashlib.sha256(d).digest())
+        digest = hashlib.sha256(b"?").digest()
+    h.update(p.encode() + b"\0" + digest)
 print(h.hexdigest())
 """
 VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
@@ -434,7 +438,8 @@ How to work:
 {vision}{ledger}{sheets}- Compute every number with code from values found in the sources, check units, and keep the \
 source of each value. Never invent a value, a row or a result. While a value cannot be derived yet, write \
 UNRESOLVED(<what is missing>) in its place and come back to it.
-- Keep your own scripts, notes and intermediate files in /tmp/ple_work/scratch. The grader reads every file you \
+- Keep your own scripts, notes and intermediate files in /tmp/ple_work/scratch. Keep superseded output versions \
+there too unless the task explicitly requests them. The grader reads every file you \
 create or change in the task folder as part of your answer, so leave only deliverables there.
 - If the task sets an early-submission milestone, meet it: write every required file in its required format and \
 structure, with the values derived so far and UNRESOLVED markers for the rest, then improve it in place. There is \
@@ -447,6 +452,15 @@ no reward for finishing early: use the time to read, compute and check.
 the task lists, at the place in the archive it says (at the root unless told otherwise). Never use placeholder \
 bytes, empty templates, TODOs, sample or copied rows, or a file that only has the right name as a substitute for \
 the requested work.
+- When the task provides a template to edit, preserve and tailor its actual content. A newly written stub with \
+the same headings does not satisfy an instruction to edit that template. For a table with one row per item, \
+extract the actual item IDs from the governing source, compute each row, then compare the source and output ID \
+sets; headers alone and repeated example rows are incomplete.
+- Package files safely: collect the explicit input file list before opening a ZIP; exclude the destination ZIP \
+and every temporary archive. Use ZIP_DEFLATED, write the archive to a temporary path outside the input tree, \
+close it, reopen it to verify member names and CRCs, then atomically replace the requested ZIP with os.replace. \
+Never walk an output directory into an archive being written inside that directory. Check the final archive's \
+size and contents after the last edit; a failed packaging command can leave a corrupt file at the right name.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
@@ -456,8 +470,9 @@ container, so they are real files of that format.
 - When a task asks you to use a tool's returned value, copy the value from the
   tool result exactly; do not substitute the tool's name or description.
 - Before you finish, open every deliverable again, check it against the task item by item, and fix any errors. \
-  Replace every UNRESOLVED marker with the derived value or, where the sources cannot give one, a stated engineering \
-  assumption recorded as such in the deliverable: a marker left in a numeric cell can make a whole package invalid. \
+  Replace every UNRESOLVED marker with the derived value or, only where the task permits it, a stated engineering \
+  assumption recorded as such in the deliverable. Never invent data merely to remove a marker; disclose a source \
+  gap you cannot resolve. A marker left in a numeric cell can make a whole package invalid. \
   Do not report future steps for work that the task requires you to do now. Keep using tools until the requested \
   work is complete or the task deadline is reached.
 {tool_errors}- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
@@ -471,6 +486,9 @@ checking."""
 # read the file cannot calculate (0: leave this out of the prompt)
 # one log line per model call and per tool call (0: none)
 TURN_LOG = os.environ.get("TURN_LOG", "1") != "0"
+# Visible model replies used to disappear from run logs unless they were the final answer.
+# Keep bounded text (never hidden reasoning or tool argument values) for failure diagnosis.
+TURN_TEXT_CHARS = max(0, min(16000, int(os.environ.get("TURN_TEXT_CHARS", "12000"))))
 # tell the model which tool errors to retry, which to look into first
 TOOL_ERROR_CLASSES = os.environ.get("TOOL_ERROR_CLASSES", "1") != "0"
 TOOL_ERRORS_PLAIN = """- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
@@ -726,10 +744,11 @@ READ_GUARD_ROUNDS = int(os.environ.get("READ_GUARD_ROUNDS", "2"))
 # requirement list, missing outputs, code checks, early finish, the task's asks, claims).
 # It runs when the model answers without a tool call after work has started, and lists
 # only deficits the code found: missing or misplaced outputs, zip members, placeholders
-# and UNRESOLVED markers, faults, claims of files that do not exist, and (in the first
-# rounds) key project documents not yet read; the task's own asks go with the first round.
+# and UNRESOLVED markers, faults, claims of files that do not exist, unknown checks,
+# open requirement evidence and key project documents not yet read. Source excerpts
+# are injected only in the first AUDIT_UNREAD_ROUNDS; source deficits never expire.
 # No deficit: the answer is accepted (the review follows if it is on). It is sent at most
-# AUDIT_ROUNDS times, and stops early after AUDIT_STALL answers that ran no tool
+# AUDIT_ROUNDS times, and stops incomplete after AUDIT_STALL answers that ran no tool
 # (0: the separate gates, as before).
 AUDIT = os.environ.get("AUDIT", "1") != "0"
 AUDIT_ROUNDS = int(os.environ.get("AUDIT_ROUNDS", "3"))
@@ -765,6 +784,11 @@ FAULTS_CONTENT_ONLY = os.environ.get("FAULTS_CONTENT_ONLY", "1") != "0"
 # The reviewer's reasoning effort: "auto" is one level above the worker's (low -> medium,
 # medium -> high), "same" is the worker's, or a level by name.
 REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT", "auto")
+# Keep independent review bounded so a looping checker cannot consume the repair
+# budget. At the cap, request its observed findings and typed verdict without tools.
+# Zero disables that cap for controlled experiments.
+REVIEW_MAX_CALLS = max(0, int(os.environ.get("REVIEW_MAX_CALLS", "24")))
+REVIEW_STALL_CALLS = max(1, int(os.environ.get("REVIEW_STALL_CALLS", "3")))
 # Tool-call arguments may hold raw control characters (a newline or tab inside a string),
 # as some models write them (0: strict JSON, such a call is rejected).
 ARGS_LENIENT = os.environ.get("ARGS_LENIENT", "1") != "0"
@@ -813,6 +837,10 @@ Check the work against the task and its source documents, not against the worker
 - Open every deliverable. Check that it exists at the path asked for, in the format and layout asked for, and that a \
 packaged file (zip) holds the current versions.
 - Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.
+- Inspect the first lines and actual headers before parsing a data file. Skip leading comments and metadata \
+when appropriate, and use observed column names rather than guessed ones. Search extracted PDF text instead of \
+grepping binary PDF bytes. After repeated failed checks, change the method or report the check as unverified; \
+do not repeat the same parser or search in a loop.
 - Look for placeholders, missing rows, unit errors, and values taken from superseded or wrong documents.
 - Look for values that were invented rather than derived: rows that repeat one another, round numbers with no \
 source, and UNRESOLVED markers left in place.

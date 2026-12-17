@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import time
 from typing import Any
-from config import EVENTS, EVENTS_PATH, TURN_LOG
-from core.util import usage_counts
+from config import EVENTS, EVENTS_PATH, TURN_LOG, TURN_TEXT_CHARS
+from core.util import usage_counts, visible
 
 
 class Telemetry:
@@ -52,8 +53,6 @@ class Telemetry:
       side: Whether this was a side call (the compaction notes).
     """
     self.calls_made += 1  # an id the action log uses: logging being off must not change it
-    if not TURN_LOG:
-      return
     usage = reply.usage
     prompt, cached, written, out = usage_counts(usage)
     who = "notes" if side else ("checker" if self.reserve is not None else "worker")
@@ -61,6 +60,26 @@ class Telemetry:
     self.event("model_call", n=self.calls_made, side=side, prompt=prompt if usage else None, cached=cached if usage else None,
                cache_written=written if usage else None, out=out if usage else None, effort=effort, finish=reply.finish,
                seconds=round(seconds, 2), usage_reported=usage is not None, tool_calls=len(reply.calls))
+    if not TURN_LOG:
+      return
+    # The evaluator's trajectory records task-container operations, not the worker's
+    # intermediate answers. Preserve those answers so audit stalls and false claims
+    # can be diagnosed without guessing from token counts. Do not log reasoning,
+    # request headers, credentials or tool argument values.
+    answer = visible(reply.text)
+    if answer and TURN_TEXT_CHARS:
+      preview = answer[:TURN_TEXT_CHARS]
+      while True:
+        payload = json.dumps({
+            "text": preview, "characters": len(answer),
+            "truncated": len(answer) > len(preview),
+            "sha256": hashlib.sha256(answer.encode("utf-8", "surrogatepass")).hexdigest(),
+        }, ensure_ascii=True)
+        if len(payload) <= 18000:
+          break
+        preview = preview[:len(preview) // 2]
+      # Session.log caps a message at 20,000 characters, including escaped JSON.
+      await self.session.log(f"reply {self.calls_made} {who}: " + payload)
     share = f" ({100 * cached // prompt}%)" if prompt else ""
     await self.session.log(
         f"call {self.calls_made} {who}: prompt {prompt}, cached {cached}{share}"

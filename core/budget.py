@@ -56,6 +56,10 @@ class Budget:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
+    if self.reserve is None:
+      # A successful closing summary cannot retroactively establish that the
+      # interrupted work finished. Preserve the reason even when prose is fluent.
+      self.termination_reason = "work stopped before normal completion was confirmed (" + why[:160].rstrip(".") + ")"
     self.messages.append({
         "role": "user",
         "content": (

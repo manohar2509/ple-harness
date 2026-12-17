@@ -236,14 +236,25 @@ check("file over 10 MB is read in parts", requests[1]["messages"][-1]["role"] ==
 # --- PDF plumbing with stand-in renderers (no real PDF library here)
 fake = tempfile.mkdtemp(); MADE.append(fake)
 open(os.path.join(fake, "pymupdf.py"), "w").write('''
-from PIL import Image
+import struct, zlib
 class Rect:
   def __init__(s, x0, y0, x1, y1): s.x0, s.y0, s.width, s.height = x0, y0, x1 - x0, y1 - y0
 class Matrix:
   def __init__(s, a, b): s.z = a
 class Pix:
   def __init__(s, size): s.size = size
-  def save(s, out): Image.new("RGB", s.size, "blue").save(out)
+  def save(s, out):
+    # The task-side python3 need not be the host test interpreter. Keep this
+    # stand-in renderer standard-library-only, so it tests PDF routing rather
+    # than the availability of Pillow in a second Python installation.
+    def chunk(kind, data):
+      return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+    width, height = s.size
+    raw = (bytes([0]) + bytes([0, 0, 255]) * width) * height
+    with __import__("builtins").open(out, "wb") as f:
+      f.write(bytes([137, 80, 78, 71, 13, 10, 26, 10])
+              + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+              + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 class Page:
   rect = Rect(0, 0, 1000, 500)
   def get_pixmap(s, matrix, clip, alpha): return Pix((int(clip.width * matrix.z), int(clip.height * matrix.z)))
@@ -311,7 +322,8 @@ s = Session()
 a, out = run(s, [mk(), say("Made it."), call("read_file", path="out.txt"), say("All good. VERDICT: PASS")])
 check("a pass keeps the worker's answer and files", out == "Made it." and s.final_message == "Made it." and read("out.txt") == "good\n" and len(requests) == 4)
 a, out = run(Session(), [mk(), say("Made it."), fail(401, "bad key"), fail(401, "bad key")])
-check("a failing checker does not lose the answer", out == "Made it.")
+check("a failing checker preserves the answer and states that review remains unverified", out.startswith("Made it.")
+      and "independent review did not establish" in out and a.verdict.get("state") == "UNKNOWN")
 a, out = run(Session(left=600.0), [mk(), say("Made it.")])
 check("no check when little time is left", len(requests) == 2)
 setg("CHECK_ROUNDS", 0)

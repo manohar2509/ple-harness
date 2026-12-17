@@ -89,6 +89,12 @@ class GatewayBudget(unittest.TestCase):
     self.assertEqual(answer, "Tentative earlier answer.")
     self.assertIn("could not be completed", worker.termination_reason)
 
+  def test_successful_deadline_summary_does_not_claim_normal_completion(self):
+    worker = self.worker()
+    worker.complete = AsyncMock(return_value=SimpleNamespace(text="All complete."))
+    self.assertEqual("All complete.", asyncio.run(worker.finish("Time is almost up.")))
+    self.assertIn("before normal completion was confirmed", worker.termination_reason)
+
 
 if __name__ == "__main__":
   unittest.main()

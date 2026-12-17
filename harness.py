@@ -35,6 +35,7 @@ from stages.intake import Intake
 from stages.ledger import LEDGER_TOOL, Ledger
 from stages.quality import Quality
 from stages.review import Review
+from config import REVIEW_MAX_CALLS
 
 
 class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger, Quality, Review):
@@ -113,6 +114,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
     self.audit_stalls = 0  # audits answered without running a tool
     self.audit_calls_at = -1  # tool_calls_run when the last audit was sent
     self.audit_open: list[str] = []  # the deficits the last audit found
+    self.audit_stop_reason = ""  # a bounded audit exit is not a clean completion
     self.read_guard_hits = 0  # tool calls sent back for writing before reading
     self.audit_noted: set[str] = set()  # the check notes already sent (each is sent once)
 
@@ -186,7 +188,13 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
       if self.time_total is None and left is not None:
         self.time_total = left
       if left is not None and left < self.finish_margin:
-        return await self.leave(reviewing, await self.finish("Time is almost up."))
+        return await self.leave(reviewing, await (
+            self.review_finish("The review's time share is over.") if reviewing
+            else self.finish("Time is almost up.")))
+      if reviewing and ((REVIEW_MAX_CALLS and self.calls_made >= REVIEW_MAX_CALLS)
+                         or getattr(self, "review_stop_requested", False)):
+        await self.session.log("checker: bounded inspection ended; collecting current findings without tools")
+        return await self.leave(True, await self.review_finish("The bounded inspection budget is over."))
       try:
         reply = await self.complete(
             head=None if reviewing else head, effort=self.effort_once
@@ -194,12 +202,14 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         if not LENGTH_PERSIST or reply.calls or visible(reply.text):
           self.effort_once = None
       except OutOfTime:
-        return await self.leave(reviewing, await self.finish(
-            "Time is almost up, and the model is not answering."
-        ))
+        return await self.leave(reviewing, await (
+            self.review_finish("The review model did not answer within its time share.") if reviewing
+            else self.finish("Time is almost up, and the model is not answering.")))
       # what it streamed is the answer if the summary call fails too
       except CutOff:
-        return await self.leave(reviewing, await self.finish("Time is almost up."))
+        return await self.leave(reviewing, await (
+            self.review_finish("The review call was interrupted.") if reviewing
+            else self.finish("Time is almost up.")))
       except (openai.OpenAIError, StreamBadRequest, StreamCut) as exc:
         # Before the first reply, fail: the evaluator then runs the task again.
         if not any(m["role"] == "assistant" for m in self.messages):
@@ -270,8 +280,6 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
             and visible(reply.text)
             # after work started, or once the start nudges are spent (or off)
             and (self.tool_calls_run > 0 or self.start_rounds >= START_ROUNDS)
-            and self.audit_rounds < AUDIT_ROUNDS
-            and self.audit_stalls < AUDIT_STALL
         ):
           note = await self.audit_note(text)
           if note:
@@ -550,8 +558,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Ledger,
         )
         if self.intake and STRICT_READS:
           self.intake.saw(call["arguments"], call["name"], result, True)
-        if isinstance(args, dict) and not str(result).startswith("error"):
+        if isinstance(args, dict) and not early and not str(result).startswith("error"):
           self.tools_ok += 1
+        if reviewing:
+          progress = self.review_progress_note(str(result))
+          if progress:
+            result = str(result) + "\n\n" + progress
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"

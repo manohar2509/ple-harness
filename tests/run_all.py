@@ -15,7 +15,8 @@ scratch = tempfile.mkdtemp(prefix="ple_suites_")
 env["TMPDIR"] = scratch
 suites = ["run_scenarios.py", "test_checks.py", "test_intake.py", "test_context.py",
           "test_tool_broker.py", "test_correctness.py", "test_gateway_budget.py", "test_source_coverage.py",
-          "test_interrupted_final.py", "test_content_checks.py", "test_prompt.py"]
+          "test_interrupted_final.py", "test_content_checks.py", "test_prompt.py",
+          "test_run_telemetry.py", "test_stream_cleanup.py", "test_completion_lifecycle.py", "test_snapshot_restore.py", "test_visible_transcript.py"]
 failures = []
 try:
   for name in suites:

@@ -1,7 +1,16 @@
 # Development status
 
-Review snapshot: commit `1012ee6943fd2d4fe0048b631eaa20ee56192031` and the
-subsequent reviewer-guard/finalization fixes. This remains a reliability-focused
+**17 December follow-up:** local repairs after run 16 address warning-corrupted
+check JSON, an oversized ZIP omitted by export, audit acceptance of UNKNOWN/open
+requirements, mixed-repair rollback, and reviewer loops. The full historical
+inventory covers 62 runs and 802 logs; see
+`../review-evidence-2026-12-17/FORENSIC_FINDINGS.md` and section 11 of
+`../HARNESS_WORK_LOG_2026-12-17.md`. These changes have no new paid score result.
+Run 16 measured the earlier read guard, with mean 0.023974. The current saved
+spend estimate is $56.33/$57; no additional paid call is authorized by this review.
+
+Earlier review snapshot: commit `1012ee6943fd2d4fe0048b631eaa20ee56192031`. The
+follow-up edits above are committed on top of `84e323a`. This is a reliability-focused
 development harness with unresolved task-solving performance, not a validated
 competition-ready entry.
 
@@ -67,14 +76,16 @@ and most of the summary stays; an unknown tool's error lists the tools):
 tasks wrote their files to the graded path, but gpt-oss wrote placeholder deliverables on its
 first call without reading any project document, and the audit only patched surface faults.
 Added `READ_GUARD` (a write before any project document is read is sent back, twice at most;
-`READ_GUARD=0` turns it off). Not yet measured in a real run.
+`READ_GUARD=0` turns it off). Run 16 measured this version: mean 0.023974, cooling
+0.033333, memo 0.086538, and the other three tasks zero. The follow-up above
+explains delivery and completion failures that the guard did not solve.
 
 The test suites now remove the temporary folders they make (each scenario run
 used to leave about 500 behind).
 
-Not yet measured: no paid run has used these changes. They remove failures the
-harness itself caused; whether the model then produces correct engineering
-values is still open, and the final model is not chosen.
+Runs 15 and 16 used the earlier fixes. The subsequent follow-up repairs remain
+unmeasured on paid tasks. Correct engineering values and the final model remain
+unresolved.
 
 ## Implemented safeguards
 
@@ -92,11 +103,19 @@ values is still open, and the final model is not chosen.
 
 ## Verification and its limits
 
-`tests/run_all.py` serializes eleven suites. Both the default fixture profile and
-`PROFILE=production` pass the 501 scripted scenarios and focused adversarial
-tests (2026-12-17). The final validation receipt records exact source
-hashes and any subsequent finalization tests. Fake models establish control-flow
-properties; they do not establish engineering quality or real MCP success.
+`tests/run_all.py` serializes fourteen suites, including the completion lifecycle,
+visible-reply telemetry and stream cleanup regressions. Host default and
+production profiles exercise 506 scripted scenarios plus focused suites. The
+follow-up validation receipt in `../review-evidence-2026-12-17/` records final
+results, source hashes, runtime versions and any skipped cases. Fake models
+establish control-flow properties; they do not establish engineering quality or
+real MCP success.
+
+The final frozen-source pinned-runtime pass is **14/14 suites**, including 505
+available scenarios and 20 lifecycle regressions, with networking disabled and
+read-only source. The host production profile passed 506 scenarios and all
+fourteen suites. Optional external fixtures account for the count differences;
+the receipt lists skipped cases and earlier corrected failures.
 
 The declared entry passed `kit validate`; its pinned Python 3.12 runtime built
 and imported with networking disabled and a read-only filesystem under the
@@ -104,7 +123,7 @@ competition CPU/memory limits. This is not a completed `kit check` or a new paid
 benchmark run.
 
 No paid inference was started by this review. The local spend estimate is about
-$54.68 against the current $57 development ceiling (`spend.py`). Unknown prices and interrupted
+$56.33 against the current $57 development ceiling (`spend.py`). Unknown prices and interrupted
 runs make that an estimate, not a billing guarantee. Reconcile costs and build
 readiness before another paid run.
 

@@ -33,6 +33,25 @@ t = text("model.ifc"); check("IFC summary", "IFCWALL 2" in t and "Hall One" in t
 t = text("plan.dxf"); check("DXF summary", "A-WALL" in t and "PANEL LP-1 480V" in t and "LINE 1" in t, t[:100])
 old = scan(False); t = text("memo.docx")
 check("INTAKE_RICH=0 reads the body only", "HEADER" not in t and "[sheet1]" in text("book.xlsx"))
+# Optional PDF libraries may print during import; the captured index is a JSON
+# protocol and must never contain those notices.
+noisy_dir = tempfile.mkdtemp()
+open(noisy_dir + "/pymupdf.py", "w").write("""print('warning: noisy PDF import')
+class Page:
+    def get_text(self): return 'Governing design criterion with enough text to be indexed correctly.'
+    def annots(self): return []
+class Doc:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def __iter__(self): return iter([Page()])
+def open(*args, **kwargs): return Doc()
+""")
+open(noisy_dir + "/criterion.pdf", "wb").write(b"%PDF synthetic library fixture")
+noisy = subprocess.run(intake.command(noisy_dir, "Governing design criterion", True), shell=True,
+                       text=True, capture_output=True, cwd=noisy_dir, check=True)
+raw_index = open(intake.INDEX_PATH).read()
+check("PDF library notices stay out of the machine JSON index", raw_index.lstrip().startswith('{')
+      and json.loads(raw_index)["docs"][0]["path"] == "criterion.pdf" and "noisy PDF import" in noisy.stderr)
 print(f"{sum(res)}/{len(res)}")
 
 # scanned PDF (needs PyMuPDF: run with the venv python)

@@ -1,4 +1,12 @@
 import re
+# Production fixtures that finish a seeded task ask must read the current
+# deliverable and record what it establishes. Legacy gate-only profiles do not
+# seed those rows, so they retain their original scripted tool sequence.
+def checked_task_ask(path, evidence):
+  return ([call("read_file", path=path), call("record_requirements", items=[{
+      "id": "T01", "status": "met", "evidence": path + ": " + evidence}])]
+      if serve.AUDIT and serve.LEDGER and serve.LEDGER_SEED else [])
+
 # --- full flow: workspace scan, unread-document gate, code checks, review
 _ledger_was = serve.LEDGER_REQUIRED; setg("LEDGER_REQUIRED", False)  # this scripted order has no ledger turn
 setg("CHECK_ROUNDS", 1)
@@ -11,6 +19,7 @@ a, out = run(s, [say("Done."),
                  call("write_file", path="output/report.md", content="Trees: TODO\n"),
                  say("Finished."),
                  call("write_file", path="output/report.md", content="L-4: 208 required, 58 shown.\n"),
+                 *checked_task_ask("output/report.md", "read back L-4: 208 required, 58 shown, matching docs/agency.txt"),
                  say("Finished again."),
                  call("bash", command="cat output/report.md"),
                  say("Looks right. VERDICT: PASS")])
@@ -19,12 +28,15 @@ check("flow: scan ran", "workspace scan" in logs, logs[:120])
 check("flow: unread gate fired", bool(re.search(r"audit: round 1, [^|]*unread 1", logs)) if serve.AUDIT else "unread documents" in logs,
       re.findall(r"audit: round[^|]*", logs))
 check("flow: code check fault sent back", "code checks: 1 fault" in logs)
-check("flow: review ran and answer kept", out == "Finished again." and len(requests) == 8, f"{len(requests)} requests")
+check("flow: review ran after source and deliverable verification and kept the answer", out == "Finished again."
+      and len(requests) == 8 + len(checked_task_ask("output/report.md", "checked"))
+      and a.verdict.get("state") == "PASS", f"{len(requests)} requests")
 setg("CHECK_ROUNDS", 0); setg("LEDGER_REQUIRED", _ledger_was)
 # --- empty named deliverable that was never touched
 s = Session("Write `output/solution.py`.")
 os.makedirs(os.path.join(s.workdir, "output")); open(os.path.join(s.workdir, "output", "solution.py"), "w").close()
-a, out = run(s, [call("bash", command="sleep 1; echo hi > other.txt"), say("Done."), call("write_file", path="output/solution.py", content="print(1)\n"), say("Fixed.")])
+a, out = run(s, [call("bash", command="sleep 1; echo hi > other.txt"), say("Done."), call("write_file", path="output/solution.py", content="print(1)\n"),
+                 *checked_task_ask("output/solution.py", "read back executable print(1); the initial empty stub was replaced"), say("Fixed.")])
 check("flow: empty stub sent back", "code checks: 1 fault" in " | ".join(s.logs) and out == "Fixed.")
 
 # --- the new switches turn their gate off
@@ -137,7 +149,9 @@ _h.Agent.run = bad
 s = Session(); old_files(s); _t.sleep(1.1)
 a, out = run(s, [mk2, say("Made it.")])
 _h.Agent.run = orig_run
-check("reviewer that raises still gets its changes undone", out == "Made it." and rd("input.txt") == "source data\n" and rd("out.txt") == "good\n", " | ".join(s.logs)[-200:])
+check("reviewer that raises restores files and retains the answer with an unverified-review status", out.startswith("Made it.")
+      and "independent review did not establish" in out and a.verdict.get("state") == "UNKNOWN"
+      and rd("input.txt") == "source data\n" and rd("out.txt") == "good\n", " | ".join(s.logs)[-200:])
 s = Session(); old_files(s)
 a, out = run(s, [call("bash", command="echo hi"), say("Nothing written."), say("ok VERDICT: PASS")])
 check("nothing changed: the review is skipped, without error", any("checker: skipped, no file was created or changed" in l for l in s.logs) and not any("failed" in l for l in s.logs), " | ".join(s.logs)[-160:])
@@ -147,7 +161,9 @@ class NoSave(Session):
     return await super().exec(command, timeout_sec)
 s = NoSave(); old_files(s); _t.sleep(1.1)
 a, out = run(s, [mk2, say("Made it.")])
-check("reviewer skipped when the files cannot be saved", out == "Made it." and len(requests) == 2 and any("skipped" in l for l in s.logs), f"{len(requests)} requests")
+check("reviewer skipped when files cannot be saved leaves an honest unverified status", out.startswith("Made it.")
+      and "independent review did not establish" in out and a.verdict.get("state") == "UNKNOWN"
+      and len(requests) == 2 and any("skipped" in l for l in s.logs), f"{len(requests)} requests")
 setg("REVIEW_BACKUP_MB", 0)
 s = Session(); old_files(s); _t.sleep(1.1)
 a, out = run(s, [mk2, say("Made it."), call("bash", command="rm input.txt"), say("ok VERDICT: PASS")])
@@ -398,7 +414,8 @@ empty = lambda body: ("text", "")
 s = Session("Write `output/a.csv`.")
 a, out = run(s, [call("bash", command="echo 1 > other.txt"), empty, empty, empty, call("write_file", path="output/a.csv", content="1,2\n"), say("Done now.")])
 sent = " ".join(str(m.get("content")) for r in requests for m in r["messages"] if m["role"] == "user")
-check("empty turns: missing file is raised before the exit", "do not exist: output/a.csv" in sent and out == "Done now.", f"{out!r} {len(requests)}")
+check("empty turns: missing file is raised before the exit", "output/a.csv" in sent
+      and bool(re.search(r"does not exist|do not exist", sent)) and out == "Done now.", f"{out!r} {len(requests)}")
 setg("EMPTY_GATES", False)
 a, out = run(Session("Write `output/a.csv`."), [call("bash", command="echo 1 > other.txt"), empty, empty, empty, say("never")])
 check("EMPTY_GATES=0 keeps the old exit", "never" not in out and len(requests) == 4, f"{out!r} {len(requests)}")
@@ -432,7 +449,8 @@ check("a named submission file keeps the no-file fault", "no file was created" i
 # an untouched starter stub
 s = Session("Write `output/solution.py`.")
 os.makedirs(os.path.join(s.workdir, "output")); open(os.path.join(s.workdir, "output", "solution.py"), "w").write("def solve():\n    pass\n")
-a, out = run(s, [call("bash", command="sleep 1; echo hi > other.txt"), say("Done."), call("write_file", path="output/solution.py", content="def solve():\n    return 1\n"), say("Fixed.")])
+a, out = run(s, [call("bash", command="sleep 1; echo hi > other.txt"), say("Done."), call("write_file", path="output/solution.py", content="def solve():\n    return 1\n"),
+                 *checked_task_ask("output/solution.py", "read back solve() returning 1; no placeholder body remains"), say("Fixed.")])
 check("an untouched starter stub is flagged", "identical to the starter file" in user_text() and out == "Fixed.", user_text()[-250:])
 # a file copied in with an old time
 s = Session("Make the report.")
@@ -511,7 +529,8 @@ check("typed: the final verification says the files are those reviewed", "verifi
 s = Session()
 a, out = run(s, [mk2, say("Made it."), say(""), say(""), say(""), say(""), say(""), say("")])
 lg = " | ".join(s.logs)
-check("typed: an empty review is UNKNOWN, not a pass", "result UNKNOWN" in lg and out == "Made it.", lg[-300:])
+check("typed: an empty review is UNKNOWN and remains unverified in the answer", "result UNKNOWN" in lg
+      and out.startswith("Made it.") and "independent review did not establish" in out, lg[-300:])
 # a reviewer that fixed nothing but reports FIX still sends findings back
 s = Session()
 a, out = run(s, [mk2, say("Made it."), call("bash", command="cat out.txt"), say("Wrong value. VERDICT: FIX"), call("bash", command="echo better > out.txt"), say("Fixed.")])
@@ -576,7 +595,8 @@ subprocess.run(["bash", "-c", serve.intake.command(s.workdir, "plan building", T
 a, out = run(s, [call("read_file", path="a.txt", start_line=3, end_line=1), call("read_file", path="plan.docx"), call("read_file", path="plan.docx.txt"), say("ok")])
 r = [x["messages"][-1]["content"] for x in requests[1:4]]
 check("read_file: an end before the start is an error", r[0].startswith("error[permanent]") and "end_line" in r[0], r[0][:80])
-check("read_file: a binary file points to its text copy", "/tmp/ple_work/text/plan.docx.txt" in r[1], r[1][:120])
+check("read_file: a binary file returns its verified extracted text", "text extracted from plan.docx" in r[1]
+      and "Plan of the building" in r[1] and "source and extraction match" in r[1], r[1][:160])
 check("read_file: a missing .pdf.txt points to the text copy", "/tmp/ple_work/text/plan.docx.txt" in r[2], r[2][:140])
 
 # --- P0 batch 2: a repair that left a fault gets one look; no tar hint; wrap-up effort
@@ -1019,7 +1039,9 @@ def rb(before, after):
   a = FL(Session()); a.review_faults = before; a.review_baseline = len(before); a.now = after; a.review_answer = "OLD"; a.restored = False; a.repairing = True
   out = asyncio.run(a.check_repair("NEW")); return out, a.restored
 out, back = rb(["style: odd spacing", "style: long line"], ["output/a.csv: the file is empty"])
-check("fewer faults but a new serious one: rolled back", out == "OLD" and back)
+check("mixed repair: resolved baseline faults and a new serious defect are retained for targeted repair", out == "NEW" and not back)
+out, back = rb(["style: odd spacing"], ["style: odd spacing", "output/a.csv: the file is empty"])
+check("a new serious defect with no resolved baseline fault is rolled back", out == "OLD" and back)
 out, back = rb(["style: odd spacing"], ["style: odd spacing", "style: long line"])
 check("more minor faults: rolled back", out == "OLD" and back)
 out, back = rb(["a.csv: the file is empty", "style: x"], ["style: x"])
@@ -1253,7 +1275,7 @@ setg("RANGED_READS", True)
 # --- fault severity
 setg("SEVERITY_LEVELS", True); setg("REPAIR_GUARD", True)
 out, back = rb(["style: odd spacing", "style: long line", "style: tab"], ["style: odd spacing", "style: long line", "x.csv: value 3 differs from the source"])
-check("severity: a wrong-content fault in place of a minor one, same count: rolled back", out == "OLD" and back, f"{out} {back}")
+check("severity: replacement faults do not erase a mixed repair by whole-workspace rollback", out == "NEW" and not back, f"{out} {back}")
 out, back = rb(["a.csv: a formula has an #N/A", "b.csv: leftover placeholder TODO"], ["style: odd spacing", "style: long line", "style: tab"])
 check("severity: three minor faults for two wrong-content ones: kept", out == "NEW" and not back, f"{out} {back}")
 out, back = rb(["style: x", "style: y"], ["style: x", "style: y", "style: z"])
@@ -1433,7 +1455,8 @@ for c, want in [
 # --- empty turns: kept going while most of the time is left, then the run goes on to the work
 setg("EMPTY_PERSIST", 6)
 s = Session("Write `output/a.csv` with the numbers.")
-a, out = run(s, [say(""), say(""), say(""), say(""), call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Written.")])
+a, out = run(s, [say(""), say(""), say(""), say(""), call("bash", command="mkdir -p output && printf 'item,value\\nA,1\\n' > output/a.csv"),
+                 *checked_task_ask("output/a.csv", "read back item A with numeric value 1"), say("Written.")])
 check("empty turns: 4 empty replies do not end the run", a.tool_calls_run >= 1 and "Written." in (s.final_message or str(out)), f"{a.tool_calls_run} {s.final_message!r}")
 check("empty turns: a nudge says to call a tool", any("no text and no tool call" in str(m.get("content")) for m in a.messages if m["role"] == "user"))
 setg("EMPTY_PERSIST", 2)

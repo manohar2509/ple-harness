@@ -4,8 +4,11 @@
 _audit_flags = ("AUDIT", "START_ROUNDS", "TASK_ROOT", "CONTENT_CHECKS", "LEDGER_SEED", "FAULTS_CONTENT_ONLY",
                 "OUTPUT_CHECK", "CHECK_ROUNDS", "INSTRUCTION_ROUNDS", "ARGS_LENIENT", "READ_GUARD")
 _audit_was = {n: getattr(serve, n) for n in _audit_flags}
-for _n in ("AUDIT", "TASK_ROOT", "CONTENT_CHECKS", "LEDGER_SEED", "FAULTS_CONTENT_ONLY", "OUTPUT_CHECK", "ARGS_LENIENT"):
+for _n in ("AUDIT", "TASK_ROOT", "CONTENT_CHECKS", "FAULTS_CONTENT_ONLY", "OUTPUT_CHECK", "ARGS_LENIENT"):
   setg(_n, True)
+# These first fixtures isolate folder, output and content checks. Requirement
+# verification is exercised below with seeding enabled and explicit evidence.
+setg("LEDGER_SEED", False)
 setg("CHECK_ROUNDS", 0)
 REPORT = "# Report\n\n" + "The design load for beam B1 is 12.5 kN, from 2.5 kN/m over a 5 m span (load table T-2).\n" * 4
 raw = lambda name, args: (lambda body: ("rawcall", name, args))
@@ -124,6 +127,7 @@ a, out = run(Session(), [call("bash", command="echo TODO > a.txt"), cut("PARTONE
 check("audit: a cut answer's head is dropped after the audit", out == "FRESH answer.", repr(out))
 
 # --- the task's asks start the requirement list (D11) and come with the first audit round
+setg("LEDGER_SEED", True)
 setg("INSTRUCTION_ROUNDS", 1)
 asks_task = ("Compute the peak flow for each pipe. Check each velocity against the 3 m/s limit. "
              "Write `output/flows.csv` with the flows. Report the governing pipe in `output/summary.md`.")
@@ -143,6 +147,12 @@ check("fault score: open rows of the list are not faults (FAULTS_CONTENT_ONLY)",
 setg("FAULTS_CONTENT_ONLY", False)
 check("FAULTS_CONTENT_ONLY=0: an open hard row counts, as before", any("R099" in f for f in asyncio.run(a.fault_list())))
 setg("FAULTS_CONTENT_ONLY", True)
+# Files that pass structural checks do not satisfy unchecked seeded task asks.
+s = Session("Write `output/report.md` with the source-derived result.")
+a, out = run(s, [call("write_file", path="output/report.md", content=REPORT), say("Done."), say("Done."), say("Done.")])
+check("audit: open seeded task asks persist even when file checks are clean", "requirements lack verified evidence (T01)" in out
+      and "audit stopped with unresolved work" in out and not any("audit: nothing to fix" in l for l in s.logs), repr(out))
+setg("LEDGER_SEED", False)
 
 # --- the final claims (D6): the summary is kept, the missing file is named
 s = Session("Write `output/a.md` and `output/b.md`.")
