@@ -13,16 +13,14 @@
 # limitations under the License.
 
 name: custom-openai
-model_api: google-cloud/gpt-oss-120b
+model_api: google-cloud/gemini-4-hydrogen
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# The model is a placeholder until the target is chosen: change model_api to the
-# google-cloud/<id> to submit. Everything else uses the harness defaults (32,000
-# output tokens, the model's own reasoning effort). Raise COMPACT_AT_TOKENS for a
-# window larger than gpt-oss's 131,072 tokens. Settings for the local Qwen
-# server are kept in local/submission.qwen.yaml.
-env:
-  MODEL_CONTEXT_TOKENS: "131072"
-  COMPACT_AT_TOKENS: "82000"
+# To submit with another model, change model_api to its google-cloud/<id>.
+# Everything else is the harness's own default for that model, by its name (config.py: MODEL_PROFILES for the context window and the
+# compaction point and the output tokens, EFFORT for the reasoning level). Set
+# MODEL_CONTEXT_TOKENS, COMPACT_AT_TOKENS or REASONING_EFFORT under env: only to
+# override them, never copied from another model's file. Settings for the local
+# Qwen server are kept in local/submission.qwen.yaml.

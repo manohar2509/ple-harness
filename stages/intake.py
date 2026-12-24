@@ -12,18 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Reads the task files before any model call, and tracks which documents were read."""
+"""Reads the task files before the first model call and tells the model what is there."""
 
 from __future__ import annotations
 
+import clauses
 import intake
+import fnmatch
+import json
 import posixpath
 import re
 import shlex
 import taskbridge
 from typing import Any
-from config import INTAKE_IMAGES, KEY_DOCS, INTAKE_RICH, INTAKE, PIN_SHARE, PREFLIGHT_NAMED, UNREAD_CHARS, UNREAD_CYCLE, UNREAD_PAGING
-from config import CONTENT_CHECKS, INVENTORY_CHARS, INVENTORY_FULL, RANK_NORM, RANK_NORM_CHARS, REFERENCE_CHARS, REFERENCE_DOCS, REFERENCE_FOLDERS
+from config import BASIS_FIRST, BASIS_NOTE, INVENTORY_CHARS, KEY_DOCS, NOTE_CHARS, RANK_NORM_CHARS, REFERENCE_CHARS, REFERENCE_FOLDERS
 from core.util import named_outputs
 import checks
 
@@ -42,7 +44,7 @@ root, limit = sys.argv[1], int(sys.argv[2])
 groups, total = {}, 0
 for folder, dirs, files in os.walk(root):
     rel = os.path.relpath(folder, root)
-    dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv"}
+    dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv", "venv"}
                      and not (rel == "." and d in {"output", "outputs"}))
     for name in sorted(files):
         groups.setdefault("" if rel == "." else rel + "/", []).append(name)
@@ -64,8 +66,12 @@ print(text)
 '''
 
 
+NO_COPIES_NOTE = ("Harness note: the workspace could not be scanned ({why}), so the text copies of its documents in {folder} are"
+                  " missing or incomplete. List the files and read the documents with your own tools.")
+
+
 class Intake:
-  """Reads the task files before any model call, and tracks which documents were read."""
+  """Reads the task files before the first model call and tells the model what is there."""
 
   async def find_task_root(self) -> None:
     """Sets the task folder from the instruction, when it names one that exists.
@@ -106,138 +112,6 @@ class Intake:
           self.intake.opened.add(doc["path"])
     self.preflight_opened = set(self.intake.opened)  # what the model has not itself read
 
-  def audit_unread(self) -> str:
-    """The key project documents not yet read, for the completion audit, or "".
-
-    Reference documents (standards, codes, long regulations) are not listed: they
-    are searched, not read whole. A short document is shown whole and counts as
-    read; a longer one is shown by its matching passages and its opening.
-    """
-    if not self.intake:
-      return ""
-    unread = self.intake.unread()
-    if not unread:
-      return ""
-    lines, size = [], 0
-    for i, doc in enumerate(unread):
-      chars = int(doc.get("chars") or 0)
-      if intake.IMAGE_EXT.search(doc["path"]):
-        head = f"- {doc['path']} (a picture: look at it with view_image)"
-      else:
-        head = f"- {doc['path']} ({chars:,} characters of text; full text at {self.intake.text_path(doc)})"
-      passage = str(doc.get("passage") or "").strip()
-      line = head + (", matching lines:\n" + passage[:700] if passage else "")
-      if i >= 8 or (lines and size + len(line) > 6000):
-        lines.append(f"- and {len(unread) - i} more: " + ", ".join(d["path"] for d in unread[i:i + 12]))
-        break
-      lines.append(line)
-      size += len(line)
-    return (
-        "Key project documents you have not read yet (the task's terms point to them; read each that bears on a"
-        " deliverable, or search it for what you need, and correct anything it changes):\n"
-        + "\n".join(lines)
-    )
-
-  async def audit_unread_excerpt(self) -> str:
-    """The whole text of the first unread key project document when it is short, else ""."""
-    if not self.intake:
-      return ""
-    unread = self.intake.unread()
-    if not unread:
-      return ""
-    doc = unread[0]
-    try:
-      full = (await self.session.read_file(self.intake.text_path(doc))).decode("utf-8", "replace")
-    except taskbridge.TaskError:
-      return ""
-    if len(full) > 6000 or doc.get("cut"):
-      return ""  # a long one is shown by its matching lines above: its opening is mostly title and contents
-    self.intake.inspected.add(doc["path"])
-    self.intake.opened.add(doc["path"])
-    return f"\n\nThe whole text of {doc['path']}:\n{full}"
-
-  async def unread_note(self) -> str:
-    """Injects concrete source evidence, escalating when requests stall.
-
-    Code reading a file is not model coverage: only the text actually inserted
-    below counts. Large excerpts remain explicitly partial and retrievable.
-    """
-    unread = self.intake.unread()
-    count = len(unread)
-    stalled = count >= getattr(self, "last_unread_count", count + 1)
-    self.last_unread_count = count
-    shown_images, unviewed_images = [], []
-    if INTAKE_IMAGES:
-      for doc in [d for d in unread if intake.IMAGE_EXT.search(d["path"])][:3]:
-        try:
-          result = await self.view_image(doc["path"])
-          failed = str(result).startswith("error")
-        except (taskbridge.TaskError, ValueError, TypeError):
-          failed = True
-        # a picture that cannot be shown is not asked for again and again: it is named once, as not viewed
-        self.intake.opened.add(doc["path"])
-        if failed:
-          unviewed_images.append(doc["path"])
-          self.vision_unknown_paths = list(dict.fromkeys(getattr(self, "vision_unknown_paths", []) + [doc["path"]]))
-        else:
-          shown_images.append(doc["path"])
-      if shown_images:
-        await self.session.log(f"unread documents: showed {len(shown_images)} image(s) itself")
-        unread = self.intake.unread()
-    cannot = (
-        "These source images could not be viewed, so say in your summary that anything they show is unchecked, and do not state"
-        " their details as verified: " + ", ".join(unviewed_images) + ". "
-    ) if unviewed_images else ""
-    if not unread and not shown_images:
-      return cannot + "Every remaining source has been handled. Answer again with a summary that is complete in itself."
-    if not unread:
-      return cannot + (
-          "These source images are shown next: " + ", ".join(shown_images)
-          + ". Compare their dimensions, callouts and conditions with the deliverables,"
-          " correct anything they change, then give a complete summary."
-      )
-    if UNREAD_CYCLE:
-      unread = [d for d in unread if d["path"] not in self.shown_unread] + [
-          d for d in unread if d["path"] in self.shown_unread]
-    doc = unread[0]
-    self.shown_unread.add(doc["path"])
-    limit = min(20_000, UNREAD_CHARS * (4 if stalled else 1))
-    excerpt = ""
-    try:
-      data = await self.session.read_file(self.intake.text_path(doc))
-      full = data.decode("utf-8", "replace")
-      offsets = self.__dict__.setdefault("unread_offsets", {})
-      start = offsets.get(doc["path"], 0) if UNREAD_PAGING else 0
-      excerpt = full[start:start + limit]
-      offsets[doc["path"]] = start + limit
-      self.intake.inspected.add(doc["path"])
-      if start + limit >= len(full) and not doc.get("cut"):
-        self.intake.opened.add(doc["path"])
-      else:
-        excerpt += (
-            f"\n[Characters {start + 1} to {min(start + limit, len(full))} of {len(full)}; the next part comes with the next"
-            " reminder, or read/search the rest at " + self.intake.text_path(doc) + "]"
-        )
-    except taskbridge.TaskError:
-      # Character quotas are not byte quotas: a Unicode extraction can exceed
-      # the protocol's whole-file read limit. Page it inside the task instead.
-      try:
-        ranged = await self.read_range(self.intake.text_path(doc), 1, 160)
-      except (taskbridge.TaskError, ValueError, TypeError):
-        ranged = None
-      excerpt = ((ranged[:limit] + "\n[Partial line-range excerpt; inspect the remainder.]")
-                 if ranged else "Text could not be retrieved; inspect the original or its rendered pages.")
-    await self.session.log(f"unread documents: {count}, round {self.unread_rounds}, stalled={stalled}, excerpt_chars={len(excerpt)}")
-    return cannot + (
-        ("The last source-reading round made no coverage progress. Resolve this source before another completion claim.\n" if stalled else "Check these remaining potentially relevant sources.\n")
-        + "\n".join(f"- {d['path']}" for d in unread)
-        + f"\n\nSource evidence from {doc['path']}:\n{excerpt}\n\n"
-        + f"Matching passages elsewhere in that source:\n{doc.get('passage', '')}\n\n"
-        + "Determine whether this evidence changes a required conclusion or hard constraint."
-        " Check it against the actual deliverables, fix any contradiction, and then answer again."
-        " A partial excerpt or unread drawing cannot support a claim that evidence is absent."
-    )
-
   async def preflight_task_files(self) -> None:
     """Reads explicitly named task instructions and inventories the folder.
 
@@ -261,8 +135,7 @@ class Intake:
     try:
       task_text = await self.read_file(task_file)
       listing = await self.session.exec(
-          f"python3 - {shlex.quote(task_dir)} {INVENTORY_CHARS} <<'PLE_INVENTORY'\n{INVENTORY_SCRIPT}\nPLE_INVENTORY"
-          if INVENTORY_FULL else f"find {shlex.quote(task_dir)} -maxdepth 2 -type f | sort", 30
+          f"python3 - {shlex.quote(task_dir)} {INVENTORY_CHARS} <<'PLE_INVENTORY'\n{INVENTORY_SCRIPT}\nPLE_INVENTORY", 30
       )
     except taskbridge.TaskError as exc:
       await self.session.log(f"preflight skipped: {exc}")
@@ -271,6 +144,7 @@ class Intake:
     body = task_text[byte_header.end():] if byte_header else task_text
     if not task_text.startswith("error"):
       self.__dict__.setdefault("preflight_shown", set()).add(task_file)
+      self.brief_text = getattr(self, "brief_text", "") + "\n" + body[:24_000]
     flat = lambda t: " ".join(t.split())
     if body.strip() and flat(body) in flat(instruction):  # the same text, whatever its spacing
       task_note = f"Read {task_file} before model work; its text is already included above."
@@ -280,7 +154,7 @@ class Intake:
         task_note += "\n[task.md truncated in preflight]"
         self.preflight_shown.discard(task_file)
     inventory = listing.get("output", "") if isinstance(listing, dict) else str(listing)
-    if INVENTORY_FULL and (listing.get("exit_code", 0) != 0 or not inventory.strip()):
+    if listing.get("exit_code", 0) != 0 or not inventory.strip():
       # no python3 in the container: the plain listing
       try:
         listing = await self.session.exec(f"find {shlex.quote(task_dir)} -type f -not -path '*/output/*' | sort | head -400", 30)
@@ -292,14 +166,33 @@ class Intake:
         "content": (
             "Harness preflight completed before any model edits.\n"
             f"{task_note}\n\nTask files (inspect governing sources before writing):\n"
-            f"{inventory[:INVENTORY_CHARS if INVENTORY_FULL else 12_000]}"
+            f"{inventory[:INVENTORY_CHARS]}"
         ),
     })
     if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
-        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+        sum(len(str(m["content"])) for m in self.messages)
     ):
       self.pinned = len(self.messages)
     await self.session.log(f"preflight read {task_file}; inventoried task files")
+
+  def _write_filters(self, instruction: str) -> tuple[set[str], set[str]]:
+    """Returns (explicit_paths, bare_basenames) that the instruction asks to be written."""
+    targets = list(named_outputs(instruction)) + [
+        m.rstrip("/") for spec in checks.archive_specs(instruction) for m in spec["members"]
+    ]
+    write_paths = {posixpath.normpath(p).lstrip("./").lower() for p in targets if "/" in p}
+    write_bases = {posixpath.basename(p).lower() for p in targets if "/" not in p}
+    return write_paths, write_bases
+
+  def _is_write_target(self, path: str, write_paths: set[str], write_bases: set[str]) -> bool:
+    """Matches explicit write paths by path (not basename) and bare names without hiding input/ files."""
+    norm = posixpath.normpath(path).lstrip("./").lower()
+    root = posixpath.normpath(self.root()).lstrip("./").lower()
+    rel = norm[len(root):].lstrip("/") if root and norm.startswith(root + "/") else norm
+    if rel in write_paths or any(rel.endswith("/" + wp) for wp in write_paths):
+      return True
+    base = posixpath.basename(rel)
+    return base in write_bases and not re.search(r"(^|/)(?:input|templates?)/", rel)
 
   async def preflight_named(self) -> None:
     """Reads the small text files the instruction names and shows them first.
@@ -308,13 +201,8 @@ class Intake:
     three, except those the task asks to be written. The text also feeds the
     scan, so its terms count when documents are ranked.
     """
-    if not PREFLIGHT_NAMED:
-      return
     instruction = self.session.instruction
-    writes = {posixpath.basename(p) for p in named_outputs(instruction)}
-    if CONTENT_CHECKS:
-      # the files a zip is to hold are written, not read
-      writes |= {posixpath.basename(m.rstrip("/")) for spec in checks.archive_specs(instruction) for m in spec["members"]}
+    write_paths, write_bases = self._write_filters(instruction)
     found, seen, candidates = [], set(), []
     if READ_FIRST.search(instruction):
       seen.add(posixpath.join(self.root(), "task.md"))  # read already
@@ -322,7 +210,7 @@ class Intake:
       path = posixpath.normpath(
           name if name.startswith("/") else posixpath.join(self.root(), name)
       )
-      if path in seen or posixpath.basename(path) in writes:
+      if path in seen or self._is_write_target(path, write_paths, write_bases):
         continue
       seen.add(path)
       try:
@@ -351,6 +239,8 @@ class Intake:
         continue
       body = re.sub(r"^\d+ bytes\n", "", text)
       found.append((path, body[:12_000]))
+      if re.search(r"(?i)(?:^|/)(?:task|readme|instructions?)\b[^/]*$", path):
+        self.brief_text = getattr(self, "brief_text", "") + "\n" + body[:12_000]
       if len(body) <= 12_000 and "[clipped" not in body and not body.startswith("[lines "):
         self.__dict__.setdefault("preflight_shown", set()).add(path)
       if len(found) == 3:
@@ -364,7 +254,7 @@ class Intake:
         + "\n".join(f"\n### {p}\n{t}" for p, t in found),
     })
     if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
-        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+        sum(len(str(m["content"])) for m in self.messages)
     ):
       self.pinned = len(self.messages)
     await self.session.log(f"preflight read {len(found)} named file(s)")
@@ -372,46 +262,105 @@ class Intake:
   def named_inputs(self) -> list[str]:
     """The file names the instruction mentions, less the files it asks to be written."""
     instruction = self.session.instruction
-    writes = {posixpath.basename(p).lower() for p in named_outputs(instruction)}
-    if CONTENT_CHECKS:
-      writes |= {posixpath.basename(m.rstrip("/")).lower() for spec in checks.archive_specs(instruction) for m in spec["members"]}
-    names = re.findall(r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]*[A-Za-z][\w.-]*\.(?:pdf|docx?|xlsx?|xlsm|csv|md|txt|json|ya?ml|dxf|dwg|ifc|png|jpe?g|tiff?|pptx?))\b",
-                       instruction, re.I)
-    return [n for n in dict.fromkeys(names) if posixpath.basename(n).lower() not in writes][:60]
+    write_paths, write_bases = self._write_filters(instruction)
+    names = re.findall(
+        r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]*[A-Za-z][\w.-]*\.(?:pdf|docx?|xlsx?|xlsm|csv|tsv|md|txt|json|ya?ml|"
+        r"dxf|dwg|ifc|png|jpe?g|tiff?|pptx?|eml|msg|mbox|rtf|odt|ods|odp|step|stp|stl|obj|ply|fcstd|svg|xml|"
+        r"html?|zip|tar|gz|sqlite|gpkg))\b",
+        instruction, re.I)
+    return [n for n in dict.fromkeys(names) if not self._is_write_target(n, write_paths, write_bases)][:60]
 
   async def scan_workspace(self) -> None:
     """Reads every document in code and tells the model what is there."""
-    if not INTAKE:
+    why, ran, used_plain = "", {}, False
+    self.cutoff_date = intake.cutoff_date(self.session.instruction)
+    named = self.named_inputs()
+    for plain in (False, True):  # a file that brings the reader down gets a second, plainer pass
+      try:
+        ran = await self.session.exec(
+            intake.command(self.root(), self.session.instruction + "\n" + self.named_text, plain,
+                           cutoff=self.cutoff_date, named=named), 300)
+        data = await self.session.read_file(intake.INDEX_PATH)
+        self.intake = intake.Intake(
+            data.decode("utf-8", "replace"), KEY_DOCS, RANK_NORM_CHARS,
+            (REFERENCE_CHARS, REFERENCE_FOLDERS), named, plain=plain, cutoff=self.cutoff_date)
+        used_plain = plain
+        break
+      except (taskbridge.TaskError, ValueError, KeyError, IndexError) as exc:
+        why = " ".join(str(ran.get("output", "")).split())[-200:] if isinstance(exc, taskbridge.TaskError) and ran else ""
+        why = why or str(exc)[:200]
+        await self.session.log(f"workspace scan {'skipped' if plain else 'failed, trying a plainer one'}: {why}")
+    else:
+      self.messages.append({"role": "user", "content": NO_COPIES_NOTE.format(why=why, folder=intake.TEXT_DIR)})
       return
-    try:
-      await self.session.exec(
-          intake.command(
-              self.root(),
-              self.session.instruction + "\n" + self.named_text,
-              INTAKE_RICH,
-          ), 300
-      )
-      data = await self.session.read_file(intake.INDEX_PATH)
-      self.intake = intake.Intake(
-          data.decode("utf-8", "replace"), KEY_DOCS, RANK_NORM_CHARS if RANK_NORM else 0,
-          (REFERENCE_CHARS, REFERENCE_FOLDERS) if REFERENCE_DOCS else None,
-          self.named_inputs() if RANK_NORM else ())
-      if INTAKE_IMAGES:
-        self.intake.add_images(self.session.instruction)
-      self.intake.root = self.root()
-      self.credit_preflight()
-    except (taskbridge.TaskError, ValueError, KeyError, IndexError) as exc:
-      await self.session.log(f"workspace scan skipped: {str(exc)[:300]}")
-      return
-    self.messages.append({"role": "user", "content": self.intake.note()})
+    self.intake.plain = used_plain
+    self.intake.add_images(self.session.instruction)
+    self.intake.root = self.root()
+    self.credit_preflight()
+    self.messages.append({"role": "user", "content": self.intake.note(NOTE_CHARS) + await self.list_clauses()})
     if len(self.messages[-1]["content"]) // 4 <= self.compact_at() // 4 and self.can_pin(
-        sum(len(str(m["content"])) for m in self.messages[: len(self.messages)]) if PIN_SHARE else 0
+        sum(len(str(m["content"])) for m in self.messages)
     ):
       self.pinned = len(self.messages)
     await self.session.log(
-        f"workspace scan: {len(self.intake.docs)} documents,"
+        f"workspace scan{' (plain fallback)' if used_plain else ''}: {len(self.intake.docs)} documents,"
         f" {len(self.intake.key)} mention the task's terms"
     )
+
+  async def list_clauses(self) -> str:
+    """Lists the clauses that set a requirement, when the task wants a register of them; the note on it, or ""."""
+    instruction = self.session.instruction or ""
+    if not clauses.applies(instruction + "\n" + getattr(self, "brief_text", "")):
+      return ""
+    left_out = [d["path"] for d in self.intake.docs if not self.intake.project_allowed(d["path"])]
+    try:
+      result = await self.session.exec(clauses.command(intake.TEXT_DIR, left_out, instruction), 300)
+      counts = json.loads(str(result.get("output", "")).strip().splitlines()[-1])
+      note = clauses.note(counts, BASIS_NOTE if BASIS_FIRST else "")
+    except (taskbridge.TaskError, ValueError, IndexError, AttributeError, TypeError) as exc:
+      await self.session.log(f"requirements list skipped: {type(exc).__name__}: {str(exc)[:200]}")
+      return ""
+    await self.session.log("requirements list: " + ", ".join(f"{n} {k}" for k, n in counts.items()))
+    self.clauses_listed = bool(note)
+    return note
+
+  def note_touched(self, args: Any) -> None:
+    """Records the workspace documents that a tool call names, by path or by file name.
+
+    A pattern (Standards/DPS-07*) names what it fits, when it holds a part of the name. A search
+    over a whole folder names none of them, so it does not count as opening them. Pure metadata
+    shell calls (`ls`, `stat`, `wc`) do not count as reading a document.
+    """
+    if not self.intake or not getattr(self.intake, "docs", None):
+      return
+    if isinstance(args, dict) and isinstance(args.get("command"), str) and not args.get("path"):
+      cmd = args["command"].strip()
+      segs = [s.strip() for s in re.split(r"(?:&&|\|\||;|\|)", cmd) if s.strip()]
+      meta = {"ls", "stat", "wc", "du", "file", "cd", "test", "[", "true", "pwd"}
+      if segs and all((re.sub(r"^(?:\w+=\S+\s+)*", "", s).split()[:1] or [""])[0] in meta for s in segs):
+        return
+    try:
+      low = (args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)).lower()
+    except (TypeError, ValueError):
+      return
+    patterns = [p for p in re.findall(r"[\w.*?\[\]-]*[*?][\w.*?\[\]-]*", low)
+                if len(re.sub(r"\.[a-z0-9]{1,5}(?=\.|$)|[^a-z0-9]", "", p)) > 3]
+    for doc in self.intake.docs:
+      if doc["path"] in self.touched:
+        continue
+      names = [posixpath.basename(p).lower() for p in [doc["path"]] + list(doc.get("copies", []))]
+      if any(n and (
+          re.search(r"(?<![\w.-])" + re.escape(n) + r"(?:\.txt)?(?![\w.-])", low)
+          or any(fnmatch.fnmatchcase(n, p) or fnmatch.fnmatchcase(n + ".txt", p) for p in patterns)
+      ) for n in names):
+        self.touched.add(doc["path"])
+
+  def note_shown(self, result: str) -> None:
+    """Records the documents that a tool result has shown from their first line to the line that bears most on the task."""
+    docs = [d for d in getattr(self.intake, "docs", None) or [] if d["path"] not in self.touched and d.get("snippet")]
+    if docs and len(result) > 200:
+      flat = " ".join(result.split())
+      self.touched |= {d["path"] for d in docs if len(d["title"]) > 11 and d["title"] in flat and d["snippet"] in flat}
 
   def unread(self) -> list[dict[str, Any]]:
     """Returns tool result messages appended after the last assistant turn.

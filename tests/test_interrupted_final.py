@@ -55,15 +55,21 @@ class WebSocket:
 
 
 class InterruptedAnswers(unittest.IsolatedAsyncioTestCase):
-  async def interrupted_stream(self, probe, events, *, timeout=False, head='', final_only=True):
-    with patch.object(gateway, 'client', provider(events, timeout=timeout)), patch.object(gateway, 'FINAL_ONLY_ANSWERS', final_only):
+  """An interrupted run sends the model's preserved answer, unlabeled, and logs the interruption."""
+
+  async def interrupted_stream(self, probe, events, *, timeout=False, head=''):
+    with patch.object(gateway, 'client', provider(events, timeout=timeout)):
       with self.assertRaises(gateway.CutOff if timeout else asyncio.CancelledError):
         await probe.stream(probe.messages, 'auto', 0, head=head)
     return probe.session.final_message
 
-  def assert_unconfirmed(self, text):
-    self.assertTrue(text.startswith(taskbridge.INTERRUPTED_NOTICE), text)
-    self.assertEqual(text.count(taskbridge.INTERRUPTED_NOTICE), 1)
+  def assert_unlabeled(self, text):
+    """The graded text holds no harness label: the interruption goes to the run log."""
+    for label in (taskbridge.INTERRUPTED_NOTICE, 'Interrupted', 'not a completed answer', 'saved work remains'):
+      self.assertNotIn(label, text)
+
+  def notices(self, sent):
+    return [m for m in sent if m['type'] == 'log' and m['text'] == taskbridge.INTERRUPTED_NOTICE]
 
   async def test_known_tool_turn_does_not_replace_last_candidate(self):
     prior = 'Earlier calculation: demand = 18 kN; saved output/report.md.'
@@ -71,34 +77,23 @@ class InterruptedAnswers(unittest.IsolatedAsyncioTestCase):
       with self.subTest(timeout=timeout):
         probe = Probe(prior)
         result = await self.interrupted_stream(probe, [chunk('Now update the remaining files.'), chunk(call=True)], timeout=timeout)
-        self.assert_unconfirmed(result)
-        self.assertIn(prior, result)
-        self.assertNotIn('Now update', result)
+        self.assertEqual(prior, result)
+        self.assert_unlabeled(result)
 
-  async def test_text_before_tool_intent_is_known_is_salvaged_with_caveat(self):
+  async def test_cut_reply_after_an_answer_keeps_the_answer_and_logs_the_fragment(self):
     probe = Probe('Earlier candidate.')
     result = await self.interrupted_stream(probe, [chunk('Partial calculation: 18 kN; next step')])
-    self.assert_unconfirmed(result)
-    self.assertIn('Partial calculation: 18 kN', result)
-    self.assertIn('Earlier candidate.', result)
-    self.assertIn('not a completed answer', result)
-    self.assertIn('incomplete or outdated', result)
+    self.assertEqual('Earlier candidate.', result)
+    self.assertEqual('Partial calculation: 18 kN; next step', probe.session.cut_fragment)
 
-  async def test_truncated_prefix_and_partial_response_remain_labeled(self):
+  async def test_cut_reply_with_no_earlier_answer_is_kept_unlabeled(self):
     result = await self.interrupted_stream(Probe(), [chunk('18 kN.')], timeout=True, head='Calculated demand: ')
-    self.assert_unconfirmed(result)
-    self.assertIn('Calculated demand: 18 kN.', result)
+    self.assertEqual('Calculated demand: 18 kN.', result)
+    self.assert_unlabeled(result)
 
-  async def test_tool_turn_with_no_candidate_keeps_saved_work_uncertainty(self):
+  async def test_tool_turn_with_no_candidate_adds_no_harness_text(self):
     result = await self.interrupted_stream(Probe(), [chunk('Now update files.'), chunk(call=True)])
-    self.assert_unconfirmed(result)
-    self.assertIn('saved work remains available', result)
-    self.assertNotIn('Now update', result)
-
-  async def test_explicit_nonfinal_mode_still_labels_partial_tool_prose(self):
-    result = await self.interrupted_stream(Probe(), [chunk('Partial tool-turn text.'), chunk(call=True)], final_only=False)
-    self.assert_unconfirmed(result)
-    self.assertIn('Partial tool-turn text.', result)
+    self.assertEqual('', result)
 
   async def test_side_request_cannot_replace_worker_candidate(self):
     probe = Probe('Worker candidate with evidence.')
@@ -113,9 +108,7 @@ class InterruptedAnswers(unittest.IsolatedAsyncioTestCase):
       with self.subTest(event=event.type):
         probe = Probe('Earlier accepted candidate.', responses=True)
         result = await self.interrupted_stream(probe, [NS(type='response.output_text.delta', delta='Now update the file.'), event])
-        self.assert_unconfirmed(result)
-        self.assertIn('Earlier accepted candidate.', result)
-        self.assertNotIn('Now update', result)
+        self.assertEqual('Earlier accepted candidate.', result)
 
   async def run_cancelled_session(self, handler):
     ws = WebSocket()
@@ -135,38 +128,46 @@ class InterruptedAnswers(unittest.IsolatedAsyncioTestCase):
     done = [message for message in ws.sent if message['type'] == 'done']
     self.assertEqual(len(done), 1)
     self.assertEqual(set(done[0]), {'type', 'final_message'})
+    self.assertEqual(len(self.notices(ws.sent)), 1, ws.sent)
+    self.assertLess(ws.sent.index(self.notices(ws.sent)[0]), ws.sent.index(done[0]))
     return done[0]['final_message']
 
-  async def test_external_cancel_labels_previous_candidate_after_forced_stop(self):
+  async def test_external_cancel_sends_previous_candidate_and_logs_the_interruption(self):
     async def handler(session): await asyncio.Future()
     result = await self.run_cancelled_session(handler)
-    self.assert_unconfirmed(result)
-    self.assertIn('Earlier accepted result with output/report.md.', result)
+    self.assertEqual('Earlier accepted result with output/report.md.', result)
 
-  async def test_external_cancel_labels_graceful_return_and_completion_race(self):
+  async def test_external_cancel_sends_graceful_return_and_logs_the_interruption(self):
     async def handler(session):
       await session.cancelled.wait()
       return 'Useful result from graceful stop.'
     result = await self.run_cancelled_session(handler)
-    self.assert_unconfirmed(result)
-    self.assertIn('Useful result from graceful stop.', result)
+    self.assertEqual('Useful result from graceful stop.', result)
 
-  async def test_nested_interruption_notices_are_not_duplicated(self):
+  async def test_preserved_answer_passes_through_unlabeled_and_is_logged_once(self):
     async def handler(session):
       await session.cancelled.wait()
-      return taskbridge.interrupted_final('Preserved partial calculation.')
+      return taskbridge.interrupted_final('  Preserved partial calculation.  ')
     result = await self.run_cancelled_session(handler)
-    self.assert_unconfirmed(result)
-    self.assertIn('Preserved partial calculation.', result)
+    self.assertEqual('Preserved partial calculation.', result)
 
   async def test_normal_completion_is_not_marked_interrupted(self):
     ws = WebSocket()
     async def handler(session): return 'Completed and checked.'
     await taskbridge._session(ws, handler)
-    done = [message for message in ws.sent if message['type'] == 'done']
-    self.assertEqual(done, [{'type': 'done', 'final_message': 'Completed and checked.'}])
+    self.assertEqual(ws.sent, [{'type': 'done', 'final_message': 'Completed and checked.'}])
 
-  async def test_handler_failure_labels_preserved_candidate(self):
+  async def test_fragment_cut_by_the_deadline_is_logged_before_done(self):
+    ws = WebSocket()
+    async def handler(session):
+      session.cut_fragment = 'Revised total: 19'
+      return 'Total demand is 18 kN.'
+    await taskbridge._session(ws, handler)
+    self.assertEqual(ws.sent[-1], {'type': 'done', 'final_message': 'Total demand is 18 kN.'})
+    logs = [m['text'] for m in ws.sent if m['type'] == 'log']
+    self.assertEqual(logs, ['A reply cut off at the deadline was left out of the final message: Revised total: 19'])
+
+  async def test_handler_failure_sends_preserved_candidate_and_logs_the_failure(self):
     ws = WebSocket()
     async def handler(session):
       session.final_message = 'Earlier candidate before repair.'
@@ -174,8 +175,10 @@ class InterruptedAnswers(unittest.IsolatedAsyncioTestCase):
     await taskbridge._session(ws, handler)
     done = [message for message in ws.sent if message['type'] == 'done']
     self.assertEqual(len(done), 1)
-    self.assert_unconfirmed(done[0]['final_message'])
-    self.assertIn('Earlier candidate before repair.', done[0]['final_message'])
+    self.assertEqual('Earlier candidate before repair.', done[0]['final_message'])
+    logs = [m['text'] for m in ws.sent if m['type'] == 'log']
+    self.assertTrue(any(text.startswith('harness error after its summary') for text in logs), logs)
+    self.assertEqual(len(self.notices(ws.sent)), 1, logs)
 
 
 if __name__ == '__main__':

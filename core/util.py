@@ -23,7 +23,11 @@ import posixpath
 import re
 import types
 from typing import Any
-from config import ARGS_LENIENT, ARGS_REPAIR, ASK_WORDS, NESTED_VALIDATE, NULL_STRICT, OUTPUT_CLAUSES, USAGE_UNIFIED, CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OPTIONAL, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
+try:
+  from PIL import ImageOps
+except ImportError:
+  ImageOps = None
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -36,6 +40,8 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   Returns:
     The original string if within `limit`, or a middle-truncated string.
   """
+  if limit <= 0:
+    return ""
   if len(text) <= limit:
     return text
   head = limit * 2 // 3
@@ -45,21 +51,59 @@ def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
   )
 
 
+def clip_lines(text: str, limit: int) -> tuple[str, tuple[int, int] | None]:
+  """`text` without the lines in its middle that go beyond `limit` characters, and the first and last of these.
+
+  Lines are counted by their line ends, as read_file counts them. Where one line is too long for a
+  cut between lines, `clip` cuts anywhere, and no lines are named.
+  """
+  if len(text) <= limit:
+    return text, None
+  head = limit * 2 // 3
+  end, start = text.rfind("\n", 0, head) + 1, text.find("\n", len(text) - (limit - head)) + 1
+  if end < head // 2 or not start or len(text) - start < (limit - head) // 2:
+    return clip(text, limit), None
+  first, last = text.count("\n", 0, end) + 1, text.count("\n", 0, start)
+  return f"{text[:end]}[... lines {first}-{last} are not shown here ...]\n{text[start:]}", (first, last)
+
+
+def one_line(text: str, limit: int) -> str:
+  """`text` on one line, cut at `limit` characters."""
+  flat = " ".join(text[:limit * 8].split())
+  return flat if len(flat) <= limit else flat[:limit - 1] + "…"
+
+
+def call_words(function: dict[str, Any]) -> str:
+  """A tool call in a few words: its name and its argument, or the start of its arguments."""
+  arguments = str(function.get("arguments") or "")
+  try:
+    values = json.loads(arguments)
+  except ValueError:
+    values = None
+  if isinstance(values, dict) and len(values) == 1 and isinstance(next(iter(values.values())), str):
+    arguments = next(iter(values.values()))
+  return f"{function.get('name', '?')}: {one_line(arguments, 200)}"
+
+
+def unwrap(text: str) -> str:
+  """`text` with its wrapped lines joined: a line break stays before a blank line, a list item, a heading or a table row."""
+  return re.sub(r"(?<!\n)\n(?![ \t]*(?:\n|[-*#|>]|\d+[.)]|```))[ \t]*", " ", text or "")
+
+
 def named_outputs(instruction: str) -> list[str]:
   """Returns the paths of the files `instruction` asks to be written."""
+  instruction = unwrap(instruction)  # "you may write" can stand on the line above the file
   found: dict[str, None] = {}
   for match in NAMED_OUTPUT.finditer(instruction):
     path = match.group(1) or match.group(2)
-    if NAMED_OPTIONAL:
-      # the sentence that names the file
-      before = re.split(r"(?<=[.!?])\s+|\n", instruction[:match.start()])[-1]
-      after = re.split(r"(?<=[.!?])\s+|\n", instruction[match.end():])[0]
-      if OUTPUT_CLAUSES:
-        # only the clause of this file, so "a.csv, optionally b.csv" leaves a.csv required
-        before = re.split(r"[;,]|\bbut\b|\band\b(?=\s+(?:also\s+)?(?:optionally|write|save))", before)[-1]
-        after = re.split(r"[;,]|\bbut\b|\band\b", after)[0]
-      if OPTIONAL_NEAR.search(before + " " + match.group(0) + " " + after):
-        continue
+    # the sentence that names the file, and in it only this file's clause, so
+    # "a.csv, optionally b.csv" leaves a.csv required
+    before = re.split(r"(?<=[.!?])\s+|\n", instruction[:match.start()])[-1]
+    after = re.split(r"(?<=[.!?])\s+|\n", instruction[match.end():])[0]
+    before = re.split(r"[;,]|\bbut\b|\band\b(?=\s+(?:also\s+)?(?:optionally|write|save))", before)[-1]
+    after = re.split(r"[;,]|\bbut\b|\band\b", after)[0]
+    if OPTIONAL_NEAR.search(before + " " + match.group(0) + " " + after):
+      continue
     if not re.search(r"(^|/)(input|templates?)/", path):
       found.setdefault(path, None)
   # An unqualified name can refer to one explicit path. Two explicit paths
@@ -101,6 +145,11 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
   if not 1 <= page <= frames:
     raise ValueError(f"the image has {frames} page(s)")
   image.seek(page - 1)
+  if ImageOps is not None:
+    try:
+      image = ImageOps.exif_transpose(image)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
   width, height = image.size
   if box != [0.0, 0.0, 1.0, 1.0]:
     image = image.crop((
@@ -109,7 +158,20 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
         max(int(box[2] * width), int(box[0] * width) + 1),
         max(int(box[3] * height), int(box[1] * height) + 1),
     ))
-  if image.mode in ("RGBA", "LA", "PA", "P"):  # transparent areas show white
+  if image.mode in ("I;16", "I;16L", "I;16B", "I;16S", "I", "F"):
+    extrema = image.getextrema()
+    if isinstance(extrema, tuple) and len(extrema) == 2:
+      lo, hi = float(extrema[0]), float(extrema[1])
+      if hi <= lo:
+        image = Image.new("L", image.size, 0)
+      elif lo >= 0.0 and hi <= 255.0:
+        image = image.convert("L")
+      else:
+        scale = 255.0 / (hi - lo)
+        image = image.convert("F").point(lambda p: max(0.0, min(255.0, (p - lo) * scale))).convert("L")
+    else:
+      image = image.convert("L")
+  elif image.mode in ("RGBA", "LA", "PA", "P"):  # transparent areas show white
     image = image.convert("RGBA")
     white = Image.new("RGBA", image.size, "white")
     white.alpha_composite(image)
@@ -117,10 +179,15 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
   image = image.convert("RGB")
   image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS)
   out, kind = io.BytesIO(), "png"
-  image.save(out, "PNG", optimize=True)
-  if out.tell() > 3_500_000:  # some endpoints refuse larger images
-    out, kind = io.BytesIO(), "jpeg"
-    image.save(out, "JPEG", quality=85)
+  if image.width * image.height <= 1_500_000:
+    image.save(out, "PNG", optimize=True)
+  else:
+    image.save(out, "PNG")
+  if out.tell() > 1_000_000:  # a photo or a scan: smaller as JPEG, so that more of them stay in view
+    small = io.BytesIO()
+    image.save(small, "JPEG", quality=90)
+    if small.tell() < out.tell():
+      out, kind = small, "jpeg"
   encoded = base64.b64encode(out.getvalue()).decode()
   note = f"{width}x{height} px, shown as {image.width}x{image.height}"
   return f"data:image/{kind};base64,{encoded}", note
@@ -150,7 +217,7 @@ def _json_arguments(raw: str) -> Any:
   # strict=False: a raw newline or tab inside a string, as some models write them, is
   # read as that character; the arguments are sent back re-encoded, so the
   # conversation stays valid JSON
-  parsed = json.loads(raw, parse_constant=reject, object_pairs_hook=object_pairs, strict=not ARGS_LENIENT)
+  parsed = json.loads(raw, parse_constant=reject, object_pairs_hook=object_pairs, strict=False)
   # Escaped unpaired surrogates are accepted by json.loads but cannot be sent
   # faithfully as UTF-8. Replacing them would change a path, ID or document.
   json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -158,18 +225,23 @@ def _json_arguments(raw: str) -> Any:
 
 
 def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | None:
-  """Returns the arguments with a stray closing bracket or brace taken out, or None.
+  """Returns the arguments with stray closing brackets/braces removed, or None.
 
-  Some models end a call with `"]}` instead of `"}`. The text is otherwise a valid
-  object, so the call the model meant is unambiguous; any other defect is left
-  to the model to resend.
+  Models sometimes append a stray `]` or `}` after a string value either at
+  the very end (`"..."}` -> `"..."]}`) or right before a comma separating the
+  next key (`"command": "..."], "timeout_sec": 120`). Only removes characters
+  where a structural delimiter cleanly follows; any other defect is left for
+  the model to resend.
   """
   text = raw
   for _ in range(3):
     pos = error.pos
-    if pos >= len(text) or text[pos] not in "]}" or text[pos:].strip("]} \r\n\t") != "":
+    if pos >= len(text) or text[pos] not in "]}":
       return None
-    text = text[:pos] + text[pos + 1:]
+    tail = text[pos + 1:]
+    if text[pos:].strip("]} \r\n\t") != "" and not re.match(r"^[}\]\s]*,", tail):
+      return None
+    text = text[:pos] + tail
     try:
       out = _json_arguments(text)
       return out if isinstance(out, dict) else None
@@ -178,26 +250,6 @@ def repair_arguments(raw: str, error: json.JSONDecodeError) -> dict[str, Any] | 
     except (ValueError, UnicodeError):
       return None
   return None
-
-
-def instruction_asks(instruction: str, limit: int = 30) -> list[str]:
-  """Returns the sentences of a task's instruction that ask for something.
-
-  Args:
-    instruction: The task text.
-    limit: The most sentences returned.
-
-  Returns:
-    The sentences, in order, each cut to 280 characters.
-  """
-  asks = []
-  # the output-location boilerplate that follows the task is not an ask
-  instruction = re.split(r"\n#{1,6}\s*Where to put[^\n]*", instruction)[0]
-  for part in re.split(r"(?<=[.?!])\s+|\n+", instruction):
-    part = " ".join(part.split())
-    if len(part) > 25 and ASK_WORDS.search(part):
-      asks.append(part[:280])
-  return asks[:limit]
 
 
 def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
@@ -220,7 +272,7 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     try:
       args = _json_arguments(raw)
     except json.JSONDecodeError as exc:
-      fixed = repair_arguments(raw, exc) if ARGS_REPAIR else None
+      fixed = repair_arguments(raw, exc)
       if fixed is None:
         near = raw[max(0, exc.pos - 40):exc.pos + 40]
         raise ValueError(f"{exc}; near {near!r}") from exc
@@ -237,17 +289,49 @@ def parse_arguments(call: dict[str, Any]) -> dict[str, Any] | str:
     )
 
 
-def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> list[str]:
+def _resolve_local_ref(ref: str, root: Any) -> dict[str, Any] | None:
+  """Resolves a local `#/...` JSON Pointer against `root`, or returns None."""
+  if not isinstance(ref, str) or not ref.startswith("#/") or not isinstance(root, dict):
+    return None
+  node: Any = root
+  for raw_part in ref[2:].split("/"):
+    part = raw_part.replace("~1", "/").replace("~0", "~")
+    if isinstance(node, dict) and part in node:
+      node = node[part]
+    else:
+      return None
+  return node if isinstance(node, dict) else None
+
+
+def schema_problems(
+    schema: Any,
+    args: Any,
+    path: str = "",
+    depth: int = 0,
+    root: Any = None,
+    _seen: frozenset[str] = frozenset(),
+) -> list[str]:
   """Returns what is wrong with `args` against a tool's input schema.
 
-  Checks required fields, types, enums and, in nested objects and in the items of
-  arrays, the same again (down to `depth` 4).
+  Checks required fields, types, enums, basic bounds (`minimum`/`maximum`,
+  `minItems`/`maxItems`, `pattern`), shallow `$ref`/`anyOf`/`oneOf`, and nested
+  objects and array items (down to `depth` 4) with cyclic-ref protection.
   """
+  if root is None:
+    root = schema
   here = f"{path} " if path else ""
   if not isinstance(args, dict):
     return [f"{here}must be an object"] if path else ["the arguments must be an object"]
   if not isinstance(schema, dict):
     return []
+  if "$ref" in schema and isinstance(schema["$ref"], str):
+    ref = schema["$ref"]
+    if ref in _seen or len(_seen) >= 8:
+      return []
+    target = _resolve_local_ref(ref, root)
+    if target is not None:
+      merged_schema = {**target, **{k: v for k, v in schema.items() if k != "$ref"}}
+      return schema_problems(merged_schema, args, path, depth, root, _seen | {ref})
   props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
   prefix = f"{path}." if path else ""
   out = [f"missing required '{prefix}{k}'" for k in schema.get("required") or [] if k not in args]
@@ -256,20 +340,88 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
       "integer": int, "number": (int, float),
   }
 
-  def nullable(spec: dict) -> bool:
-    want = spec.get('type')
-    return bool(spec.get('nullable')) or want == 'null' or (isinstance(want, list) and 'null' in want) or any(
-        isinstance(s, dict) and s.get('type') == 'null' for k in ('anyOf', 'oneOf') for s in spec.get(k) or [])
+  def resolve(spec: dict[str, Any], seen: frozenset[str]) -> tuple[dict[str, Any], frozenset[str], bool]:
+    cur = spec
+    while isinstance(cur, dict) and isinstance(cur.get("$ref"), str):
+      ref = cur["$ref"]
+      if ref in seen or len(seen) >= 8:
+        return {}, seen, False
+      target = _resolve_local_ref(ref, root)
+      if target is None:
+        return {}, seen, False
+      seen = seen | {ref}
+      cur = {**target, **{k: v for k, v in cur.items() if k != "$ref"}}
+    return (cur if isinstance(cur, dict) else {}), seen, True
 
-  def fits(spec: dict, value: Any) -> bool:
+  def nullable(spec: dict, seen: frozenset[str] = _seen) -> bool:
+    want = spec.get("type")
+    if bool(spec.get("nullable")) or want == "null" or (isinstance(want, list) and "null" in want):
+      return True
+    for k in ("anyOf", "oneOf"):
+      for s in spec.get(k) or ():
+        if isinstance(s, dict):
+          rs, _, ok = resolve(s, seen)
+          if ok and rs.get("type") == "null":
+            return True
+    return False
+
+  def fits(spec: dict, value: Any, seen: frozenset[str] = _seen) -> bool:
     want = spec.get("type")
     if want == "null":
       return value is None
     wants = [w for w in ([want] if isinstance(want, str) else want or []) if w in kinds]
-    return not wants or (value is None and (not NULL_STRICT or nullable(spec))) or any(
+    return not wants or (value is None and nullable(spec, seen)) or any(
         isinstance(value, kinds[w]) and not (w in ("integer", "number") and isinstance(value, bool))
         for w in wants
     )
+
+  def check_value(spec: dict[str, Any], value: Any, name: str, cur_depth: int, seen: frozenset[str]) -> list[str]:
+    spec, seen, resolved = resolve(spec, seen)
+    if not resolved or not spec:
+      return []
+    errs: list[str] = []
+    if not fits(spec, value, seen):
+      want = spec.get("type")
+      return [f"'{name}' must be {' or '.join([want] if isinstance(want, str) else want)}, not {type(value).__name__}"]
+    if isinstance(spec.get("enum"), list) and value not in spec["enum"]:
+      return [f"'{name}' must be one of {spec['enum'][:12]}"]
+    # Shallow anyOf/oneOf check when no explicit `type` already matched
+    if "type" not in spec and cur_depth < 4:
+      for comb in ("anyOf", "oneOf"):
+        branches = spec.get(comb)
+        if isinstance(branches, list) and branches:
+          valid_branches = [b for b in branches if isinstance(b, dict)]
+          if valid_branches and not any(not check_value(b, value, name, cur_depth + 1, seen) for b in valid_branches):
+            return [f"'{name}' does not match any allowed schema in {comb}"]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+      lo, hi = spec.get("minimum"), spec.get("maximum")
+      if isinstance(lo, (int, float)) and not isinstance(lo, bool) and value < lo:
+        errs.append(f"'{name}' must be >= {lo}")
+      if isinstance(hi, (int, float)) and not isinstance(hi, bool) and value > hi:
+        errs.append(f"'{name}' must be <= {hi}")
+    if isinstance(value, str) and isinstance(spec.get("pattern"), str):
+      try:
+        if len(value) <= 20000 and not re.search(spec["pattern"], value):
+          errs.append(f"'{name}' does not match pattern {spec['pattern']!r}")
+      except re.error:
+        pass
+    if isinstance(value, list):
+      min_items, max_items = spec.get("minItems"), spec.get("maxItems")
+      if isinstance(min_items, int) and not isinstance(min_items, bool) and len(value) < min_items:
+        errs.append(f"'{name}' must have at least {min_items} item(s)")
+      if isinstance(max_items, int) and not isinstance(max_items, bool) and len(value) > max_items:
+        errs.append(f"'{name}' must have at most {max_items} item(s)")
+    if cur_depth < 4 and not errs:
+      if isinstance(value, dict) and (spec.get("properties") or spec.get("required") or spec.get("additionalProperties") is False):
+        errs += schema_problems(spec, value, name, cur_depth + 1, root, seen)
+      elif isinstance(value, list) and isinstance(spec.get("items"), dict):
+        item = spec["items"]
+        for n, element in enumerate(value):
+          item_errs = check_value(item, element, f"{name}[{n}]", cur_depth + 1, seen)
+          if item_errs:
+            errs += item_errs
+            break
+    return errs
 
   for key, value in args.items():
     spec = props.get(key)
@@ -280,25 +432,9 @@ def schema_problems(schema: Any, args: Any, path: str = "", depth: int = 0) -> l
       continue
     if not isinstance(spec, dict):
       continue
-    if not fits(spec, value):
-      want = spec.get("type")
-      out.append(f"'{name}' must be {' or '.join([want] if isinstance(want, str) else want)}, not {type(value).__name__}")
-    elif isinstance(spec.get("enum"), list) and value not in spec["enum"]:
-      out.append(f"'{name}' must be one of {spec['enum'][:12]}")
-    elif depth < 4 and NESTED_VALIDATE:
-      if isinstance(value, dict) and (spec.get("properties") or spec.get("required")):
-        out += schema_problems(spec, value, name, depth + 1)
-      elif isinstance(value, list) and isinstance(spec.get("items"), dict):
-        item = spec["items"]
-        for n, element in enumerate(value):
-          if not fits(item, element):
-            out.append(f"'{name}[{n}]' must be {item.get('type')}, not {type(element).__name__}")
-            break
-          if isinstance(item.get("enum"), list) and element not in item["enum"]:
-            out.append(f"'{name}[{n}]' must be one of {item['enum'][:12]}")
-            break
-          if isinstance(element, dict) and (item.get("properties") or item.get("required")):
-            out += schema_problems(item, element, f"{name}[{n}]", depth + 1)
+    out += check_value(spec, value, name, depth, _seen)
+    if len(out) >= 6:
+      break
   return out[:6]
 
 
@@ -317,6 +453,27 @@ def unique_name(name: str, taken: Any) -> str:
     n += 1
     candidate = f"{name[:63 - len(str(n))]}_{n}"
   return candidate
+
+
+# A tool call a model wrote as text instead of making it, as some endpoints pass it
+# through when a request allows no tool: GLM's <tool_call>name<arg_key>..., the
+# <tool_call>{...}</tool_call> of Qwen and Hermes, Qwen-Coder's <function=name>,
+# Kimi's <|tool_call_begin|>, DeepSeek's <｜tool▁calls▁begin｜>, gpt-oss's
+# "to=functions.name", Mistral's [TOOL_CALLS], a reply that is one JSON call, or
+# the harness's own marks for a past call and its result (gateway's record).
+RECORD_TEXT, RECORD_CALL, RECORD_RESULT = "[wrote]", "[ran]", "[result]"
+TOOL_MARKUP = re.compile(
+    r"</?tool_call>|</?arg_key>|</?arg_value>|<function=[\w.\-]+>|<\|tool_calls?_"
+    r"|<｜tool▁call|\bto=functions\.[\w\-]|\[TOOL_CALLS\]"
+    r"|(?m:^[ \t]*(?:\[(?:wrote|ran|result)\] |\[Called tools?:))"
+    r"|\A\s*\{\s*\"name\"\s*:\s*\"[\w.\-]+\"\s*,\s*\"(?:arguments|parameters)\"\s*:"
+)
+
+
+def drop_tool_markup(text: str) -> str:
+  """`text` before the first tool call written in it as text (all of it when there is none)."""
+  found = TOOL_MARKUP.search(text or "")
+  return (text or "") if not found else text[:found.start()].rstrip()
 
 
 def visible(text: str) -> str:
@@ -350,7 +507,8 @@ def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
 def merged(old: Any, new: Any, key: str = "") -> Any:
   """Merges a single delta's extra field value `new` into `old`.
 
-  Merges dictionaries key-by-key, concatenates lists, and replaces scalars.
+  Merges dictionaries key-by-key, concatenates lists, and replaces scalars, though never
+  by an empty one: a later part repeats a signature's field with nothing in it.
   Delegates `thinking_blocks` lists to `thinking_blocks()`.
 
   Args:
@@ -366,8 +524,12 @@ def merged(old: Any, new: Any, key: str = "") -> Any:
   if isinstance(old, dict) and isinstance(new, dict):
     return {**old, **{k: merged(old.get(k), v, k) for k, v in new.items()}}
   if isinstance(old, list) and isinstance(new, list):
-    return old + new
-  return new
+    out = list(old)
+    for item in new:
+      if item not in out:
+        out.append(item)
+    return out
+  return old if old and new in ("", None) else new
 
 
 def thinking_blocks(
@@ -395,7 +557,7 @@ def thinking_blocks(
         or last.get("signature")
         or last.get("data")
         or b.get("data")
-        or last.get("type") != b.get("type")
+        or b.get("type") and last.get("type") != b.get("type")  # a part with a signature alone may name no type
     ):
       out.append(dict(b))
       continue
@@ -432,43 +594,54 @@ def drop_thinking(
     The modified `message` dictionary.
   """
   if isinstance(message.get("thinking_blocks"), list):
-    message["thinking_blocks"] = [
-        b for b in message["thinking_blocks"] if unless(b)
-    ]
+    kept = [b for b in message["thinking_blocks"] if unless(b)]
+    if kept:
+      message["thinking_blocks"] = kept
+    else:
+      del message["thinking_blocks"]
   fields = message.get("provider_specific_fields")
   if isinstance(fields, dict) and isinstance(
       fields.get("thinking_blocks"), list
   ):
-    message["provider_specific_fields"] = {
-        **fields,
-        "thinking_blocks": [b for b in fields["thinking_blocks"] if unless(b)],
-    }
+    kept = [b for b in fields["thinking_blocks"] if unless(b)]
+    if kept:
+      message["provider_specific_fields"] = {**fields, "thinking_blocks": kept}
+    else:
+      message["provider_specific_fields"] = {
+          k: v for k, v in fields.items() if k != "thinking_blocks"
+      }
   return message
 
 
 def marked(
-    messages: list[dict[str, Any]], mark: bool | None = None
+    messages: list[dict[str, Any]],
+    mark: bool | None = None,
+    pinned: int | None = None,
 ) -> list[dict[str, Any]]:
   """Returns the messages a Chat Completions call sends.
 
-  For Claude, this is a copy whose system prompt and newest message carry
-  `cache_control` (2 of Claude's 4 cache breakpoints), so every turn reads the
-  conversation so far from the cache instead of paying for all of it again.
-  The stored conversation stays as it is.
+  For Claude, this is a copy whose static prefix (system prompt and optional
+  end of pinned intake) and newest message carry `cache_control` (up to 3 of
+  Claude's 4 breakpoints), so turns read prior conversation from cache. The
+  stored conversation stays untouched.
 
   The mark goes on the last text part of a message, never on an image part.
 
   Args:
     messages: The conversation so far.
     mark: Whether to mark; `None` marks for Claude only (`CACHE_MARK`).
+    pinned: Optional index count of static head messages to add a breakpoint at.
 
   Returns:
     `messages` itself for other models, or the marked copy for Claude.
   """
-  if not (CACHE_MARK if mark is None else mark):
+  if not (CACHE_MARK if mark is None else mark) or not messages:
     return messages
   out = list(messages)
-  for i in {0, len(out) - 1}:
+  indices = {0, len(out) - 1}
+  if pinned and 1 < pinned < len(out):
+    indices.add(pinned - 1)
+  for i in sorted(indices):
     m, content = out[i], out[i].get("content")
     if isinstance(content, str) and content:
       out[i] = {
@@ -484,7 +657,7 @@ def marked(
           (j for j, p in enumerate(content) if p.get("type") == "text"),
           default=None,
       )
-      if last is not None:
+      if last is not None and content[last].get("text"):
         marked_part = {**content[last], "cache_control": {"type": "ephemeral"}}
         out[i] = {
             **m,
@@ -580,13 +753,46 @@ def chat_usage(usage: Any) -> Any:
   if usage is None:
     return None
   details = getattr(usage, "input_tokens_details", None)
-  return types.SimpleNamespace(
+  out_details = getattr(usage, "output_tokens_details", None)
+  ns = types.SimpleNamespace(
       prompt_tokens=usage.input_tokens or 0,
       completion_tokens=usage.output_tokens or 0,
       prompt_tokens_details=types.SimpleNamespace(
           cached_tokens=getattr(details, "cached_tokens", 0) or 0
       ),
   )
+  rt = getattr(out_details, "reasoning_tokens", None)
+  if rt is not None:
+    ns.completion_tokens_details = types.SimpleNamespace(reasoning_tokens=rt or 0)
+  return ns
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+  if isinstance(obj, dict):
+    return obj.get(name, default)
+  return getattr(obj, name, default)
+
+
+def reasoning_tokens(usage: Any) -> int:
+  """Extracts reasoning / thinking token count when reported by the endpoint."""
+  if usage is None:
+    return 0
+  extra = _field(usage, "model_extra", None) or {}
+  for attr in ("completion_tokens_details", "output_tokens_details"):
+    details = _field(usage, attr, None)
+    if details is None and isinstance(extra, dict):
+      details = extra.get(attr)
+    if details is not None:
+      val = _field(details, "reasoning_tokens", None)
+      if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+        return int(val)
+  for key in ("thoughts_token_count", "reasoning_tokens"):
+    val = _field(usage, key, None)
+    if val is None and isinstance(extra, dict):
+      val = extra.get(key)
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+      return int(val)
+  return 0
 
 
 def usage_counts(usage: Any) -> tuple[int, int, int, int]:
@@ -594,16 +800,32 @@ def usage_counts(usage: Any) -> tuple[int, int, int, int]:
 
   Reads the cache counts from `prompt_tokens_details` and, as Claude proxies
   give them, from `cache_read_input_tokens` and `cache_creation_input_tokens`.
-  A prompt count that is smaller than what was read from or written to the
-  cache excludes them (as the Anthropic API does), so they are added.
+  Detects native Anthropic usage (`input_tokens` without `prompt_tokens`) so
+  cached and written tokens are always added even when `input_tokens >= cached +
+  written`. For OpenAI-shaped responses, adds them only when `prompt_tokens` is
+  smaller than `cached + written`.
   """
   if usage is None:
     return 0, 0, 0, 0
-  extra = getattr(usage, "model_extra", None) or {}
-  details = getattr(usage, "prompt_tokens_details", None)
-  cached = getattr(details, "cached_tokens", 0) or extra.get("cache_read_input_tokens", 0) or 0
-  written = extra.get("cache_creation_input_tokens", 0) or 0
-  prompt = getattr(usage, "prompt_tokens", 0) or 0
-  if USAGE_UNIFIED and prompt < cached + written:
-    prompt += cached + written
-  return prompt, cached, written, getattr(usage, "completion_tokens", 0) or 0
+  extra = _field(usage, "model_extra", None) or {}
+  details = _field(usage, "prompt_tokens_details", None)
+  held = _field(details, "cached_tokens", 0) if details is not None else 0
+  cached = held or _field(usage, "cache_read_input_tokens", 0) or extra.get("cache_read_input_tokens", 0) or 0
+  written = _field(usage, "cache_creation_input_tokens", 0) or extra.get("cache_creation_input_tokens", 0) or 0
+  raw_prompt = _field(usage, "prompt_tokens", None)
+  raw_input = _field(usage, "input_tokens", None)
+  if raw_input is None and isinstance(extra, dict):
+    raw_input = extra.get("input_tokens")
+  if raw_prompt is None and raw_input is not None:
+    # Native Anthropic usage: `input_tokens` always excludes cached and written tokens.
+    prompt = (raw_input or 0) + cached + written
+  else:
+    prompt = raw_prompt or 0
+    if prompt < cached + written:
+      prompt += cached + written
+  out = _field(usage, "completion_tokens", None)
+  if out is None:
+    out = _field(usage, "output_tokens", None)
+  if out is None and isinstance(extra, dict):
+    out = extra.get("output_tokens")
+  return prompt, cached, written, out or 0

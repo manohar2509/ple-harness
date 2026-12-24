@@ -12,43 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Time budget: the early-draft reminder and the closing summary."""
+"""Time budget: the closing summary when time runs out."""
 
 from __future__ import annotations
 
 import openai
 import taskbridge
-from config import DRAFT_AFTER_CALLS, DRAFT_NOTE, SIDE_EFFORT
+from config import SIDE_EFFORT
 from core.gateway import CutOff, OutOfTime, StreamBadRequest, StreamCut
-from core.util import visible
+from core.util import drop_tool_markup, visible
 
 
 class Budget:
-  """Time budget: the early-draft reminder and the closing summary."""
+  """Time budget: the closing summary when time runs out."""
 
-  def draft_note(self, started_with: float | None) -> str:
-    """Returns the first-draft reminder when it is due, else an empty string.
+  def closing_margin(self) -> float:
+    """Seconds kept for the closing summary, sized from side-call latency when available.
 
-    It is due once after `DRAFT_AFTER_CALLS` turns with tool calls, and once when half of
-    the task's time has gone.
-
-    Args:
-      started_with: Seconds left when the task started, or `None`.
+    Uses the median of the last five side calls (falling back to worker calls),
+    capped tightly at min(360, time_total / 10) so slow high-effort worker calls
+    do not abort work 10-12 minutes early.
     """
-    self.tool_calls_run += 1
-    left = self.session.time_left()
-    if not DRAFT_AFTER_CALLS:
-      return ""
-    if self.tool_calls_run == DRAFT_AFTER_CALLS:
-      return DRAFT_NOTE
-    if started_with and left is not None and not self.half_time_noted:
-      if left < started_with / 2:
-        self.half_time_noted = True
-        return DRAFT_NOTE
-    return ""
+    side_recent = sorted(getattr(self, "side_call_seconds", ()) or ())
+    recent = side_recent or sorted(self.call_seconds)
+    if not recent or not self.time_total:
+      return self.margin_floor
+    cap = min(360.0, self.time_total / 10)
+    return max(self.margin_floor, min(2 * recent[len(recent) // 2], cap))
 
   async def finish(self, why: str) -> str:
-    """Prompts the model for a final summary without tools when time is up.
+    """Asks the model for its final summary, without tools, when time is up.
 
     Args:
       why: Reason string prepended to the wrap-up prompt.
@@ -56,38 +49,33 @@ class Budget:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
-    if self.reserve is None:
-      # A successful closing summary cannot retroactively establish that the
-      # interrupted work finished. Preserve the reason even when prose is fluent.
-      self.termination_reason = "work stopped before normal completion was confirmed (" + why[:160].rstrip(".") + ")"
+    left = self.session.time_left()
+    # Avoid invoking last_version() -> passes() -> limits.py once inside the
+    # closing margin, where it can consume the remaining time needed to summarize.
+    if left is None or left > max(240.0, getattr(self, "finish_margin", 0.0) + 60.0):
+      try:
+        if await self.last_version():  # the files are the last ones that passed, and their answer is complete
+          return self.session.final_message
+      except taskbridge.TaskError:
+        pass
+    # a closing summary cannot show that the interrupted work was finished
+    self.termination_reason = "work stopped before normal completion was confirmed (" + why[:160].rstrip(".") + ")"
     self.messages.append({
         "role": "user",
         "content": (
-            f"{why} Stop working now and answer with your final "
-            "summary: what you delivered, where, and the key results."
+            f"{why} Stop working now and answer with your final summary: the"
+            " direct answers and key results, each deliverable and where it is,"
+            " and anything left unfinished."
         ),
     })
     left = self.session.time_left()
-    if self.reserve is not None:
-      # the reviewer's verdict, within what it may use
-      try:
-        return visible(
-            (await self.complete(
-                tool_choice="none",
-                reserve=max(self.reserve - 120, 0),
-                head=None,
-                effort=SIDE_EFFORT or None,
-            )).text
-        )
-      except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
-        return ""
-    # the summary call gets taskbridge.time_share(left, 30) seconds, and at
-    # least 5
+    # the summary call gets taskbridge.time_share(left, 30) seconds, and at least 5,
+    # clamped so reserve never goes negative past the hard deadline.
     reserve = (
-        0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+        0 if left is None else max(0.0, left - max(5.0, taskbridge.time_share(left, 30)))
     )
     try:
-      text = visible(
+      text = drop_tool_markup(visible(
           (
               await self.complete(
                   tool_choice="none",
@@ -96,7 +84,7 @@ class Budget:
                   effort=SIDE_EFFORT or None,
               )
           ).text
-      )
+      ))
     except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
       text = ""
     if not text:

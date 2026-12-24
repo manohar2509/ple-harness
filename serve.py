@@ -21,7 +21,7 @@ provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
-Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
+Optional environment variables: `MAX_OUTPUT_TOKENS` (default `65536` for Gemini, else `32000`),
 `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 """

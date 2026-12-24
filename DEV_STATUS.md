@@ -1,5 +1,247 @@
 # Development status
 
+**24 December, after review 7 (uncommitted): the outside edits checked, and hard limits that slipped through.** The review is
+in `../DEEP_REVIEW_7_2026-12-24.md`. No paid call was made for it. Another tool edited most modules at 20:24; its sound
+changes stay, its regressions are repaired. Changed since, each generic:
+
+- **Scripts for the container** (`LIMITS_SCRIPT`): they cannot import harness modules. Constants go in with `repr(...)`.
+- **The task's own rules** (`rules` in `stages/limits.py`): a sentence of the task that orders or forbids something, is not about
+  the papers to hand in, and that no line of the checker holds, is named once.
+- **A broken limit that stays** goes back once more, in short (`LIMITS_STILL`), then the answer stands.
+- **A checker that tests less than before** is told so (`weaker_tests`).
+- **Clause numbers** (`clause_words`, `same_clause` in `checks.py`): the number of a revision is no clause.
+- **Prompts:** coverage both ways, one requirement to a register row, the document's own figure.
+
+30 of 30 suites pass. Not measured on Gemini.
+
+**24 December, after review 6 (uncommitted): why the scores stay below 0.4.** The review is in
+`../DEEP_REVIEW_6_2026-12-24.md`. No paid call was made for it. Changed, each generic:
+
+- **The register first** (`stages/basis.py`, new; `BASIS_FIRST=0` turns it off): where the task asks for a
+  register, the start notes ask for it as a step of its own before the design, in
+  `/tmp/ple_work/requirements.tsv`. The harness compares the file with the documents as soon as it is written
+  (four versions at most) and asks for it after 10, 20 and 40 turns without it. Both notes also name the current
+  documents that use the task's words and that no call has opened yet. In the paid run the model wrote
+  the register inside its build script and had 26 of the 39 must-have rows.
+- **Long results** (`page` in `core/tools.py`, `guard` in `core/context.py`, `clip_lines` in `core/util.py`): 60,000
+  characters each and 160,000 a turn on a wide window (24,000 before). A read ends at a whole line and says where to go
+  on; the output of a command or an app tool names the lines it leaves out and the call that shows them. In the paid run
+  11 results were cut and the model opened none of the saved copies.
+- **Clause texts** (`clauses.py`): up to 1,000 characters in the first list (220 before), " …" where a text is cut.
+- **Regulations** (`regulation` in `clauses.py`): marks that run on in the line of a heading, appendices, roman
+  numerals, headings of PDF pages, codes with their own numbers inside a section. Paragraph letters out of order in
+  the regulation files of the development tasks: 24% before, 8% now, nearly all of them in PDFs with two columns. A
+  paragraph that a paper cites by its number is on the first list.
+- **Register check** (`checks.py`): a document is recognized by its number ("SDC-02 Rev 2"), one section of a
+  specification is not taken for the next one, exponents, shares, circuit names and pairs of coordinates are read as
+  what they are, and each piece of advice goes out only with the fault it belongs to.
+
+Tested without a paid model: 30 of 30 suites (`tests/test_basis.py` is new). A whole run on
+`roof-deck-design` with a Sonnet stand-in scored 0.27: one hard limit failed (zones over roof openings) and six met
+limits had no accepted register row (review 6, section 6). Not measured on Gemini.
+
+**24 December, after the paid run of review 5 (uncommitted).** One run of the electrical routing
+study on Gemini 4 Hydrogen: **0.361** (0.336 before), $10.24. The best version on the way scored 0.479
+offline. Causes and numbers: `../DEEP_REVIEW_5_2026-12-24.md`, section 7. Changed since, each generic:
+
+- **Register hints** (`checks.py`): a hint never asks to replace a figure by words. It did, and the
+  worker damaged 21 right rows.
+- **Register guard** (`checks.py`, `rows_lost`): the finish check compares the register with what the
+  last check saw, and names rows and figures that a rewrite took out. That earns up to two more finish
+  rounds (`takebacks` in `stages/quality.py`). The whole list of open clauses goes out only until the
+  register has grown from it.
+- **Limits check** (`stages/limits.py`): a listed limit counts as tested only when a line of the
+  checker cites its clause, or holds its number in the same words. A line that quotes several bounds and
+  tests one is sent back, unless another line of the same clause tests the rest. A line that prints only
+  yes or no measures none of the figures in its words. `LIMITS_FORM` asks for one line for each bound, and
+  for a test of each part alone where two parts of the delivery describe the same thing. The words that
+  allow an exception count wherever the line quotes them, a worst item beyond its bound is also seen in
+  the value/bound form that Gemini writes, and a chosen length exactly on its bound gets a hint. What meets
+  its limit only by an exception is named once, to be avoided where that costs little. Points on lines that
+  the worker adds later go along with the next note.
+- **Improvement round** (`stages/improve.py`): **off by default now** (`IMPROVE=1` turns it on). In the
+  seven runs and tests where it took place, the best measured gain was 0.004, and twice a cheaper design
+  broke a limit that the worker's checker did not see (-0.06 each, also with a note that weighs the saving
+  against the risk). The hint at
+  the start (`OBJECTIVE_HINT`) still asks to compare designs before building, and to take none that needs
+  an exception.
+- **Scored quantity** (`stages/limits.py`, `scored_words`): the first side call also names the sentence
+  that ranks valid results by a quantity. Code takes it only when it stands in the task. It starts the
+  improvement round where the fixed wording (`OBJECTIVE`) sees nothing.
+- **Independent check** (`stages/recheck.py`): limits on what is built first, copied values last; it
+  starts from the requirements list and is told when half of its calls are used and when six are left. It
+  also names what passes only by an exception, and leaves out that another design would be cheaper.
+
+Tested without a paid model: 29 of 29 suites. The new tests for the first three fail on the old code. On
+the 29 public instructions the wider wording changes one result, the one that was missed. Free tests with
+Sonnet stand-ins, which got the package of the paid run and the harness's new notes, graded offline:
+0.361 to **0.568**, four of five graded circuits inside every limit (two before). One task, one run for
+each way. Not measured on Gemini.
+
+**24 December, after review 5 (uncommitted):** the review is in
+`../DEEP_REVIEW_5_2026-12-24.md`. No paid call was made for it. Built, each generic (nothing reads a
+grader or knows a task):
+
+- **File reader** (`readers.py`): text copies that keep the form of each kind of engineering
+  file: tables row by row, layers and positions on drawings, sections and storeys in building
+  models, solids and assemblies, real dates and units in workbooks, form values, comments. The
+  scan, `read_file` and the finish checks share it. Blind test on copies alone: 65 of 104
+  questions before, 93 after.
+- **Drawings to look at:** `view_image` also takes DXF, Office files, SVG and a picture inside a
+  Word file, and a part of a page (`region`).
+- **Independent check** (`stages/recheck.py`): once, after the search for a better design, a
+  second agent with a context of its own takes only the delivered choices and works the deciding
+  results out again. `RECHECK=0` turns it off.
+- **Reviewer:** two lists (doubts, and answers that are missing or only implied), then a
+  comparison of the answers before and after (`KEPT_CHECK`). On the fire-test memo the old
+  reviewer lowered the score from 0.77 to 0.63; the new one keeps it at 0.77.
+- **Two readings of a rule:** the note after the independent check says what to do: meet both
+  unless the documents rule the stricter one out, it breaks another limit, or it costs more than a
+  fifth.
+- **Prompt:** each answer in its own sentence; of each finding and decision the rule, why, what
+  follows, and who has to do what.
+- **Improvement round:** leaves a design alone where every design that meets the rules earns the
+  full score, and keeps margins on limits that rest on the worker's own analysis.
+- **Requirements list:** a document's own title is no clause, nor is a sentence that wraps just
+  before a number ("specified in UFC" / "3-501-01. The ..."); words in a clause's title count more
+  when a long standard is searched. Every numbered note of a drawing and the property sets of
+  building models are on it. It holds 254 of the 281 hard rows of ten development tasks (90%).
+- **Register check:** names rows with a thousands comma ("$310,000" can be read as 310 and 0) and
+  rows on a model without a value, and takes "Note 1" and "Table 1" for two clauses.
+- **Limits check:** a limit restated in short words passes when its figure and words stand
+  together in the source.
+- **Small ones:** a note that quotes a building model is no longer cut as one; the harness's own
+  files moved to `/tmp/ple_work/saved`, since a worker chose the old name for its delivery.
+
+Tested without a paid model: 29 of 29 suites, scans of 23 workspaces in six container families,
+and whole runs by isolated subagents (Sonnet as the worker): electrical wire schedule 0.893, civil
+site model 1.000, structural diaphragm 0.305, fire-test memo 0.769, permission memo 12 of 13
+criteria. The register check came after these runs. The paid run above is the only one of this version
+on Gemini.
+
+The structural development task cannot show progress: its grader gives wall line E2 a normal that
+points into the building, so a correct analysis fails its reaction checks (review 5, section 4).
+
+**23 December, after review 4 (uncommitted):** the review is in
+`../DEEP_REVIEW_4_2026-12-23.md`. All of its fixes are built, each generic (no task's
+grader is read, and nothing is tuned to one development task):
+
+- **Contact test** (`solids.py`): for tasks that want a 3D model free of clashes. It lists
+  every pair of solids that touch or overlap by any amount. The worker has the same test,
+  and the harness runs it at the finish. On the two zero-scoring packages it finds 15 and
+  22 pairs, and none on the same designs with 3 mm gaps.
+- **Requirements list** (`clauses.py`): the clauses that set a requirement, from the
+  project's documents and the standards the register cites. A register that leaves some out
+  is sent back with their names. It holds 242 of the 281 rows (86%) that the graders of ten
+  development tasks look for.
+- **Long history:** Gemini compacts at 800,000 tokens instead of 400,000, thought signatures
+  are no longer counted as text, up to 90 pictures stay in view, and the notes carry every
+  limit and what the drawings show.
+- **Replies cut off at the output limit:** the limit is 65,536 tokens on Gemini; a reply that
+  went to thinking alone is asked for again in one small step.
+- **Limits check:** stricter on exceptions, on checkers that stop early and on delivered files
+  that were never opened; it goes on while each round leaves fewer points open.
+- **Improvement round** (`stages/improve.py`): where the task scores a quantity, the passing
+  version is saved, clearly different designs are asked for, and the worker's own checker picks
+  the better one. (Off by default since 24 December.)
+- **Reviewer:** with a wide window it reads the project's documents, the drawings and the
+  requirements the register leaves open.
+- **Reading:** IFC text, deleted Word text, sheet names in prefixed workbooks, picture pages
+  inside text PDFs, more DXF text.
+- **Runtime faults:** repeated tool-call ids, refused effort levels, over-long requests, clean
+  403/404 results that may be sent again, loops of the same call, an outdated final answer.
+
+Tested without a model: 29 of 29 parts of the test suite (382 scenario checks), `kit check`
+with a stand-in, the limits check on four saved packages in their own containers, and a whole
+scripted run of the mechanical task, where a broken last version was replaced by the saved one.
+
+**Paid run of that version (mechanical, 23 December): 0.9255**, after 0.000 twice. About $3.77 at
+Google's listed prices, 33 minutes, 81 model calls. One run of one task; the files are in
+`../pilot-runs-2026-12-23/mechanical-after-review4-fixes/`.
+
+| Run | Score | Overlapping pairs | Route | Rule violations | Cost |
+|---|---:|---:|---:|---:|---:|
+| Pilot | 0.000 | 15 | 226.5 m | 6.7% | $2.66 |
+| Rerun | 0.000 | 22 | 393.0 m | 8.2% | $3.14 |
+| After review 4 | 0.9255 | 0 | 193.7 m | 7.4% | $3.77 |
+
+- The first complete version already graded 0.922 offline: no overlaps (1.5 mm gaps, and the
+  contact test inside the model's own checker) and shared branches, 244.8 m.
+- Improvement round 1 found one branch for each pair of rows: 193.7 m. Round 2 found nothing
+  better and changed no file. The two rounds cost $0.56, the reviewer $0.26 (no doubt raised).
+- What is left cannot be won from the task text: 16 of the 21 violations are sprinkler heads that the
+  drawings place low, 5 are a 300 mm access rule that the task does not state.
+- Since that run only the wording of the improvement note changed: the final answer is to be
+  written for a reader who has seen no earlier version.
+
+Not measured with this version: the electrical (0.336) and structural (0.257) pilots, which the
+requirements list is meant to help, and any rubric or application task.
+
+**23 December, after the four Gemini 4 Hydrogen pilots (uncommitted):** the pilots
+scored 0.257 (structural), 1.000 (civil), 0.336 (electrical) and 0.000 (mechanical),
+mean 0.398. The review of those runs is in `../DEEP_REVIEW_3_2026-12-23.md`. Built since:
+
+- **Limits check** (`stages/limits.py`): the model writes a checker that opens the
+  delivered files; the harness runs it at the finish and sends broken, untested and
+  unexplained limits back.
+- **Register:** the prompt asks for title plus file name and plain digits; the check
+  compares values as numbers and lists current files that no row cites.
+- **Finish rounds:** formulas are judged by what the task asks, a note goes back once,
+  and a leftover file fault no longer keeps the reviewer from running.
+- **Workbooks:** every value stays under its own header, and a formula without a stored
+  value is shown as the formula (0 of 211,000 rows misplaced on the development inputs).
+- **What the side checks see:** every sheet and file once, PDFs included, with any cut
+  stated. Before, the electrical workbook lost four sheets and each zipped file showed twice.
+- **Entry:** `submission.yaml` declares `google-cloud/gemini-4-hydrogen`.
+- **Small ones:** an effort level refused for a side call no longer turns effort off for
+  the whole run, and images the task names are opened first.
+
+Tested without a model: all suites, `kit check` with a scripted stand-in, and replays on
+the four saved packages.
+
+**One paid rerun since (mechanical, 23 December): 0.000 again**, about $3.14 at Google's listed prices. The model's
+checker was honest and every limit passed, but its 22 joints overlap by 1 mm, inside the
+task's 2 mm allowance, and the grader counts any contact. With 3 mm gaps the same design
+scores 0.609. The three causes found then (no contact test, no search for a better design,
+history summarised too early) are fixed; see above.
+
+**18 December lean redesign (uncommitted):** the harness is now one loop. Removed:
+
+- the reviewer;
+- the requirement ledger and the state store;
+- snapshots and the incumbent;
+- the completion audit;
+- the separate finish gates (unread documents, instruction, read guard, claims);
+- about 130 environment switches.
+
+Six model settings remain, plus the endpoint's three (`MODEL_NAME`,
+`MODEL_BASE_URL`, `MODEL_API_KEY`). Added:
+
+- a short system prompt;
+- a `todo` checklist tool, kept across compaction and checked at the finish;
+- one finish check in code, of at most 2 rounds;
+- direct MCP tools up to 128;
+- tool-result and inventory sizes taken from the context window.
+
+Code is down from 10,196 lines to 6,899. Offline results: 17/17 suites pass, with
+298 scenario checks. `kit check` with a scripted local model passes build, model,
+listen, smoke, MCP and cancel. No paid or real-model run has been made, so the
+score is unmeasured. The previous harness is saved in
+`../backups/ple-harness-before-lean-20261218/`.
+
+**18 December current review:** the user approved a $67 total estimated-spend
+ceiling; the estimate before the matched sample comparison was $59.83.
+Run 17 measured five tasks (mean 0.019231). Run 18 measured four tasks
+(subset mean 0.003896); fire was cancelled before grading and is unmeasured.
+The current uncommitted profile uses high worker effort, ledger off and reviewer
+inspection cap 14, unlike run 18's medium/ledger-on/review-24 configuration.
+New fixes cover stale context retries, reviewer memory namespaces, truthful
+working-state checks and model-facing source coverage. See section 9 of
+`../HARNESS_DEEP_REVIEW_2026-12-17.md` and the current comparison reports under
+`../review-live-2026-12-17/`. The notes below are historical snapshots; their
+earlier budgets, authorizations and unmeasured statements do not supersede this
+update. Live comparison results will be recorded separately from offline tests.
+
 **17 December follow-up:** local repairs after run 16 address warning-corrupted
 check JSON, an oversized ZIP omitted by export, audit acceptance of UNKNOWN/open
 requirements, mixed-repair rollback, and reviewer loops. The full historical
@@ -19,8 +261,8 @@ competition-ready entry.
 - Based on Google's `custom-openai` sample at PLE commit
   `5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2`; protocol, dependencies and agent
   stages have since changed.
-- The entry declares `google-cloud/gpt-oss-120b`. Confirm the currently supported
-  final model before release. Local Qwen, Bedrock gpt-oss, and GLM-5 trials are
+- The entry declares `google-cloud/gemini-4-hydrogen` (since 2026-12-23; before that
+  `google-cloud/gpt-oss-120b`). Local Qwen, Bedrock gpt-oss, and GLM-5 trials are
   development evidence; GLM-5 trials do not validate a different final model.
 - The original 29-task baseline mixed 14 measured cases, 12 image-build failures
   and three not-run tasks. Its mean was 0.007964. The measured subset still had

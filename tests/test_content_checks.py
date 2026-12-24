@@ -364,17 +364,177 @@ def docx_bytes(prefix):
     with zipfile.ZipFile(b, "w") as z:
         z.writestr("[Content_Types].xml", "<Types/>"); z.writestr("_rels/.rels", "<Relationships/>"); z.writestr("word/document.xml", doc)
     return b.getvalue()
-for prefix, bad in (("ns0", True), ("w", False)):
+for prefix in ("ns0", "w"):
     d, task, start = workspace()
     os.makedirs(os.path.join(task, "output"), exist_ok=True)
     open(os.path.join(task, "output", "sec.docx"), "wb").write(docx_bytes(prefix))
     r = run(d, start, "Write output/sec.docx.", task)
-    check(f"a docx using the {prefix}: prefix " + ("is a fault" if bad else "passes"),
-          any("non-standard XML prefix" in x for x in r) == bad, str(r)[:300])
+    check(f"a docx using the equivalent {prefix}: namespace prefix passes",
+          not any("non-standard XML prefix" in x for x in r), str(r)[:300])
 d, task, start = workspace()
 write_zip(os.path.join(task, "output", "submission.zip"), {"basis.md": "Quantity: UNRESOLVED\nNothing else is open here, the load is 12 psf from survey.\n"})
 r = run(d, start, INSTR, task)
 check("a bare UNRESOLVED value is a fault", any("UNRESOLVED marker" in x for x in r), str(r)[:300])
+
+# --- cross-file consistency, Total rows and round lump sums
+LEDGER = [["line", "quantity", "unit", "material_usd", "labor_usd", "amount_usd"],
+          ["Conductor", "25847", "ft", "85000", "18000", "103000"], ["Terminations", "148", "each", "8000", "4500", "12500"],
+          ["Raceway", "1850", "ft", "12000", "15000", "27000"], ["Tray", "524", "ft", "8500", "6200", "14700"],
+          ["Total", "", "", "", "", "160000"]]
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {
+    "calc_book.xlsx": workbook({"front_sheet": [["parameter", "value"], ["total_usd", "157200"]], "cost_ledger": LEDGER}),
+    "design_basis.md": '```json\n{"cost": {"total_usd": 147708}}\n```\nThe package is designed.\n' * 3})
+r = run(d, start, "Write `output/submission.zip`.", task)
+check("a Total row that is not the sum of its rows is a fault", any("rows above it add up to 157200" in x for x in r), str(r)[:400])
+check("the same key with different values in two files is a fault",
+      any("disagree on total" in x and not x.startswith("CHECK") for x in r), str(r)[:400])
+check("round lump-sum costs are a note", any(x.startswith("CHECK") and "round lump sums" in x for x in r), str(r)[:400])
+d, task, start = workspace()
+good = [["line", "quantity", "unit_usd", "amount_usd"], ["Conductor", "2584", "4.37", "11292.08"], ["Lugs", "148", "23.15", "3426.2"],
+        ["Conduit", "1850", "7.91", "14633.5"], ["Tray", "524", "31.07", "16280.68"], ["Total", "", "", "45632.46"]]
+write_zip(os.path.join(task, "output", "submission.zip"), {
+    "calc_book.xlsx": workbook({"front_sheet": [["parameter", "value"], ["total_usd", "45632.46"]], "cost_ledger": good}),
+    "design_basis.md": '```json\n{"cost": {"total_usd": 45632.46, "vd_limit_pct": 3}}\n```\nThe package is designed.\n' * 3})
+r = run(d, start, "Write `output/submission.zip`.", task)
+check("a consistent computed package raises nothing new",
+      not any(k in x for x in r for k in ("disagree on", "add up to", "round lump")), str(r)[:400])
+
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {
+    "quantities.xlsx": workbook({"lengths": [["run", "length_ft"], ["A", "120"], ["B", "80"], ["Total", "200"]]}),
+    "costs.xlsx": workbook({"ledger": [["line", "amount_usd"], ["A", "1234.56"], ["B", "789.01"], ["Total", "2023.57"]]})})
+r = run(d, start, "Write `output/submission.zip`.", task)
+check("a length total and a cost total in different files are not compared",
+      not any("disagree on total" in x for x in r), str(r)[:400])
+d, task, start = workspace()
+write_zip(os.path.join(task, "output", "submission.zip"), {
+    "pf.xlsx": workbook({"loads": [["load", "kw", "power_factor"], ["A", "10", "0.9"], ["B", "20", "0.8"], ["Total", "30", "0.83"]]})})
+r = run(d, start, "Write `output/submission.zip`.", task)
+check("a Total row that averages a non-money column is not a fault",
+      not any("add up to" in x and not x.startswith("CHECK") for x in r), str(r)[:400])
+
+# --- the register audit: superseded only by path, the rest notes, and the task's own limits
+def run_audit(d, start, instruction, task_root):
+    cmd = checks.command(d, start, instruction, True, task_root, True)
+    cmd = cmd.replace(checks.START_MANIFEST, "/nonexistent/start_manifest.json").replace("> " + checks.REPORT_PATH, "")
+    out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, cwd=d)
+    return json.loads(out.stdout.strip().splitlines()[-1]) if out.stdout.strip() else ["NO OUTPUT: " + out.stderr[-500:]]
+
+def register_workspace(rows, docs):
+    d, task, start = workspace()
+    copies = []
+    for rel_path, text in docs.items():
+        os.makedirs(os.path.dirname(os.path.join(task, rel_path)), exist_ok=True)
+        open(os.path.join(task, rel_path), "w").write(text)
+        copy = os.path.join(checks_text_root(), rel_path + ".txt")
+        os.makedirs(os.path.dirname(copy), exist_ok=True)
+        open(copy, "w").write(text)
+        copies.append(copy)
+    MADE.extend(copies)
+    head = "req_id,document,clause,requirement,value,unit\n"
+    open(os.path.join(task, "output", "constraint_register.csv"), "w").write(head + "".join(rows))
+    return d, task, start
+
+def checks_text_root():
+    return "/tmp/ple_work/text"
+
+G001 = ("G-001 CODE OF RECORD AND GENERAL NOTES\nSUPERSEDED SHEETS AND STANDARDS ARE RETAINED FOR REFERENCE ONLY.\n"
+        "1. CODES OF RECORD: NFPA 70 2023.\n2. VOLTAGE DROP: 3 PERCENT FEEDERS.\n")
+docs = {"project/drawings/G-001_general_notes.txt": G001,
+        "project/owner/EDS-26_rev2_SUPERSEDED.txt": "EDS-26 Rev 2. 5.3.2 Earth ambient 25 C.\n",
+        "project/owner/EDS-26_rev4.txt": "EDS-26 Rev 4. 5.3.2 Earth ambient is the annual mean plus 3 K.\n"}
+rows = ["R1,G-001_general_notes.txt,1,codes of record,2023,\n",
+        "R2,G-001_general_notes.txt,2,voltage drop,3,%\n",
+        "R3,EDS-26_rev2_SUPERSEDED.txt,5.3.2,earth ambient,25,C\n",
+        "R4,EDS-26_rev4.txt,5.3.2,earth ambient,27.4,C\n",
+        "R5,EDS-26_rev4.txt,9.9.9,earth ambient,3,K\n",
+        "R6,EDS-26_rev4.txt (Rev 2 superseded),5.3.2,earth ambient,3,K\n"]
+d, task, start = register_workspace(rows, docs)
+r = run_audit(d, start, "Write `output/constraint_register.csv`.", task)
+faults = [x for x in r if not x.startswith("CHECK: ")]
+notes_ = [x for x in r if x.startswith("CHECK: ")]
+check("register: a current document that mentions superseded sheets is not called superseded",
+      not any("G-001" in x and "superseded" in x.split("G-001")[1][:80] for x in faults), str(r)[:600])
+check("register: a file whose name marks it superseded is a fault",
+      any("row 4 cites 'EDS-26_rev2_SUPERSEDED.txt'" in x for x in faults), str(faults)[:400])
+check("register: a derived value is a note that keeps the row",
+      any("value 27.4" in x and "Keep these rows" in x for x in notes_) and not any("27.4" in x for x in faults), str(r)[:600])
+check("register: that note never asks for words in the place of a figure",
+      any("leaves its figure to a drawing" in x and "Never put words in the place of a figure" in x for x in notes_), str(notes_)[:900])
+check("register: a clause not found is a note, not a fault",
+      any("clause '9.9.9'" in x for x in notes_) and not any("9.9.9" in x for x in faults))
+check("register: a document cell that says 'superseded' is a note",
+      any("row 7: the document cell says 'superseded'" in x for x in notes_), str(notes_)[:500])
+check("register: no finding asks to delete a row except for a superseded file",
+      not any(checks.re.search(r"\b(delete|remove)\b", x) for x in r) and all("drop" not in x for x in notes_), str(r)[:300])
+check("register: a short register gets a note to register more",
+      any("the register has only 6 rows" in x for x in notes_))
+
+many = ["R%d,EDS-26_rev4.txt,5.3.2,earth ambient,3,K\n" % i for i in range(1, 41)]
+many[0] = "R1,EDS-26_rev4.txt,5.3.2; 5.3.3; 5.4; 5.5,earth ambient,3,K\n"
+many[1] = "R2,EDS-26_rev4.txt,5.3.2,1 2 3 4 5 6 7 8 9 10,3,K\n"
+d, task, start = register_workspace(many, docs)
+LIMITS = ("Write `output/constraint_register.csv`. One document per row, at most three clauses and at most eight"
+          " numbers in a row. At most 30 rows are judged.")
+r = run_audit(d, start, LIMITS, task)
+faults = [x for x in r if not x.startswith("CHECK: ")]
+check("register: the task's own row cap is a fault", any("has 40 rows, but the task reads only 30" in x for x in faults), str(r)[:500])
+check("register: more clauses in a row than the task credits is a fault",
+      any("row 2 cites 4 clauses, more than the 3" in x for x in faults), str(faults)[:500])
+check("register: more numbers in a row than the task credits is a note",
+      any(x.startswith("CHECK: ") and "row 3: about 11 numbers" in x for x in r), str(r)[:700])
+check("register: no short-register note for 40 rows", not any("has only" in x for x in r))
+r = run_audit(d, start, "Write `output/constraint_register.csv`.", task)
+check("register: without published limits, 40 rows and a 4-clause row are notes only",
+      not any("register:" in x and not x.startswith("CHECK: ") for x in r) and any("4 clauses in one cell" in x for x in r), str(r)[:500])
+
+# --- numbers are compared as values, file names are found inside brackets, and a summary proves nothing
+docs = {"project/owner/OBD_basis_of_design.txt": "OBD Rev 3. 4.2 Replacement value is $310,000 and the premium is $2.850 per sf. Provide 1-1/2 in cover and three bars.\n",
+        "project/survey/SUE-24-0117_Survey.txt": "SUE-24-0117. Quality level B utilities. The duct bank shall cross below the water main.\n",
+        "project/model/hall.ifc": "ISO-10303-21;\n", "project/data/loads.csv": "item,kw\nCRAH-1,42\n",
+        "project/specs/UFC_3-501-01_2024.txt": "2-1 The voltage shall not exceed 5 percent. The minimum size must be 250 kcmil. The limit is required.\n",
+        "project/specs/UFC_3-501-01_2016_SUPERSEDED.txt": "2-1 The voltage shall not exceed 3 percent. The minimum must be 4/0. The limit is required.\n",
+        **{f"project/borings/B-{i:02d}.csv": f"depth,n\n{i},2{i}\n" for i in range(1, 7)}}
+rows = ['R1,OBD_basis_of_design.txt,4.2,replacement value,310000; 2.85,usd\n',
+        'R2,Owner Basis of Design Rev 3 (OBD_basis_of_design.txt),4.2,cover,1.5,in\n',
+        'R3,OBD_basis_of_design.txt,4.2,bars,3,ea\n',
+        'R4,Hall model (hall.ifc),Pset_WallCommon.FireRating,rating,120,min\n',
+        'R5,Load list (loads.csv),"sheet 1, row 7",load,42,kw\n',
+        'R6,Lost standard Rev 2 (ghost.pdf),1.1,x,1,\n',
+        'R7,OBD_basis_of_design.txt,4.2,survey governs,SUE-24-0117 over C-101,\n',
+        'R8,OBD_basis_of_design.txt,4.2,wrong value,"$415,000",usd\n']
+d, task, start = register_workspace(rows, docs)
+model = os.path.join(checks_text_root(), "project/model/hall.ifc.txt")
+open(model, "w").write("IFC model summary\nEntity counts: IFCWALL 12\n")
+r = run_audit(d, start, "Write `output/constraint_register.csv`.", task)
+audit = next((x for x in r if "register audit" in x), "")
+check("register: a value without its comma and dollar sign is the document's value", "row 2" not in audit, audit[:500])
+check("register: a title with the file name in brackets names the file, a fraction is its value", "row 3" not in audit, audit[:500])
+check("register: a number the document writes as a word is found", "row 4" not in audit, audit[:500])
+check("register: a model held only as a summary is not searched for clauses or values", "row 5" not in audit, audit[:500])
+check("register: a data file has no clause numbers to look for", "row 6" not in audit, audit[:500])
+check("register: a missing file inside brackets is named alone", "row 7: 'ghost.pdf' is not a file" in audit, audit[:500])
+check("register: the digits of a designation are not a value", "row 8" not in audit, audit[:500])
+check("register: a value the document does not hold is still noted", "row 9: value 415000" in audit, audit[:500])
+check("register: the note says it can be wrong and how to write a value", "leave it as it is" in audit and "310000, not $310,000" in audit)
+more = next((x for x in r if "the register has only 8 rows" in x), "")
+check("register: current input files no row cites are listed, standards with their requirement words first",
+      "project/specs/UFC_3-501-01_2024.txt (" in more and "project/survey/SUE-24-0117_Survey.txt" in more, more[:900])
+check("register: cited and superseded files are not listed", "OBD_basis" not in more and "SUPERSEDED" not in more and "loads.csv" not in more, more[:900])
+check("register: a numbered series is one entry", "project/borings/B-01.csv to B-06.csv (6 files)" in more and "B-03" not in more, more[:900])
+rows = ['R%d,"OBD, Basis of Design Rev 3",4.2,cover,1.5,in\n' % i for i in range(41)] + ['R99,UFC 3-501-01,2-1,voltage,5,percent\n']
+d, task, start = register_workspace(rows, docs)
+r = run_audit(d, start, "Write `output/constraint_register.csv`.", task)
+more = next((x for x in r if "No row cites" in x), "")
+check("register: a document cited by its title alone counts as cited", "UFC_3-501-01_2024" not in more and "SUE-24-0117" in more, str(r)[:900])
+
+rules = checks.register_rules("Only the first 150 rows are read. A row that cites more than three clauses, or carries more than 8 numbers, is not credited.")
+check("register rules: rows, clauses and numbers read from the task's words", rules == {"rows": 150, "clauses": 3, "numbers": 8}, str(rules))
+check("register rules: 'no cap on the number of rows' gives none",
+      checks.register_rules("extra correct rows are neutral and there is no cap on the number of rows") == {})
+check("register rules: the first 400 register rows are scanned",
+      checks.register_rules("only the first 400 register rows are scanned") == {"rows": 400})
 
 print(f"\n{sum(res)}/{len(res)} passed")
 raise SystemExit(0 if all(res) else 1)

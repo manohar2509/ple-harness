@@ -1,5 +1,4 @@
-"""The system prompt, the reviewer's prompt, the task folder pattern and the intake's reference
-documents (review D3, D5, D8). No model, no network."""
+"""The system prompt, the task folder pattern and the intake's reference documents. No model, no network."""
 import json, os, re, sys
 
 HARNESS = os.environ.get("HARNESS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -12,28 +11,53 @@ res = []
 def check(name, ok, detail=""):
     res.append(ok); print(("PASS " if ok else "FAIL ") + name + (f" [{detail}]" if detail else ""))
 
-# --- the worker's prompt: read and compute before writing; gaps are marked, never invented
-fields = dict(workdir="/filesystem/task", folder_note=config.FOLDER_NOTE, mcp="", vision="", ledger="", sheets="")
+# --- the worker's prompt: short, and about the work the graders score
+fields = dict(workdir="/filesystem/task", folder_note=config.FOLDER_NOTE, image_tool=", view_image", mcp=config.MCP_DIRECT,
+              vision=config.VISION_HINT, solids="", objective="", minutes=240)
 keys = set(re.findall(r"(?<!{){(\w+)}(?!})", config.SYSTEM))
-system = config.SYSTEM.format(**{k: fields.get(k, "") for k in keys})
+check("prompt: exactly the fields the harness fills", keys == set(fields), str(sorted(keys)))
+system = config.SYSTEM.format(**fields)
+check("prompt: no field left unfilled", not re.search(r"(?<!{){\w+}(?!})", system))
 check("prompt: formats with the task folder", "each command starts in /filesystem/task, the task folder" in system, system[:200])
-check("prompt: plan, read, search, compute", all(w in system for w in ("Plan before you write", "read the project documents",
-      "search the reference documents", "Compute every number with code")))
-check("prompt: never invent; mark a gap with UNRESOLVED", "Never invent a value, a row or a result" in system
-      and "UNRESOLVED(<what is missing>)" in system)
-check("prompt: no write-before-reading lines", "limit initial discovery" not in system and "Do not reread the task instructions" not in system)
-check("prompt: scripts go to the scratch folder", config.SCRATCH_DIR in system)
-check("prompt: the markers are replaced before the end", "Replace every UNRESOLVED marker" in system)
-check("prompt: a zip holds the listed files where the task says", "a zip holds the files the task lists" in system)
-check("draft note: derived values and markers, never invented ones", "UNRESOLVED(<what is missing>)" in config.DRAFT_NOTE
-      and "never an invented" in config.DRAFT_NOTE)
-
-# --- the reviewer's prompt names the task folder and asks for evidence
-keys = set(re.findall(r"(?<!{){(\w+)}(?!})", config.REVIEW_SYSTEM))
-review = config.REVIEW_SYSTEM.format(**{k: fields.get(k, "") for k in keys})
-check("review prompt: formats with the task folder", "/filesystem/task, the task folder" in review)
-check("review prompt: looks for invented values", "invented rather than derived" in review and "UNRESOLVED" in review)
-check("review prompt: asks for the command and its output as evidence", "the command you ran and the output that shows it" in review)
+check("prompt: the tools it names", "bash" in system and "view_image" in system and "todo" in system)
+check("prompt: read the task and its files first, and the whole section around a hit", "Read the task and every file it points to" in system
+      and "/tmp/ple_work/text/<path>.txt" in system and "own documents whole" in system
+      and "read the whole section around each hit" in system)
+check("prompt: the governing revision", "work from the governing one" in system)
+check("prompt: a checklist of deliverables and requirements", "Keep a checklist with the todo tool" in system
+      and "each requirement of the task and its governing documents" in system)
+check("prompt: compute with code, never invent, no placeholders", "Compute every number with code" in system
+      and "Never invent a value" in system and "leave a placeholder, TODO or blank in a deliverable" in system)
+check("prompt: write deliverables early, where and as the task asks", "Write each deliverable early" in system
+      and "member names and folders" in system)
+check("prompt: a template is copied and filled, not rewritten", "edit a copy of it at the deliverable's path" in system
+      and "fill every blank" in system)
+check("prompt: register rows cite document and clause", "its governing document" in system and "the clause as that document numbers it" in system)
+check("prompt: the task's own register limits are respected", "Stay within any limit the task sets" in system and "60 to 200" not in system)
+check("prompt: absence is searched before it is claimed", "Before you conclude that something is absent, search for it" in system)
+check("prompt: an unknown outcome is checked before a repeat", "error[unknown outcome]" in system)
+check("prompt: vision and MCP notes appear when given", config.VISION_HINT.strip() in system and "acts on the task's application" in system)
+check("prompt: the final reply is complete and graded", "That reply is graded with your files" in system
+      and "not as a list of your last changes" in system)
+check("prompt: register values stand in plain digits, beside the document's title and file", "plain digits (310000, not $310,000)" in system
+      and "then the file name in brackets" in system)
+check("prompt: the limits checker opens the delivered files and leaves nothing out quietly", config.LIMITS_PATH in system
+      and "opens the delivered files themselves" in system and '{"item", "words"}' in system and "stricter reading" in system)
+check("prompt: live formulas are kept and recalculated with LibreOffice", "unless the task asks for live formulas" in system
+      and "recalculate the workbook with LibreOffice" in system)
+check("prompt: time is shown", "about 240 minutes" in system)
+with_solids = config.SYSTEM.format(**{**fields, "solids": config.SOLIDS_HINT})
+check("prompt: a 3D model free of clashes gets the contact test and a real gap", "/tmp/ple_work/contacts.py" in with_solids
+      and "leave a real gap of 1 to 3 mm" in with_solids and "contacts.py" not in system and len(config.SOLIDS_HINT) < 900)
+hint = config.OBJECTIVE_HINT.format(quote="Lowest cost wins.")
+check("prompt: a scored quantity asks for several designs and for its total", "several clearly different designs" in hint
+      and '{"objective": "what the task counts", "value": 1234.5, "unit": "m", "better": "lower"}' in hint and "Lowest cost wins." in hint
+      and "objective" not in system and len(hint) < 850, str(len(hint)))
+check("prompt: delivered drawings are looked at", "Look at each drawing, figure and PDF you deliver" in system)
+# the note on the task's applications is only in the prompt of a task that has them
+check("prompt: short", len(system) - len(config.MCP_APPS) < 6700, str(len(system)))
+check("prompt: the applications note is short and in the prompt", len(config.MCP_APPS) < 260 and config.MCP_APPS in system
+      and config.MCP_APPS in config.MCP_CATALOG, str(len(config.MCP_APPS)))
 
 # --- the task folder, as the instructions write it
 for text, want in [
@@ -63,7 +87,6 @@ check("intake: a long standard and a library folder are reference material", kin
       and kinds["library/handbook.pdf"] and not kinds["project/schedules/loads.xlsx"], str(kinds))
 check("intake: the project documents lead the key list", [d["path"] for d in new.key][:2] == ["project/schedules/loads.xlsx", "project/memo.pdf"],
       str([d["path"] for d in new.key]))
-check("intake: reference documents are not counted unread", all(not d["reference"] for d in new.unread()), str([d["path"] for d in new.unread()]))
 check("intake: the note says to search reference documents", "[reference: search it] criteria/UFC_3-501-01.pdf" in new.note())
 
 # the documents the task names come first among the key documents
@@ -71,18 +94,6 @@ named = intake.Intake(json.dumps(index), 2, config.RANK_NORM_CHARS, (config.REFE
                       ["memo.pdf"])
 check("intake: a document the task names leads the key list", [d["path"] for d in named.key][0] == "project/memo.pdf",
       str([d["path"] for d in named.key]))
-
-# --- the audit's unread list: the project documents with their matching lines, never the standard
-class _A(stage_intake.Intake):
-  pass
-agent = _A()
-agent.intake = new
-listing = agent.audit_unread()
-check("audit unread: project documents with their matching lines", "project/schedules/loads.xlsx" in listing
-      and "project/memo.pdf" in listing and "matching lines" in listing, listing[:300])
-check("audit unread: the standard is not demanded", "UFC_3-501-01" not in listing)
-new.opened |= {"project/schedules/loads.xlsx", "project/memo.pdf"}
-check("audit unread: nothing once they are read", agent.audit_unread() == "")
 
 # --- the inventory: every file by folder, output/ left out, bounded with counts per folder
 import atexit, shutil, subprocess, tempfile
@@ -114,6 +125,76 @@ if dev:
                     if any(p.search(open(f).read()) for p in stage_intake.TASK_FOLDER)}
     check("task folder: exactly the 12 dev tasks that name one", named_folder == FOLDER_TASKS,
           str(sorted(named_folder ^ FOLDER_TASKS)))
+
+check("prompt: cut-off dates, stored values, read-back, rules both ways, one row a requirement",
+      all(x in system for x in (
+          "Keep to the date and the scope", "#REF!", "#NAME?", "read back what it left", "Test coverage both ways",
+          "nothing is where none may be", "as the document states it, never a result you computed",
+          "a limit met but not registered usually counts as missed", '"cannot be verified" settles nothing')), system)
+check("config: timeout split, efforts, limits margin, file arg cap",
+      config.client.timeout.connect == 30.0 and config.client.timeout.read == 1200.0
+      and config.client.timeout.write == 60.0 and config.client.timeout.pool == 30.0
+      and config.LIMITS_MIN_SEC == 900 and config.LIMITS_RUN_SEC == 420
+      and config.FINISH_MARGIN_SEC == 300 and config.FILE_ARGUMENT_BYTES == 6_000_000
+      and hasattr(config, "AUDIT_EFFORT")
+      and config.NOTES_EFFORT == (config.SIDE_EFFORT and "medium"))
+check("config: SUMMARY_PROMPT preserves receipts, paths, cutoffs and exclusions",
+      all(x in config.SUMMARY_PROMPT for x in (
+          "/tmp/ple_work/limits.py", "/tmp/ple_work/saved/",
+          "MCP mutation receipts", '`"as of"` cutoff dates', "out-of-scope exclusions",
+      )))
+check("config: the independent check starts with limits, the task's rules and exceptions",
+      all(x in " ".join(config.RECHECK_PROMPT.split()) for x in (
+          "first the limits on what is built", "openings, gaps and edges where nothing may stand", "each exception that the worker allowed",
+          "across a limit or a whole number")) and "fifth of the scored quantity" in config.RECHECK_NOTE)
+check("config: REVIEW_NOTE and REVIEW_GAPS request complete replacement answer",
+      "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_NOTE
+      and "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_GAPS)
+check("config: KEPT_PROMPT and KEPT_NOTE exclude cutoff/scope/unsupported removals",
+      all(x in config.KEPT_PROMPT for x in ("out of scope", "separate review", '"as of" cutoff date', "unsupported by source records"))
+      and all(x in config.KEPT_NOTE for x in ("out of scope", "separate review", '"as of" cutoff date', "unsupported by source records")))
+
+# --- FILE_NAME extensions and EMPTY_BINARY_WRITE false positive guard
+from core.util import named_outputs
+for ext in ("fcstd", "dwg", "step", "stp", "stl", "obj", "ply", "svg", "xlsm", "docm", "pptm"):
+    got = named_outputs(f"Write `output/model.{ext}`.")
+    check(f"FILE_NAME tracks .{ext}", got == [f"output/model.{ext}"], str(got))
+check("EMPTY_BINARY_WRITE ignores .pdf.txt false positive",
+      bool(config.EMPTY_BINARY_WRITE.search('echo "hi" > /tmp/foo.pdf'))
+      and not bool(config.EMPTY_BINARY_WRITE.search('echo "hi" > /tmp/foo.pdf.txt')))
+
+# --- PDF_RENDER clamps DPI <= 600 and -W/-H >= 1 without crashing on missing pdfinfo
+import shutil as _sh
+pdf_tmp = tempfile.mkdtemp(prefix="ple_pdf_")
+atexit.register(_sh.rmtree, pdf_tmp, True)
+fake_bin = os.path.join(pdf_tmp, "bin")
+os.makedirs(fake_bin)
+args_log = os.path.join(pdf_tmp, "args.txt")
+open(os.path.join(fake_bin, "pdfinfo"), "w").write(
+    "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then echo 'Page    1 size: 612 x 792 pts'; else echo 'Pages: 1'; fi\n"
+)
+open(os.path.join(fake_bin, "pdftoppm"), "w").write(
+    f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {args_log}\n"
+)
+os.chmod(os.path.join(fake_bin, "pdfinfo"), 0o755)
+os.chmod(os.path.join(fake_bin, "pdftoppm"), 0o755)
+# Block pymupdf/fitz so the poppler fallback runs, and give a tiny region crop
+block_py = os.path.join(pdf_tmp, "sitecustomize.py")
+open(os.path.join(pdf_tmp, "pymupdf.py"), "w").write("raise ImportError('forced fallback')\n")
+open(os.path.join(pdf_tmp, "fitz.py"), "w").write("raise ImportError('forced fallback')\n")
+env_pdf = {**os.environ, "PATH": fake_bin + ":" + os.environ.get("PATH", ""), "PYTHONPATH": pdf_tmp}
+proc = subprocess.run([sys.executable, "-c", config.PDF_RENDER, "x.pdf", "1", os.path.join(pdf_tmp, "out.png"), "2000", "0.1", "0.1", "0.1", "0.1"],
+                      capture_output=True, text=True, env=env_pdf)
+ppm_args = open(args_log).read().splitlines() if os.path.exists(args_log) else []
+r_val = float(ppm_args[ppm_args.index("-r") + 1]) if "-r" in ppm_args else -1
+w_val = int(ppm_args[ppm_args.index("-W") + 1]) if "-W" in ppm_args else -1
+h_val = int(ppm_args[ppm_args.index("-H") + 1]) if "-H" in ppm_args else -1
+check("PDF_RENDER clamps tiny crop DPI<=600 and W/H>=1", proc.returncode == 0 and r_val <= 600.0 and w_val >= 1 and h_val >= 1,
+      f"rc={proc.returncode} r={r_val} W={w_val} H={h_val} err={proc.stderr}")
+os.unlink(os.path.join(fake_bin, "pdfinfo"))
+proc2 = subprocess.run([sys.executable, "-c", config.PDF_RENDER, "x.pdf", "1", os.path.join(pdf_tmp, "out.png"), "2000", "0", "0", "1", "1"],
+                       capture_output=True, text=True, env=env_pdf)
+check("PDF_RENDER handles missing pdfinfo safely", proc2.returncode == 0 and "WHOLE" in proc2.stdout, f"rc={proc2.returncode} out={proc2.stdout} err={proc2.stderr}")
 
 print(f"\n{sum(res)}/{len(res)} passed")
 raise SystemExit(0 if all(res) else 1)

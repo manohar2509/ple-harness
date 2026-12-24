@@ -19,12 +19,9 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# Local gpt-oss development profile. Keep this separate from the sponsored entry.
-env:
-  REASONING_EFFORT: "low"
-  MODEL_CONTEXT_TOKENS: "131072"
-  MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "82000"
-  TOOL_RESULT_CHARS: "20000"
-  KEEP_RECENT_RESULTS: "8"
-  DRAFT_AFTER_CALLS: "15"
+# Local Bedrock development profile. Keep this separate from the sponsored entry.
+# To test another Bedrock model, change only model_api: the harness picks that
+# model's context window, compaction point and reasoning effort from its name
+# (config.py: MODEL_PROFILES, EFFORT). For a cheap plumbing check add, under env:,
+# REASONING_EFFORT: "medium"; never copy one model's MODEL_CONTEXT_TOKENS or
+# COMPACT_AT_TOKENS into another model's file.

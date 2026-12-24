@@ -72,6 +72,18 @@ class VisibleTranscript(unittest.TestCase):
     self.assertIn("REDACTED_AUTH_FIELD", rendered)
     self.assertIn("MODEL_PROXY_KEY", {"MODEL_PROXY_KEY": secret})
     self.assertIn(secret, known_secrets({"MODEL_PROXY_KEY": secret}))
+    self.assertEqual([], known_secrets({"TOKEN_LIMIT": "max_tokens", "MAX_OUTPUT_TOKENS": "65536"}))
+    self.assertIn("ghp_1234567890", known_secrets({"AUTH_TOKEN": "ghp_1234567890"}))
+    img_msgs = [{"role": "user", "content": [
+        {"type": "text", "text": "Drawing A"},
+        {"type": "image_url", "label": "sheet1.png", "image_url": {"url": "data:image/png;base64," + base64.b64encode(b"x" * 100).decode()}},
+    ]}]
+    img_proj = project_messages(img_msgs, redactor)
+    img_block = img_proj[0]["content"][1]
+    self.assertEqual(img_block["image_url"]["mime"], "image/png")
+    self.assertEqual(img_block["image_url"]["bytes"], 100)
+    self.assertEqual(img_block["label"], "sheet1.png")
+    self.assertNotIn("base64,", json.dumps(img_proj))
 
   def test_backup_and_live_stream_merge_and_deduplicate(self):
     with tempfile.TemporaryDirectory() as folder:
@@ -84,14 +96,14 @@ class VisibleTranscript(unittest.TestCase):
       events = decode(stream.getvalue().splitlines() + backup.read_text().splitlines())
       self.assertEqual(["visible_blob", "transcript_end"], [e["kind"] for e in events])
 
-  def test_diagnostic_subclass_preserves_worker_reviewer_and_visible_tool_payloads(self):
+  def test_diagnostic_subclass_preserves_worker_notes_and_visible_tool_payloads(self):
     with tempfile.TemporaryDirectory() as folder:
       session = Session(Path(folder), "Write output/result.csv.")
       output = io.StringIO()
       session._visible_trace = Transcript(stream=output, backup=None)
-      worker, reviewer = DiagnosticAgent(session), DiagnosticAgent(session)
-      reviewer.reserve = 500
-      worker.messages = reviewer.messages = [{"role": "user", "content": "Write the result."}]
+      worker = DiagnosticAgent(session)
+      worker.messages = [{"role": "user", "content": "Write the result."}]
+      side = [{"role": "user", "content": "Summarize the work so far."}]
       reply = Reply()
       reply.text, reply.reasoning, reply.finish = "Visible answer", "NEVER_LOG_THOUGHT", "tool_calls"
       raw = '{"command": "' + "literal data " * 3000 + '"}'
@@ -99,14 +111,14 @@ class VisibleTranscript(unittest.TestCase):
       async def exercise():
         with patch.object(Agent, "stream", return_value=reply):
           self.assertIs(reply, await worker.stream(worker.messages, "auto", 10))
-          self.assertIs(reply, await reviewer.stream(reviewer.messages, "auto", 10))
+          self.assertIs(reply, await worker.stream(side, "auto", 10))
         with patch.object(Agent, "run_tool", return_value="exact tool result " * 3000):
           await worker.run_tool("bash", {"command": "literal"})
       asyncio.run(exercise())
       session._visible_trace.emit("transcript_end")
       events = decode(output.getvalue().splitlines())
       replies = [e for e in events if e["kind"] == "model_reply"]
-      self.assertEqual(["worker", "checker"], [e["actor"] for e in replies])
+      self.assertEqual(["worker", "notes"], [e["actor"] for e in replies])
       self.assertEqual(raw, replies[0]["tool_calls"][0]["arguments"])
       self.assertTrue(any(e.get("observation") == "exact tool result " * 3000 for e in events))
       self.assertNotIn("NEVER_LOG_THOUGHT", json.dumps(events))
@@ -147,6 +159,30 @@ class VisibleTranscript(unittest.TestCase):
       receipt = events[-1]["capture_receipt"]
       self.assertFalse(receipt["all_received_values_captured"])
       self.assertEqual("partial_model_reply_unavailable", receipt["known_gaps"][0]["kind"])
+
+  def test_actor_honors_role_and_logs_post_fallback_effort(self):
+    with tempfile.TemporaryDirectory() as folder:
+      session = Session(Path(folder))
+      output = io.StringIO()
+      session._visible_trace = Transcript(stream=output, backup=None)
+      agent = DiagnosticAgent(session)
+      agent.role = "checker"
+      agent.effort = {"reasoning_effort": "high"}
+      agent.messages = [{"role": "user", "content": "Check."}]
+      reply = Reply()
+      reply.text, reply.finish = "Checked.", "stop"
+      async def fake_stream(self_agent, *args, **kwargs):
+        self_agent.sending_effort = {"reasoning_effort": "low"}
+        return reply
+      async def exercise():
+        with patch.object(Agent, "stream", fake_stream):
+          await agent.stream(agent.messages, "auto", 10, effort="medium")
+      asyncio.run(exercise())
+      session._visible_trace.emit("transcript_end")
+      events = decode(output.getvalue().splitlines())
+      reply_ev = next(e for e in events if e["kind"] == "model_reply")
+      self.assertEqual(reply_ev["actor"], "checker")
+      self.assertEqual(reply_ev["effort"], "low")
 
 
 if __name__ == "__main__":

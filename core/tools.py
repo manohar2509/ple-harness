@@ -18,20 +18,109 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
+import copy
 import hashlib
+import io
 import json
 import math
 import posixpath
 import re
+import readers
 import shlex
 import taskbridge
 from typing import Any
-from config import MAX_DIRECT_MCP, MCP_CATALOG_CHARS
-from config import BINARY_EXT, RANGED_READS, MCP_IMAGE_SAVE, MCP_TIME_CAP, CATALOG_MAX_NAMES, RANK_BM25, MCP_VALIDATE, CATALOG_BOUNDED, CLIP_MARK, INCOMPLETE, FIND_V2, MCP_EVIDENCE, REVIEW_BASH_GUARD, REVIEW_PY_WRITES, PY_WRITE_CALL, REVIEW_WRITES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, IMAGE_MAX_SIDE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_HINTS, READ_SLICES, REVIEW_TOOLS, TOOL_ERROR_CLASSES, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
+import uuid
+import zipfile
+from config import CATALOG_MAX_GROUPS, CATALOG_MAX_NAMES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, FILE_ARGUMENT, FILE_ARGUMENT_BYTES, IMAGE_MAX_SIDE, INCOMPLETE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_CATALOG_CHARS, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_CHARS, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
+from readers import DRAWING
 from core.actions import is_read_only
-from core.util import schema_problems, clip, encode_image, named_outputs, parse_region, unique_name, parse_arguments
+from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments
+
+MCP_START_WAITS = (3, 6, 12, 24, 48)  # seconds between the attempts to start a task server
+_CALL_TIMEOUT: contextvars.ContextVar[int | None] = contextvars.ContextVar("mcp_call_timeout", default=None)
+_READ_RANGE_BYTES = 75_000  # safely below the evaluator's 100 KB exec output cap
+_BASH_SPILL_THRESHOLD = 90_000
+_BASH_READBACK_MAX = 2_000_000
+_BINARY_WRITE_EXTS = frozenset({
+    ".xlsx", ".xlsm", ".xls", ".pdf", ".docx", ".docm", ".doc",
+    ".pptx", ".pptm", ".ppt", ".ods", ".odt", ".odp",
+    ".zip", ".tar", ".gz", ".sqlite", ".gpkg",
+})
+_ALLOW_EMPTY_NAMES = frozenset({"__init__.py", ".gitkeep", ".keep", ".nojekyll"})
+_TRANSIENT_MCP = re.compile(
+    r"HTTP (?:429|502|503)|connection (?:reset|refused|closed|aborted)|broken pipe|temporar",
+    re.I,
+)
+_PERMANENT_STARTUP = re.compile(r"HTTP (?:401|403|404|405)\b", re.I)
+_BASE64_ALT = re.compile(
+    r"\b(?:or|and/or|alternatively|instead)\b[^.\n]{0,40}\bbase-?64\b"
+    r"|\bbase-?64\b[^.\n]{0,20}\b(?:or|instead)\b"
+    r"|\buse\s+\w*(?:base_?64|b64)\b|\bfor binary(?:\s+files?)?\s+use\b",
+    re.I,
+)
+
+
+def _split_lf(text: str) -> list[str]:
+  """Splits `text` on LF only (normalizing CRLF to LF) so `\\x0c` never shifts line numbers."""
+  lines = text.replace("\r\n", "\n").split("\n")
+  if lines and lines[-1] == "":
+    lines.pop()
+  return lines
+
+
+def _decode_text(data: bytes) -> tuple[str, str]:
+  """Decodes bytes as UTF-8, falling back to cp1252 then latin-1."""
+  try:
+    return data.decode("utf-8"), "utf-8"
+  except UnicodeDecodeError:
+    try:
+      return data.decode("cp1252"), "cp1252"
+    except UnicodeDecodeError:
+      return data.decode("latin-1"), "latin-1"
+
+
+def _app_group(original: str) -> str:
+  """Extracts the leading app prefix from snake_case, kebab-case, or camelCase tool names."""
+  if "_" in original or "-" in original:
+    return re.split(r"[_-]", original, maxsplit=1)[0] or original
+  parts = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", original)
+  return parts[0] if len(parts) > 1 else original
+
+
+def _has_view_tool(tools: list[dict[str, Any]]) -> bool:
+  return any(t.get("function", {}).get("name") == "view_image" for t in tools)
+
+
+def _is_base64_spec(name: str, part: Any) -> bool:
+  if not isinstance(part, dict):
+    return False
+  if re.search(r"base_?64|b64", name, re.I):
+    return True
+  desc = str(part.get("description", ""))
+  if not re.search(r"\bbase-?64\b", desc, re.I):
+    return False
+  return not _BASE64_ALT.search(desc)
+
+
+def page(lines: list[str], first: int, last: int, total: int) -> str:
+  """Lines `first` to `last` of a text: as many whole ones as one read shows, then where to go on.
+
+  A cut in the middle would hide lines without saying which. `lines` holds them from `first` on,
+  all of them or only the first.
+  """
+  shown, size = [], 0
+  for line in lines:
+    size += len(line) + 1
+    if shown and size > READ_CHARS:
+      break
+    shown.append(line)
+  end = first + len(shown) - 1
+  rest = (f"\n[lines {end + 1}-{last} are not shown yet, one read holds {READ_CHARS} characters: go on with start_line={end + 1}]"
+          if end < last else "")
+  return f"[lines {first}-{end} of {total}]\n" + "\n".join(shown) + rest
 
 
 def tool(
@@ -80,19 +169,11 @@ TOOLS = [
     tool(
         "read_file",
         "Read a text file from the task container; for a long file give"
-        " start_line and end_line to read part of it."
-        if READ_SLICES
-        else "Read a text file from the task container.",
+        " start_line and end_line to read part of it.",
         ["path"],
         path={"type": "string"},
-        **(
-            {
-                "start_line": {"type": "integer", "description": "first line, from 1"},
-                "end_line": {"type": "integer", "description": "last line, included"},
-            }
-            if READ_SLICES
-            else {}
-        ),
+        start_line={"type": "integer", "description": "first line, from 1"},
+        end_line={"type": "integer", "description": "last line, included"},
     ),
     tool(
         "write_file",
@@ -125,8 +206,10 @@ TOOLS = [
 VIEW_TOOL = tool(
     "view_image",
     "Look at an image file (PNG, JPG, TIFF, ...) or one page of a PDF, such as a"
-    " drawing sheet or a scanned page. Give region to see part of it in more"
-    " detail.",
+    " drawing sheet or a scanned page. A CAD drawing (.dxf) or a Word, Excel,"
+    " PowerPoint or SVG file is drawn page by page too, and a picture inside a Word"
+    " file or an archive has the path report.docx!word/media/image1.png. Give"
+    " region to see part of it in more detail.",
     ["path"],
     path={"type": "string"},
     page={
@@ -140,6 +223,43 @@ VIEW_TOOL = tool(
             "[left, top, right, bottom] as fractions of the width and height,"
             " each from 0 to 1."
         ),
+    },
+)
+
+
+# files whose bytes say little to a reader: read_file gives the text in them
+PACKED = re.compile(r"\.(?:pdf|docx?|dotx|xls[xm]?|pptx?|od[tsp]|rtf|zip|ifc|ifczip|dxf|dwg|eml|msg|step|stp|stl|fcstd|sqlite|gpkg)$", re.I)
+# and those that view_image draws as pages before it shows one
+DRAWN = re.compile(r"\.(?:dxf|svg|docx?|dotx|xls[xm]?|pptx?|od[tspg]|rtf|emf|wmf)$", re.I)
+# Prints the text of one file into another. argv: the file, the file to write.
+READ_ONE = readers.source() + r'''
+OUT, sys.stdout = sys.stdout, sys.stderr  # a library may print a notice when it loads
+text = text_of(sys.argv[1])
+if text and text.strip():
+    with open(sys.argv[2], "w", encoding="utf-8", errors="replace") as f:
+        f.write(text[:9_000_000])
+else:
+    print(kind_of(sys.argv[1]), file=OUT)
+'''
+
+TODO_MARKS = {"done": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+TODO_TOOL = tool(
+    "todo",
+    "Keep your working checklist: each deliverable, each requirement to meet and"
+    " each step left, with its status. Send the whole list every time. It is"
+    " shown again after older turns are summarized, and items still open are"
+    " pointed out when you finish.",
+    ["items"],
+    items={
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
+            },
+            "required": ["text", "status"],
+        },
     },
 )
 
@@ -180,20 +300,161 @@ MCP_TOOLS = [
 class MCPResult(str):
   """Text plus evidence belonging to this invocation, never a later result."""
 
-  def __new__(cls, text: str, *, images=(), raw=None, is_error=False):
+  def __new__(cls, text: str, *, images=(), raw=None, is_error=False, failure=""):
     value = super().__new__(cls, text)
     value.images, value.raw, value.is_error = list(images), raw, is_error
+    value.failure = failure  # the application's own words for a failure it did not flag
     return value
+
+
+def _resolve_ref(ref: str, root: Any) -> dict[str, Any] | None:
+  if not isinstance(ref, str) or not ref.startswith("#/") or not isinstance(root, dict):
+    return None
+  node: Any = root
+  for raw in ref[2:].split("/"):
+    key = raw.replace("~1", "/").replace("~0", "~")
+    if isinstance(node, dict) and key in node:
+      node = node[key]
+    else:
+      return None
+  return node if isinstance(node, dict) else None
+
+
+def byte_parameters(schema: Any, _seen: set[int] | None = None, _depth: int = 0) -> dict[str, list[dict[str, Any]]]:
+  """The parameters at any depth of `schema` that take bytes as base64, with their definitions."""
+  found: dict[str, list[dict[str, Any]]] = {}
+  if _depth > 16:
+    return found
+  seen = set() if _seen is None else _seen
+  if isinstance(schema, (dict, list)):
+    oid = id(schema)
+    if oid in seen:
+      return found
+    seen.add(oid)
+  try:
+    if isinstance(schema, dict):
+      properties = schema.get("properties")
+      for name, part in (properties.items() if isinstance(properties, dict) else ()):
+        if _is_base64_spec(name, part):
+          found.setdefault(name, []).append(part)
+    for value in (schema.values() if isinstance(schema, dict) else schema if isinstance(schema, list) else ()):
+      if isinstance(value, (dict, list)):
+        for name, parts in byte_parameters(value, seen, _depth + 1).items():
+          found.setdefault(name, []).extend(parts)
+  finally:
+    if isinstance(schema, (dict, list)):
+      seen.discard(id(schema))
+  return found
+
+
+def byte_parameter_paths(schema: Any) -> set[tuple[str, ...]]:
+  """Returns resolved JSON argument paths (using `*` for array items) that take base64 bytes."""
+  paths: set[tuple[str, ...]] = set()
+  if not isinstance(schema, dict):
+    return paths
+
+  def walk(node: Any, prefix: tuple[str, ...], depth: int, refs: frozenset[str]) -> None:
+    if not isinstance(node, dict) or depth > 16:
+      return
+    if isinstance(node.get("$ref"), str):
+      ref = node["$ref"]
+      if ref in refs or len(refs) >= 8:
+        return
+      target = _resolve_ref(ref, schema)
+      if target is not None:
+        walk(target, prefix, depth + 1, refs | {ref})
+    props = node.get("properties")
+    if isinstance(props, dict):
+      for key, part in props.items():
+        if not isinstance(part, dict):
+          continue
+        sub = prefix + (key,)
+        if _is_base64_spec(key, part):
+          paths.add(sub)
+        walk(part, sub, depth + 1, refs)
+    if isinstance(node.get("items"), dict):
+      walk(node["items"], prefix + ("*",), depth + 1, refs)
+    for comb in ("anyOf", "oneOf", "allOf"):
+      if isinstance(node.get(comb), list):
+        for branch in node[comb]:
+          walk(branch, prefix, depth + 1, refs)
+
+  walk(schema, (), 0, frozenset())
+  return paths
+
+
+def _matches_byte_path(path: tuple[str, ...], byte_paths: set[tuple[str, ...]]) -> bool:
+  if path in byte_paths:
+    return True
+  for target in byte_paths:
+    if len(target) == len(path) and all(t == "*" or t == p for t, p in zip(target, path)):
+      return True
+  return False
+
+
+def says_the_same(parts: list[str], structured: Any) -> bool:
+  """Whether the text blocks already hold `structured`, written with other spacing.
+
+  FastMCP servers send each value twice: as text and as structured content, in
+  which a value that is not an object is wrapped in `{"result": ...}` and a list
+  may be one text block per item.
+  """
+  value = structured["result"] if isinstance(structured, dict) and set(structured) == {"result"} else structured
+  if isinstance(value, str) and value == "\n".join(parts):
+    return True
+  texts, mixed = [], False
+  for part in parts:
+    try:
+      texts.append(json.loads(part))
+    except ValueError:
+      mixed = True
+  if not texts:
+    return False
+  if mixed:
+    return len(texts) == 1 and texts[0] in (value, structured)
+  return value == texts or (len(texts) == 1 and texts[0] in (value, structured))
+
+
+def _bounded_dumps(obj: Any, limit: int = 10_000_000) -> str:
+  """Serializes `obj` to JSON unless its string payloads exceed `limit` bytes."""
+  total = 0
+
+  def check(node: Any, depth: int = 0) -> bool:
+    nonlocal total
+    if depth > 24:
+      return True
+    if isinstance(node, str):
+      total += len(node)
+      return total <= limit
+    if isinstance(node, dict):
+      return all(check(v, depth + 1) for v in node.values())
+    if isinstance(node, list):
+      return all(check(v, depth + 1) for v in node)
+    return True
+
+  if not check(obj):
+    return f"[resource omitted: exceeds {limit} byte serialization cap]"
+  return json.dumps(obj, ensure_ascii=False)
 
 
 class MCPServer(taskbridge.MCPClient):
   """Client wrapper for a single task MCP server and its discovered tools."""
 
   def __init__(self, session: taskbridge.Session, spec: dict[str, Any]):
+    self._timeout_sec = 300
     super().__init__(session, spec["url"], client="custom-harness")
     self.name = spec["name"]
     self.tools: list[dict[str, Any]] = []
     self.images: list[tuple[str, str]] = []  # (mime, base64) of the last result
+
+  @property
+  def timeout_sec(self) -> int:
+    override = _CALL_TIMEOUT.get()
+    return self._timeout_sec if override is None else override
+
+  @timeout_sec.setter
+  def timeout_sec(self, value: int) -> None:
+    self._timeout_sec = value
 
   async def start(self) -> None:
     """Initializes the MCP session and fetches the server's tool list."""
@@ -203,12 +464,12 @@ class MCPServer(taskbridge.MCPClient):
   @staticmethod
   def whole(text: str, what: str) -> str:
     """Returns accepted text whole, so the output guard can save exact evidence."""
-    if not CLIP_MARK:
-      return text[:TOOL_RESULT_CHARS]
     return text
 
   async def call(self, name: str, arguments: dict[str, Any]) -> str:
     """Calls tool `name` on the MCP server and formats the result as text.
+
+    Retries a read-only call once on transient 429/502/503/network errors.
 
     Args:
       name: Unprefixed MCP tool name on this server.
@@ -217,7 +478,27 @@ class MCPServer(taskbridge.MCPClient):
     Returns:
       Formatted text output (prefixed with `error: ` if `isError` is set).
     """
-    result = await self.call_tool(name, arguments)
+    reads = is_read_only(next((t for t in getattr(self, "tools", []) if t.get("name") == name), {"name": name}))
+    for attempt in range(2 if reads else 1):
+      try:
+        result = await self.call_tool(name, arguments)
+      except (taskbridge.TaskError, OSError, RuntimeError) as exc:
+        if reads and attempt == 0 and _TRANSIENT_MCP.search(str(exc)):
+          left = self.session.time_left()
+          if left is None or left > 10:
+            await asyncio.sleep(1.0)
+            continue
+        raise
+      if reads and attempt == 0 and result.get("isError"):
+        err_text = " ".join(
+            str(i.get("text", "")) for i in (result.get("content") or ()) if isinstance(i, dict)
+        )
+        if _TRANSIENT_MCP.search(err_text):
+          left = self.session.time_left()
+          if left is None or left > 10:
+            await asyncio.sleep(1.0)
+            continue
+      break
     self.images = []  # the images of this result, taken by the agent after the call
     parts = []
     content = (
@@ -228,17 +509,17 @@ class MCPServer(taskbridge.MCPClient):
       if kind == "text":
         parts.append(str(item.get("text", "")))
       elif kind == "resource":
-        parts.append(self.whole(json.dumps(item.get("resource")), "resource"))
+        parts.append(self.whole(_bounded_dumps(item.get("resource")), "resource"))
       elif kind == "resource_link":  # its uri, name and mimeType
-        parts.append(self.whole(json.dumps(item), "resource link"))
-      elif MCP_EVIDENCE and kind == "image" and isinstance(item.get("data"), str):
+        parts.append(self.whole(_bounded_dumps(item), "resource link"))
+      elif kind == "image" and isinstance(item.get("data"), str):
         size = len(item["data"]) * 3 // 4
         if size <= MAX_VIEW_BYTES:
           self.images.append((str(item.get("mimeType") or ""), item["data"]))
-          parts.append(f"[image {item.get('mimeType', '')}, {size} bytes: shown to you after the tool results]")
+          parts.append(f"[image {item.get('mimeType', '')}, {size} bytes]")
         else:
           parts.append(f"[image {item.get('mimeType', '')}, {size} bytes: too large to show]")
-      elif MCP_EVIDENCE and kind == "audio":
+      elif kind == "audio":
         parts.append(f"[audio {item.get('mimeType', '')}, {len(str(item.get('data', ''))) * 3 // 4} bytes: cannot be played]")
       else:
         parts.append(f"[{kind or 'unknown'} content not shown]")
@@ -247,16 +528,20 @@ class MCPServer(taskbridge.MCPClient):
       shown = json.dumps(structured)
       if not parts:
         parts.append(shown)
-      elif MCP_EVIDENCE and shown not in "\n".join(parts):
+      elif shown not in "\n".join(parts) and not says_the_same(parts, structured):
         # a text message beside a returned id or object: both are kept
         parts.append("[structured result] " + self.whole(shown, "structured result"))
     text = "\n".join(parts) or "(no content)"
     rich = any(isinstance(item, dict) and item.get("type") != "text" for item in content)
+    failure = "" if result.get("isError") else errors.reported_failure(result, reads)
     return MCPResult(
-        f"error: {text}" if result.get("isError") else text,
+        f"error: {text}" if result.get("isError") or failure else text,
         images=self.images,
-        raw=result if MCP_EVIDENCE and (rich or structured is not None or result.get("_meta")) else None,
+        # kept apart only when it holds something the text does not: media, unknown
+        # blocks, or metadata other than FastMCP's own mark on a wrapped value
+        raw=result if rich or any(k != "fastmcp" for k in result.get("_meta") or {}) else None,
         is_error=bool(result.get("isError")),
+        failure=failure,
     )
 
 
@@ -290,7 +575,7 @@ class Tools:
     return True
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
-    """Runs a tool call and classifies a failure (`TOOL_ERROR_CLASSES`).
+    """Runs a tool call and classifies a failure.
 
     Args:
       name: Tool function name.
@@ -300,7 +585,10 @@ class Tools:
       The tool output, with `error[class]: ...` for a failure.
     """
     result = await self.dispatch_tool(name, args)
-    return errors.tag(result) if TOOL_ERROR_CLASSES else result
+    tagged = errors.tag(result)
+    if hasattr(self, "rekey_view"):
+      self.rekey_view(result, tagged)
+    return tagged
 
   async def dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
@@ -328,70 +616,97 @@ class Tools:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        if self.reserve is not None and not is_read_only(t):
-          return f"error: {name} may change something, and the checker only reads"
-        if MCP_VALIDATE:
-          problems = schema_problems(t.get("inputSchema"), args)
-          if problems:
-            # nothing was sent: this is a refusal, not an unknown outcome
-            return (
-                f"error: {name} was not called, its arguments do not fit its schema: "
-                + "; ".join(problems) + ". Ask mcp_find for the schema."
-            )
-        if MCP_TIME_CAP:
-          # a call may not run into the time kept for the final summary
-          left = self.session.time_left()
-          server.timeout_sec = 300 if left is None else max(5, min(300, int(left - self.finish_margin)))
-        result = await self.run_mcp(name, t, server, args, retry_after_observation=retry_after_observation)
+        # Validate schema before reading/base64-encoding potentially multi-MB @path files.
+        # If the only complaints are regex pattern mismatches while an @path placeholder
+        # is present in a byte parameter, encode first and re-validate against the result.
+        schema = t.get("inputSchema")
+        problems = schema_problems(schema, args)
+        if problems and all("does not match pattern" in p for p in problems) and byte_parameter_paths(schema):
+          args = await self.with_files(t, args)
+          problems = schema_problems(schema, args)
+        elif problems:
+          return (
+              f"error: {name} was not called, its arguments do not fit its schema: "
+              + "; ".join(problems) + ". Ask mcp_find for the schema."
+          )
+        else:
+          args = await self.with_files(t, args)
+        if problems:
+          return (
+              f"error: {name} was not called, its arguments do not fit its schema: "
+              + "; ".join(problems) + ". Ask mcp_find for the schema."
+          )
+        # a call may not run into the time kept for the final summary; use ContextVar so
+        # concurrent parallel calls on the same server never stomp on each other's timeout.
+        left = self.session.time_left()
+        call_timeout = 300 if left is None else max(5, min(300, int(left - self.finish_margin)))
+        token = _CALL_TIMEOUT.set(call_timeout)
+        try:
+          result = await self.run_mcp(name, t, server, args, retry_after_observation=retry_after_observation)
+        finally:
+          _CALL_TIMEOUT.reset(token)
         receipt = ""
+        raw_record = None
         if getattr(result, "raw", None) is not None:
-          record = await self.save_evidence(json.dumps(result.raw), suffix=".json")
-          if record is not None:
-            result.raw_archive_path = record["path"]
+          raw_record = await self.save_evidence(json.dumps(result.raw), suffix=".json")
+          if raw_record is not None:
+            result.raw_archive_path = raw_record["path"]
             action_key = getattr(result, "action_key", None)
             if action_key in self.actions:
-              self.actions[action_key]["result_ref"] = record["path"]
-            receipt = f"\n[exact MCP result saved to {record['path']}; sha256={record['sha256']}; read it for full structured content and media]"
+              self.actions[action_key]["result_ref"] = raw_record["path"]
+            receipt = f"\n[exact MCP result saved to {raw_record['path']}; sha256={raw_record['sha256']}; read it for full structured content and media]"
           else:
             receipt = "\n[exact MCP result could not be saved; the displayed projection may omit media or metadata]"
-            self.mcp_evidence_unknown = getattr(self, "mcp_evidence_unknown", 0) + 1
-        out = await self.guard(result)
+        # Avoid double-archiving both result.raw and guard(result) against ARCHIVE_BYTES.
+        if raw_record is not None and len(result) > READ_CHARS:
+          view, hidden = clip_lines(result, READ_CHARS)
+          out = self.evidence_view(
+              f"{view}\n[clipped: {len(view)} of {len(result)} characters shown; full MCP result saved to {raw_record['path']}"
+              + (f"; lines {hidden[0]}-{hidden[1]} omitted" if hidden else "")
+              + "]",
+              raw_record,
+          )
+        else:
+          out = await self.guard(result)
         if getattr(result, "outcome", None) == "unknown" and out.startswith("error: "):
+          before = out
           out = "error: unknown outcome: " + out[len("error: "):]
-        out += receipt
-        if is_read_only(t) and not result.startswith("error: ") and result.strip() != "(no content)":
-          self.inspection_ok = getattr(self, "inspection_ok", 0) + 1
-        if is_read_only(t) and not result.startswith("error: ") and set(self.mcp_terms(t.get("name", ""))) & {"search", "query", "find"}:
-          self.searches_ok = getattr(self, "searches_ok", 0) + 1
-        saved = await self.show_mcp_images(name, server, result)
+          if hasattr(self, "rekey_view"):
+            self.rekey_view(before, out)
+        elif getattr(result, "failure", ""):
+          before = out
+          out = errors.tag(out, result.failure)
+          if hasattr(self, "rekey_view"):
+            self.rekey_view(before, out)
+        if receipt:
+          before = out
+          out += receipt
+          if hasattr(self, "rekey_view"):
+            self.rekey_view(before, out)
+        saved, shown_imgs, img_warnings = await self._show_mcp_images(name, server, result)
+        extra_notes = []
+        if shown_imgs:
+          extra_notes.append(f"[{shown_imgs} image(s) queued to be shown after the tool results]")
         if saved:
-          out += "\n[the image is saved at " + ", ".join(saved) + "; view_image can open it again]"
+          extra_notes.append("[the image is saved at " + ", ".join(saved) + "; view_image can open it again]")
+        for warn in img_warnings:
+          extra_notes.append(f"[image not shown: {warn}]")
+        if extra_notes:
+          before = out
+          out += "\n" + "\n".join(extra_notes)
+          if hasattr(self, "rekey_view"):
+            self.rekey_view(before, out)
         return out
       if name == "mcp_find":
-        if FIND_V2:
-          return self.find_mcp2(str(args.get("query", "")), args.get("cursor"), args.get("part"))
-        return self.find_mcp(str(args.get("query", "")))
-      if self.reserve is not None:
-        if name not in REVIEW_TOOLS:
-          return f"error: {name} is not available to the checker"
-        target = posixpath.normpath(self.path(str(args.get("path", ""))))
-        workspace = posixpath.normpath(self.root()).rstrip("/")
-        in_workspace = target == workspace or target.startswith(workspace + "/")
-        if name == "write_file" and (not target.startswith("/tmp/") or in_workspace):
-          return "error: the checker writes under /tmp only"
-        if name == "bash" and REVIEW_BASH_GUARD:
-          command = str(args.get("command", ""))
-          shell = self.shell_part(command)
-          stripped = self.without_tmp_writes(shell)
-          if (REVIEW_WRITES.search(shell) and REVIEW_WRITES.search(stripped)) or self.python_writes_outside_tmp(command):
-            return "error: the checker may not change files outside /tmp; copy what you need to /tmp first"
+        return self.find_mcp(str(args.get("query", "")), args.get("cursor"), args.get("part"))
+      if name == "todo":
+        return self.update_todo(args.get("items"))
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
           "view_image": self.view_image,
-          "record_requirements": self.record_requirements,
       }.get(name)
       if not handler:
         offered = [t["function"]["name"] for t in self.tools if t.get("function", {}).get("name")]
@@ -400,22 +715,10 @@ class Tools:
             + (" (run shell commands such as ls through bash)" if "bash" in offered else "")
         )
       result = await handler(**args)
-      inspected = name in ("read_file", "view_image") and not result.startswith("error: ")
-      if name == "bash" and result.startswith("exit code 0\n") and not result.endswith("\n(no output)"):
-        command = str(args.get("command", ""))
-        inspected = bool(re.search(
-            r"(?:^|[;&|\n])\s*(?:cat|head|tail|grep|rg|pdftotext|unzip|file|xxd|wc)\b"
-            r"|(?:^|[;&|\n])\s*sed\b[^\n]*-n"
-            r"|(?:^|[;&|\n])\s*python[23]?\b[\s\S]*(?:read|load|open|docx|pdf|xlsx|zipfile|Image|pptx)", command))
-      if name == "bash" and re.match(r"exit code [01]\n", result):
-        command = str(args.get("command", ""))
-        if re.search(r"(?:^|[;&|\n])\s*(?:rg|grep)\b|(?:^|[;&|\n])\s*find\b[^\n]*-(?:name|iname|path|ipath)\b", command):
-          self.searches_ok = getattr(self, "searches_ok", 0) + 1
-      if inspected:
-        self.inspection_ok = getattr(self, "inspection_ok", 0) + 1
-      return await self.guard(result)
+      # a read already stops at a whole line (page), so only one endless line is still cut in its middle
+      return await self.guard(result, READ_CHARS + (1000 if name == "read_file" else 0))
     except taskbridge.MCPError as exc:
-      if TOOL_ERROR_CLASSES and exc.outcome in ("unknown", "not_sent", "rejected"):
+      if exc.outcome in ("unknown", "not_sent", "rejected"):
         kind = "unknown outcome" if exc.outcome == "unknown" else "permanent"
         hint = errors.HINTS.get(kind)
         return f"error[{kind}]: {exc}" + (f" ({hint})" if hint else "")
@@ -430,6 +733,41 @@ class Tools:
         RuntimeError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+
+  async def with_files(self, tool: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """The arguments of an MCP call with each `@path` in a base64 parameter replaced by that file.
+
+    A model cannot copy a document's bytes into a call. Bytes it did write that
+    are not base64, or that are part of an Office file, are refused unsent.
+
+    Raises:
+      ValueError: The file is too large or the bytes are not whole.
+      taskbridge.TaskError: The file cannot be read.
+    """
+    byte_paths = byte_parameter_paths(tool.get("inputSchema"))
+
+    async def fill(value: Any, path: tuple[str, ...] = ()) -> Any:
+      if isinstance(value, dict):
+        return {k: await fill(v, path + (k,)) for k, v in value.items()}
+      if isinstance(value, list):
+        return [await fill(v, path + ("*",)) for v in value]
+      if not _matches_byte_path(path, byte_paths) or not isinstance(value, str) or not value.strip():
+        return value
+      key = path[-1] if path else "argument"
+      if value.startswith("@"):
+        data = await self.read_bytes(self.path(value[1:].strip()))
+        if len(data) > FILE_ARGUMENT_BYTES:
+          raise ValueError(f"not sent: the file has {len(data)} bytes, over the limit of {FILE_ARGUMENT_BYTES}")
+        return base64.b64encode(data).decode()
+      try:
+        data = base64.b64decode("".join(value.split()), validate=True)
+      except ValueError:
+        raise ValueError(f"not sent: {key} is not base64. {FILE_ARGUMENT}") from None
+      if data[:4] == b"PK\x03\x04" and not zipfile.is_zipfile(io.BytesIO(data)):
+        raise ValueError(f"not sent: {key} holds only part of the file. {FILE_ARGUMENT}")
+      return value
+
+    return await fill(args) if byte_paths else args
 
   def root(self) -> str:
     """The task folder: where bash starts and relative paths resolve.
@@ -474,145 +812,6 @@ class Tools:
         out.append(full)
     return out
 
-  @staticmethod
-  def shell_part(command: str) -> str:
-    """Returns `command` without its heredoc bodies and quoted strings: what the shell itself runs.
-
-    A `>` or `->` inside python code or a quoted argument is not a redirect (run 12: 3 of the
-    reviewer's checks refused for `if x > 5`). A command that runs a string as shell
-    (`bash -c`, `sh -c`, `eval`, `xargs`) is judged whole.
-    """
-    # the heredoc's body goes; the rest of its first line (a redirect, a pipe) stays
-    heredoc = re.compile(
-        r"(<<-?\s*(['\"]?)([\w.-]+)\2[^\n]*)\n.*?\n[ \t]*\3[ \t]*(?=\n|$)", re.S,
-    )
-    pieces, end = [], 0
-    for match in heredoc.finditer(command):
-      pieces.append(command[end:match.start()])
-      prefix = "".join(pieces)
-      try:
-        before = shlex.split(prefix, comments=True)
-        after = shlex.split(prefix + " __PLE_HEREDOC_OPERATOR__", comments=True)
-        operator = len(after) == len(before) + 1
-      except ValueError:
-        operator = False  # the apparent << is inside quoted data
-      pieces.append(match.group(1) if operator else match.group(0))
-      end = match.end()
-    pieces.append(command[end:])
-    shell = "".join(pieces)
-    # A word inside Python, a comment or a quoted argument is not an executable.
-    # shlex keeps quoted executable names usable while separating shell operators.
-    # Substitutions and unparseable shell are judged whole, conservatively.
-    if re.search(r"(?<!\\)(?:\$\(|`)", shell):
-      return command
-    try:
-      lexer = shlex.shlex(shell, posix=True, punctuation_chars=";&|()<>{}\n")
-      lexer.whitespace, lexer.whitespace_split = " \t\r", True
-      tokens = list(lexer)
-    except ValueError:
-      return command
-
-    nested = {"bash", "sh", "zsh", "dash", "ksh", "eval", "xargs", "source", "."}
-    assignment = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-
-    def executable(index):
-      """Resolves common argv wrappers without treating their data as commands."""
-      while index < len(tokens):
-        word = tokens[index]
-        if assignment.match(word):
-          index += 1
-          continue
-        name = posixpath.basename(word)
-        if name not in {"env", "timeout", "gtimeout", "command", "exec", "nohup"}:
-          return name
-        index += 1
-        while index < len(tokens) and tokens[index].startswith("-"):
-          option = tokens[index]
-          if name == "env" and (option in ("-S", "--split-string") or option.startswith("--split-string=")):
-            return "eval"  # env -S executes a string; keep its contents for review
-          if name == "command" and option in ("-v", "-V"):
-            return ""  # command lookup, not execution
-          takes_value = (
-              name == "env" and option in ("-u", "--unset", "-C", "--chdir", "-a", "--argv0")
-              or name in ("timeout", "gtimeout") and option in ("-k", "--kill-after", "-s", "--signal")
-              or name == "exec" and option == "-a"
-          )
-          index += 2 if takes_value else 1
-          if option == "--":
-            break
-        if name in ("timeout", "gtimeout"):
-          index += 1  # duration, followed by the actual command
-      return ""
-
-    at_command, skip_target, previous = True, False, ""
-    for index, word in enumerate(tokens):
-      if skip_target:
-        skip_target = False
-        continue
-      if word and all(c in ";&|(){}\n" for c in word):
-        at_command = True
-        previous = ""
-        continue
-      if at_command:
-        if word in {"if", "then", "elif", "else", "while", "until", "do", "!"} or assignment.match(word):
-          continue
-        if word and all(c in "<>" for c in word):
-          skip_target = True
-          continue
-        if word.isdigit() and index + 1 < len(tokens) and set(tokens[index + 1]) <= set("<>"):
-          continue  # descriptor before a leading redirect
-        previous = executable(index)
-        if previous in nested:
-          return command
-        at_command = False
-      elif previous == "find" and word in {"-exec", "-execdir", "-ok", "-okdir"}:
-        if executable(index + 1) in nested:
-          return command
-    return re.sub(r"\"(?:[^\"\\]|\\.)*\"|'[^']*'", '""', shell, flags=re.S)
-
-  @staticmethod
-  def python_writes_outside_tmp(command: str) -> bool:
-    """Whether a python command opens a file for writing, or removes or moves one, outside /tmp.
-
-    Reading with open() is not a change. A call is judged by the first string literal after it:
-    one that does not start with /tmp/ is a change to the task's files; a path held in a
-    variable is let through (the files are put back after the review).
-    """
-    if not REVIEW_PY_WRITES or not re.search(r"\bpython[0-9.]*\b", command):
-      return False
-    for match in PY_WRITE_CALL.finditer(command):
-      if match.group(1):
-        literals = re.findall(r"['\"]([^'\"\n]+)['\"]", match.group(1))
-      else:
-        # a method call or os/shutil call: the path literal before it, or inside its brackets
-        before = command[max(0, match.start() - 160):match.start()]
-        inside = command[match.end():match.end() + 160].split(")")[0]
-        prior = re.findall(r"['\"]([^'\"\n]+)['\"]", before)[-1:]
-        literals = (prior if match.group(0).startswith(".") else re.findall(r"['\"]([^'\"\n]+)['\"]", inside)) or prior
-      # a copy, move or rename changes where it ends: its last path
-      target = literals[-1] if literals and re.search(r"copy|move|rename|replace", match.group(0)) else (literals[0] if literals else "")
-      if target and not target.startswith("/tmp/"):
-        return True
-    return False
-
-  @staticmethod
-  def without_tmp_writes(command: str) -> str:
-    """Returns `command` with the parts that only change files under /tmp taken out.
-
-    A copy, move or link counts as under /tmp only when it ends there (its last
-    argument), so `cp /tmp/x output/a.csv` stays.
-    """
-    out = []
-    for part in re.split(r"([;&|\n])", command):
-      words = part.split()
-      if words and words[0] in ("cp", "mv", "install", "ln"):
-        if words[-1].startswith("/tmp/"):
-          part = ""
-      else:
-        part = re.sub(r"(?:rm|tee|sed\s+-i\S*|dd|truncate|chmod|touch|mkdir)\b[^;&|\n]*?/tmp/\S*", "", part)
-      out.append(part)
-    return "".join(out)
-
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
     """Executes `command` with bash in the task container.
 
@@ -629,6 +828,8 @@ class Tools:
           "error: refusing to create a binary deliverable with touch/echo/printf;"
           " generate a valid file with an appropriate library or tool"
       )
+    if isinstance(timeout_sec, bool):
+      timeout_sec = 120
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
@@ -638,26 +839,91 @@ class Tools:
       # relative paths (output/...) belong to the task folder. Never continue
       # in the evaluator root if that folder was removed or became unreadable.
       command = f"cd -- {shlex.quote(self.root())} || exit 1\n{command}"
-    result = await self.session.exec(
-        command, taskbridge.positive_int(timeout_sec, 120, cap)
-    )
+    timeout = taskbridge.positive_int(timeout_sec, 120, cap)
+    hex_id = uuid.uuid4().hex[:12]
+    spill_out = f"{OUTPUT_DIR}/cmd_{hex_id}.txt"
+    spill_cmd = f"{OUTPUT_DIR}/cmd_{hex_id}.sh"
+    wrapped = command
+    if len(command) <= 200_000:
+      tag = f"__PLE_EOF_{hex_id}"
+      while tag in command:
+        tag += "X"
+      wrapped = (
+          f"__ple_dir={shlex.quote(OUTPUT_DIR)}\n"
+          f"__ple_out={shlex.quote(spill_out)}\n"
+          f"__ple_cmd={shlex.quote(spill_cmd)}\n"
+          f"if mkdir -p \"$__ple_dir\" 2>/dev/null && cat <<'{tag}' > \"$__ple_cmd\" 2>/dev/null\n"
+          f"{command}\n"
+          f"{tag}\n"
+          "then\n"
+          "  bash \"$__ple_cmd\" > \"$__ple_out\" 2>&1\n"
+          "  __ple_rc=$?\n"
+          "  rm -f \"$__ple_cmd\"\n"
+          "  __ple_sz=$(wc -c < \"$__ple_out\" 2>/dev/null | tr -d '[:space:]')\n"
+          f"  if [ -n \"$__ple_sz\" ] && [ \"$__ple_sz\" -le {_BASH_SPILL_THRESHOLD} ] 2>/dev/null; then\n"
+          "    cat \"$__ple_out\"\n"
+          "    rm -f \"$__ple_out\"\n"
+          "  else\n"
+          "    printf '__PLE_SPILL__:%s:%s\\n' \"$__ple_out\" \"${__ple_sz:-0}\"\n"
+          "    head -c 30000 \"$__ple_out\"\n"
+          "    printf '\\n[... spilled %s bytes to %s ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
+          "    tail -c 30000 \"$__ple_out\"\n"
+          "  fi\n"
+          "  exit $__ple_rc\n"
+          "fi\n"
+          "rm -f \"$__ple_cmd\" \"$__ple_out\" 2>/dev/null\n"
+          f"{command}"
+      )
+    result = await self.session.exec(wrapped, timeout)
     note = (
         (
             " (timed out; it may have partly run: look at its effect before"
             " repeating it)"
-            if TOOL_ERROR_CLASSES
-            else " (timed out)"
         )
         if result.get("timed_out")
         else ""
     )
+    raw_output = result.get("output") or ""
+    spill_match = re.match(r"^__PLE_SPILL__:(\S+):(\d+)\n", raw_output)
+    if spill_match:
+      path, sz = spill_match.group(1), int(spill_match.group(2))
+      if 0 < sz <= _BASH_READBACK_MAX:
+        try:
+          data = await self.session.read_file(path)
+          raw_output = _decode_text(data)[0]
+          try:
+            await self.session.exec(f"rm -f {shlex.quote(path)}", 15)
+          except taskbridge.TaskError:
+            pass
+          return (
+              "exit code"
+              f" {result['exit_code']}{note}\n{raw_output or '(no output)'}"
+          )
+        except taskbridge.TaskError:
+          pass
+      body = raw_output[spill_match.end():]
+      pointer = (
+          f"\n[full output ({sz} bytes) saved to {path}; inspect with"
+          f' read_file(path="{path}", start_line=1) or grep/head/tail]'
+      )
+      return f"exit code {result['exit_code']}{note}\n{body}{pointer}"
+    if result.get("timed_out") and not raw_output:
+      try:
+        partial = await self.session.exec(
+            f"if [ -s {shlex.quote(spill_out)} ]; then tail -c 40000 {shlex.quote(spill_out)}; fi;"
+            f" rm -f {shlex.quote(spill_out)} {shlex.quote(spill_cmd)}",
+            15,
+        )
+        raw_output = partial.get("output") or ""
+      except taskbridge.TaskError:
+        pass
     cut = (
         f"\n{INCOMPLETE}: the evaluator cut the output; the rest was never received. Narrow the command (grep, head, sed -n) to see it]"
-        if CLIP_MARK and result.get("truncated") else ""
+        if result.get("truncated") else ""
     )
     return (
         "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}{cut}"
+        f" {result['exit_code']}{note}\n{raw_output or '(no output)'}{cut}"
     )
 
   async def text_copy(self, path: str) -> str:
@@ -697,49 +963,100 @@ class Tools:
       return ""
     if hashlib.sha256(data).hexdigest() != doc["text_sha256"]:
       return ""
-    text = data.decode("utf-8", "replace")
-    if not text.strip():
-      return ""  # scans need view_image, not an empty extraction
     header = f"[text extracted from {path}; source and extraction match the workspace scan]"
     if doc.get("cut"):
       header += "\n[extraction is incomplete; inspect remaining source pages or data]"
-    if start_line or end_line:
-      lines = text.splitlines()
+    return self.shown_text(path, data.decode("utf-8", "replace"), header, start_line, end_line)
+
+  async def fresh_read(self, path: str, start_line=None, end_line=None) -> tuple[str, str]:
+    """The text of a file that the scan did not read, or that has changed since; and what the file is, when it has none."""
+    self._read_seq = getattr(self, "_read_seq", 0) + 1
+    out = f"{OUTPUT_DIR}/read_{self._read_seq}.txt"
+    try:
+      result = await self.session.exec(
+          f"mkdir -p {OUTPUT_DIR} && rm -f {out} && python3 - {shlex.quote(self.path(path))} {out} <<'PLE_READ'\n{READ_ONE}\nPLE_READ", 240)
+      if result.get("exit_code") != 0 or str(result.get("output", "")).strip():
+        return "", str(result.get("output", "")).strip()[-300:] if result.get("exit_code") == 0 else ""
+      data = await self.session.read_file(out)
+    except taskbridge.TaskError:
+      return "", ""
+    finally:
+      try:
+        await self.session.exec(f"rm -f {shlex.quote(out)}", 15)
+      except taskbridge.TaskError:
+        pass
+    return self.shown_text(path, _decode_text(data)[0], f"[text read from {path} now]", start_line, end_line), ""
+
+  @staticmethod
+  def shown_text(path: str, text: str, header: str, start_line=None, end_line=None) -> str:
+    """The text of a document, whole or some of its lines, with where it comes from; "" when it has none."""
+    if not text.strip():
+      return ""  # scans need view_image, not an empty extraction
+    if start_line is not None or end_line is not None:
+      lines = _split_lf(text)
       first, last = max(1, int(start_line or 1)), min(len(lines), int(end_line or len(lines)))
       if first > len(lines):
         return f"error: the extracted text of {path} has only {len(lines)} lines"
       # Keep range receipts first so source coverage counts exactly the exposed
       # lines; the provenance header follows them instead of becoming data.
-      return f"[lines {first}-{last} of {len(lines)}]\n" + "\n".join(lines[first - 1:last]) + "\n" + header
+      return page(lines[first - 1:last], first, last, len(lines)) + "\n" + header
+    if len(text) > READ_CHARS:
+      lines = _split_lf(text)
+      return page(lines, 1, len(lines), len(lines)) + "\n" + header
     return header + "\n" + text
 
   async def read_range(self, path: str, start_line: Any, end_line: Any) -> str | None:
     """Reads some lines of a text file in the container, moving only those lines.
 
+    Uses `ensure_ascii=False` and caps serialized JSON output to `_READ_RANGE_BYTES`
+    so escaped Unicode or a single huge line cannot overflow the evaluator's 100 KB cap.
+
     Returns:
       The lines with their header, or `None` when the whole-file read should
       decide (a binary file or an image, a missing file, a failed command).
     """
-    if re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp|pdf)$", path, re.I):
+    if re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I) or PACKED.search(path):
       return None
     first = max(1, int(start_line or 1))
     last = int(end_line or 10**9)
+    if last < 1 or last < first:
+      return "error[permanent]: end_line must be >= 1 and not before start_line"
     script = (
         "import sys, json\n"
-        "p, a, b = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])\n"
-        "f = open(p, 'rb')\n"
-        "if b'\\0' in f.read(8192):\n"
-        "    print(json.dumps({'binary': True})); sys.exit(0)\n"
-        "f.seek(0); total = 0; out = []; size = 0\n"
-        "for line in f:\n"
-        "    total += 1\n"
-        "    if a <= total <= b and size < 60_000:\n"
-        "        s = line.decode('utf-8', 'replace').rstrip('\\r\\n'); out.append(s); size += len(s) + 1\n"
-        "print(json.dumps({'total': total, 'lines': out, 'first': a}))\n"
+        "p, a, b, limit, bcap = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])\n"
+        "def dec(raw):\n"
+        "    try: return raw.decode('utf-8')\n"
+        "    except UnicodeDecodeError:\n"
+        "        try: return raw.decode('cp1252')\n"
+        "        except UnicodeDecodeError: return raw.decode('latin-1')\n"
+        "def jlen(s): return len(json.dumps(s, ensure_ascii=False).encode('utf-8')) + 2\n"
+        "with open(p, 'rb') as f:\n"
+        "    if b'\\0' in f.read(65536):\n"
+        "        print(json.dumps({'binary': True})); sys.exit(0)\n"
+        "    f.seek(0); total = 0; out = []; size = 0; jb = 64; trunc_line = False; stopped = False\n"
+        "    for raw_line in f:\n"
+        "        total += 1\n"
+        "        if a <= total <= b and not stopped:\n"
+        "            s = dec(raw_line)\n"
+        "            if s.endswith('\\n'): s = s[:-1]\n"
+        "            if s.endswith('\\r'): s = s[:-1]\n"
+        "            item_b = jlen(s)\n"
+        "            if not out and item_b > bcap:\n"
+        "                lo, hi = 0, len(s)\n"
+        "                while lo < hi:\n"
+        "                    mid = (lo + hi + 1) // 2\n"
+        "                    if jlen(s[:mid]) <= bcap - 256: lo = mid\n"
+        "                    else: hi = mid - 1\n"
+        "                out.append(s[:lo]); size += lo + 1; jb += jlen(s[:lo]); trunc_line = True; stopped = True\n"
+        "            elif (not out or (size + len(s) + 1 <= limit and jb + item_b <= bcap)):\n"
+        "                out.append(s); size += len(s) + 1; jb += item_b\n"
+        "            else:\n"
+        "                stopped = True\n"
+        "print(json.dumps({'total': total, 'lines': out, 'first': a, 'truncated_line': trunc_line}, ensure_ascii=False))\n"
     )
     try:
       result = await self.session.exec(
-          f"python3 -c {shlex.quote(script)} {shlex.quote(self.path(path))} {first} {last}", 120
+          f"python3 -c {shlex.quote(script)} {shlex.quote(self.path(path))} {first} {last} {READ_CHARS} {_READ_RANGE_BYTES}", 120
       )
       data = json.loads(result["output"].strip().splitlines()[-1])
     except (taskbridge.TaskError, ValueError, IndexError, KeyError):
@@ -749,12 +1066,15 @@ class Tools:
     total, lines = int(data["total"]), data["lines"]
     if first > total:
       return f"error: {path} has only {total} lines"
-    return f"[lines {first}-{min(total, last, first + len(lines) - 1)} of {total}]\n" + "\n".join(lines)
+    out = page(lines, first, min(total, last), total)
+    if data.get("truncated_line"):
+      out += f"\n[line {first} exceeds the read byte cap and was truncated; inspect it in bash/Python]"
+    return out
 
   async def read_file(
       self, path: str, start_line: int | None = None, end_line: int | None = None
   ) -> str:
-    """Reads a UTF-8 text file from `path` in the task container.
+    """Reads a text file from `path` in the task container (UTF-8 with cp1252/latin-1 fallback).
 
     Args:
       path: File path inside the task container.
@@ -764,27 +1084,53 @@ class Tools:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
-    if start_line and end_line and int(end_line) < int(start_line):
+    if isinstance(start_line, bool) or isinstance(end_line, bool):
+      return "error[permanent]: start_line and end_line must be integers"
+    if end_line is not None and int(end_line) < 1:
+      return "error[permanent]: end_line must be >= 1"
+    if start_line is not None and end_line is not None and int(end_line) < int(start_line):
       return "error[permanent]: end_line must not be before start_line"
-    if RANGED_READS and READ_SLICES and (start_line or end_line):
+    if start_line is not None or end_line is not None:
       ranged = await self.read_range(path, start_line, end_line)
       if ranged is not None:
         return ranged
     try:
       data = await self.session.read_file(self.path(path))
     except taskbridge.TaskError as exc:
-      if READ_HINTS and "10 MB" in str(exc) and (start_line or end_line):
+      if "10 MB" in str(exc) and (start_line is not None or end_line is not None):
+        if VIEW_IMAGES and re.search(r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I):
+          return f"{path} is an image (>10 MB); look at it with view_image"
+        copy = await self.text_copy(path)
+        ext = posixpath.splitext(path)[1].lower()
+        hint = ("look at its pages with view_image or use pdftotext -layout" if ext == ".pdf" else
+                "inspect workbook values with Python/openpyxl (data_only=True)" if ext in {".xlsx", ".xlsm", ".xls", ".ods"} else
+                "extract paragraph text with Python or unzip word/document.xml" if ext in {".docx", ".docm", ".doc", ".odt"} else
+                "inspect it with bash (python3, unzip -l, ...)")
+        if PACKED.search(path):
+          return (
+              f"{path} is a large binary file (>10 MB); refusing to run sed on raw bytes. "
+              + (f"Read its extracted text copy at {copy} (verify against current source if edited), or " if copy else "")
+              + hint
+          )
+        # Guard unknown >10 MB extensions against raw binary dumps before sed -n.
+        probe = await self.session.exec(
+            f"python3 -c {shlex.quote('import sys; sys.exit(1 if b\"\\0\" in open(sys.argv[1], \"rb\").read(65536) else 0)')}"
+            f" {shlex.quote(self.path(path))}",
+            30,
+        )
+        if probe.get("exit_code", 0) != 0:
+          return f"{path} is a large binary file (>10 MB); refusing to run sed on raw bytes. {hint}"
         # too big for one read: let the container cut the lines out
-        first, last = int(start_line or 1), int(end_line or 100000000)
+        first, last = max(1, int(start_line or 1)), int(end_line or 100000000)
         out = await self.session.exec(
             f"sed -n '{first},{last}p' {shlex.quote(self.path(path))}", 60
         )
         cut = (
             f"\n{INCOMPLETE}: the evaluator cut these lines; ask for a smaller range]"
-            if CLIP_MARK and out.get("truncated") else ""
+            if out.get("truncated") else ""
         )
         return (out.get("output", "") or "(no such lines)") + cut
-      copy = await self.text_copy(path) if READ_HINTS else ""
+      copy = await self.text_copy(path)
       if copy:
         raise taskbridge.TaskError(f"{exc}; the scan has its text at {copy}") from exc
       raise
@@ -792,29 +1138,33 @@ class Tools:
         r"\.(png|jpe?g|tiff?|gif|bmp|webp)$", path, re.I
     ):
       return f"{path} is an image ({len(data)} bytes); look at it with view_image"
-    if b"\0" in data[:8192] or (BINARY_EXT and re.search(r"\.(pdf|docx?|xlsx?|pptx?|zip|ifc?zip|dwg|png|jpe?g)$", path, re.I)):
-      copy = await self.text_copy(path) if READ_HINTS else ""
-      if copy:
-        extracted = await self.extracted_read(path, data, start_line, end_line)
-        if extracted:
-          return extracted
+    if b"\0" in data[:65536] or PACKED.search(path):
+      copy = await self.text_copy(path)
+      extracted, kind = await self.extracted_read(path, data, start_line, end_line) if copy else "", ""
+      if not extracted:
+        extracted, kind = await self.fresh_read(path, start_line, end_line)
+      if extracted:
+        return extracted
       ext = posixpath.splitext(path)[1].lower()
       hint = ("look at its pages with view_image or use pdftotext -layout" if ext == ".pdf" else
-              "inspect workbook values with Python/openpyxl (data_only=True)" if ext in {".xlsx", ".xlsm", ".xls"} else
-              "extract paragraph text with Python or unzip word/document.xml" if ext in {".docx", ".doc"} else
+              "inspect workbook values with Python/openpyxl (data_only=True)" if ext in {".xlsx", ".xlsm", ".xls", ".ods"} else
+              "extract paragraph text with Python or unzip word/document.xml" if ext in {".docx", ".docm", ".doc", ".odt"} else
               "inspect it with bash (python3, unzip -l, ...)")
       return (
           f"{path} is a binary file ({len(data)} bytes); "
-          + (f"its text is at {copy}; read that (verify it against the current source if edited)" if copy else hint)
+          + (f"its text is at {copy}; read that (verify it against the current source if edited)" if copy else kind or hint)
       )
-    text = data.decode("utf-8", "replace")
-    if READ_SLICES and (start_line or end_line):
-      lines = text.splitlines()
+    text, _ = _decode_text(data)
+    if start_line is not None or end_line is not None:
+      lines = _split_lf(text)
       first = max(1, int(start_line or 1))
       last = min(len(lines), int(end_line or len(lines)))
       if first > len(lines):
         return f"error: {path} has only {len(lines)} lines"
-      return f"[lines {first}-{last} of {len(lines)}]\n" + "\n".join(lines[first - 1:last])
+      return page(lines[first - 1:last], first, last, len(lines))
+    if len(text) > READ_CHARS:
+      lines = _split_lf(text)
+      return page(lines, 1, len(lines), len(lines))
     return text or "(empty file)"
 
   async def read_bytes(self, path: str) -> bytes:
@@ -827,48 +1177,67 @@ class Tools:
     size = int(result.get("size") or 0)
     if not 0 < size <= MAX_VIEW_BYTES:
       raise taskbridge.TaskError(f"{path} is too large to view ({size} bytes)")
-    part, step, data = f"{OUTPUT_DIR}/part", 9_000_000, b""
-    for start in range(0, size, step):
-      await self.session.exec(
-          f"mkdir -p {OUTPUT_DIR} && tail -c +{start + 1} {shlex.quote(path)}"
-          f" | head -c {step} > {part}",
-          60,
-      )
-      data += await self.session.read_file(part)
+    # a name of its own: another read can run at the same time
+    part, step, data = f"{OUTPUT_DIR}/part_{uuid.uuid4().hex[:12]}", 9_000_000, b""
+    try:
+      for start in range(0, size, step):
+        await self.session.exec(
+            f"mkdir -p {OUTPUT_DIR} && tail -c +{start + 1} {shlex.quote(path)}"
+            f" | head -c {step} > {part}",
+            60,
+        )
+        data += await self.session.read_file(part)
+    finally:
+      await self.session.exec(f"rm -f {part}", 30)
+    if len(data) != size:
+      raise taskbridge.TaskError(f"{path} could not be read whole ({len(data)} of {size} bytes)")
     return data
 
   async def show_mcp_images(self, name: str, server: Any, result: Any = None) -> list[str]:
-    """Saves the images an MCP result carried and queues them for the model to see.
+    """Saves the images an MCP result carried and queues them for the model to see."""
+    paths, _, _ = await self._show_mcp_images(name, server, result)
+    return paths
 
-    Returns:
-      The paths of the saved copies.
-    """
+  async def _show_mcp_images(self, name: str, server: Any, result: Any = None) -> tuple[list[str], int, list[str]]:
+    """Saves MCP images, queues viewable ones, and returns `(paths, shown_count, warnings)`."""
     images = getattr(result, "images", getattr(server, "images", []))
     server.images = []
-    paths = []
+    paths: list[str] = []
+    warnings: list[str] = []
+    shown = 0
     for mime, data in images:
       try:
         raw = base64.b64decode(data, validate=True)
       except (ValueError, TypeError):
+        warnings.append(f"{mime or 'image'}: invalid base64 payload")
         continue  # the raw receipt keeps malformed media for diagnosis
-      if MCP_IMAGE_SAVE:
-        # the only copy of what the app drew: kept when the picture leaves the context
-        ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "bin")
-        record = await self.save_evidence(raw, suffix=f".{ext}")
-        if record is not None:
-          paths.append(record["path"])
-        elif not getattr(result, "raw_archive_path", None):
-          self.mcp_evidence_unknown = getattr(self, "mcp_evidence_unknown", 0) + 1
-      if VIEW_TOOL not in self.tools or len(self.pending_images) >= MAX_IMAGES:
+      # the only copy of what the app drew: kept when the picture leaves the context
+      ext = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "image/svg+xml": "svg"}.get(mime, "bin")
+      record = await self.save_evidence(raw, suffix=f".{ext}")
+      if record is not None:
+        paths.append(record["path"])
+      if not _has_view_tool(self.tools):
+        warnings.append(f"{mime or 'image'}: view_image is not available")
+        continue
+      if len(self.pending_images) >= MAX_IMAGES:
+        warnings.append(f"{mime or 'image'}: MAX_IMAGES ({MAX_IMAGES}) already queued this turn")
+        continue
+      if mime == "image/svg+xml":
+        warnings.append("image/svg+xml: SVG cannot be decoded directly by Pillow; open the saved file via view_image or convert to PNG")
         continue
       try:
         url, note = await asyncio.to_thread(
             encode_image, raw, 1, [0.0, 0.0, 1.0, 1.0]
         )
-      except Exception:  # pylint: disable=broad-exception-caught
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        warnings.append(f"{mime or 'image'}: unsupported or corrupt image ({str(exc)[:100]})")
         continue  # not an image the viewer can read
-      self.pending_images.append((f"{name} result ({note})", url))
-    return paths
+      if len(self.pending_images) < MAX_IMAGES:  # another call may have added some meanwhile
+        self.pending_images.append((f"{name} result ({note})", url))
+        shown += 1
+      else:
+        warnings.append(f"{mime or 'image'}: MAX_IMAGES ({MAX_IMAGES}) already queued this turn")
+    return paths, shown, warnings
 
   async def view_image(
       self, path: str, page: int = 1, region: Any = None
@@ -886,43 +1255,143 @@ class Tools:
     Returns:
       A line saying what will be shown, or an error message.
     """
-    if VIEW_TOOL not in self.tools:
+    if not _has_view_tool(self.tools):
       return "error: images cannot be viewed here"
     if len(self.pending_images) >= MAX_IMAGES:
       return f"error: view at most {MAX_IMAGES} images at a time"
     full, page = self.path(path), int(page or 1)
     box = parse_region(region)
     label = f"{path}, page {page}" if page > 1 else path
+    total_pages, drawn = None, ""
+    if DRAWN.search(full) or "!" in posixpath.basename(full) or re.search(r"\.(?:docx|pptx|xlsx|zip|ifczip)!", full, re.I):
+      # drawn once, and again whenever size/mtime_ns changes (safe for same-second edits)
+      made = f"{OUTPUT_DIR}/drawn_{hashlib.sha1(full.encode()).hexdigest()[:12]}"
+      locks = getattr(self, "_draw_locks", None)
+      if locks is None:
+        self._draw_locks = locks = {}
+      lock = locks.setdefault(made, asyncio.Lock())
+      source_path = re.sub(r"(\.\w{3,6})!.*$", r"\1", full)
+      check_script = (
+          "import os, re, sys\n"
+          "src, made = sys.argv[1], sys.argv[2]\n"
+          "st = os.stat(src)\n"
+          "key = f'{st.st_size}:{st.st_mtime_ns}:{st.st_ino}'\n"
+          "kp, sp = made + '.key', made + '.said'\n"
+          "if os.path.exists(kp) and os.path.exists(sp) and open(kp).read().strip() == key:\n"
+          "    txt = open(sp, encoding='utf-8', errors='replace').read()\n"
+          "    m = re.search(r'(?m)^MADE (\\S+)', txt)\n"
+          "    if m and os.path.exists(m.group(1)):\n"
+          "        print(txt, end=''); sys.exit(0)\n"
+          "sys.exit(2)\n"
+      )
+      err_script = (
+          "import sys\n"
+          "try: print(open(sys.argv[1], encoding='utf-8', errors='replace').read()[-600:])\n"
+          "except OSError: pass\n"
+      )
+      save_key_script = (
+          "import os, sys\n"
+          "st = os.stat(sys.argv[1])\n"
+          "open(sys.argv[2] + '.key', 'w').write(f'{st.st_size}:{st.st_mtime_ns}:{st.st_ino}')\n"
+      )
+      async with lock:
+        result = await self.session.exec(
+            f"mkdir -p {OUTPUT_DIR} && cd /tmp && if python3 -c {shlex.quote(check_script)} {shlex.quote(source_path)} {shlex.quote(made)}; then :; "
+            f"else rm -f {shlex.quote(made)}.*; "
+            f"python3 -c {shlex.quote(DRAWING)} {shlex.quote(full)} {shlex.quote(made)} > {shlex.quote(made)}.said 2> {shlex.quote(made)}.err "
+            f"&& python3 -c {shlex.quote(save_key_script)} {shlex.quote(source_path)} {shlex.quote(made)} "
+            f"|| {{ python3 -c {shlex.quote(err_script)} {shlex.quote(made)}.err; rm -f {shlex.quote(made)}.said {shlex.quote(made)}.key; exit 1; }}; "
+            f"cat {shlex.quote(made)}.said; fi",
+            240,
+        )
+      said = re.search(r"(?m)^MADE (\S+) ?(.*)$", result.get("output") or "")
+      if not said:
+        return f"error: could not draw {path}: {(result.get('output') or 'no reason given').strip()[-600:]}"
+      full, drawn = said.group(1), said.group(2).strip()
     if full.lower().endswith(".pdf"):
       label = f"{path}, page {page}"
-      out = f"{OUTPUT_DIR}/view.png"
-      result = await self.session.exec(
-          f"mkdir -p {OUTPUT_DIR} && rm -f {out} && cd /tmp && python3 -c"
-          f" {shlex.quote(PDF_RENDER)} {shlex.quote(full)} {page} {out}"
-          f" {IMAGE_MAX_SIDE} {' '.join(str(v) for v in box)}",
-          120,
-      )
-      said = (result.get("output") or "").strip()
-      if result.get("exit_code") != 0:
-        return f"error: could not render the page: {said[-600:]}"
-      data, page = await self.read_bytes(out), 1
-      if "WHOLE" not in said:  # already cut to the region
-        box = [0.0, 0.0, 1.0, 1.0]
+      seq = getattr(self, "_view_seq", 0) + 1
+      self._view_seq = seq
+      out = f"{OUTPUT_DIR}/view_{seq}.png"
+      try:
+        result = await self.session.exec(
+            f"mkdir -p {OUTPUT_DIR} && rm -f {out} && cd /tmp && python3 -c"
+            f" {shlex.quote(PDF_RENDER)} {shlex.quote(full)} {page} {out}"
+            f" {IMAGE_MAX_SIDE} {' '.join(str(v) for v in box)}",
+            120,
+        )
+        said = (result.get("output") or "").strip()
+        if result.get("exit_code") != 0:
+          return f"error: could not render the page: {said[-600:]}"
+        pages_m = re.search(r"\bPAGES\s+(\d+)\b", said)
+        if pages_m:
+          total_pages = int(pages_m.group(1))
+        data, page = await self.read_bytes(out), 1
+        if "WHOLE" not in said:  # already cut to the region
+          box = [0.0, 0.0, 1.0, 1.0]
+      finally:
+        try:
+          await self.session.exec(f"rm -f {shlex.quote(out)}", 15)
+        except taskbridge.TaskError:
+          pass
     else:
       data = await self.read_bytes(full)
     try:
       url, note = await asyncio.to_thread(encode_image, data, page, box)
     except Exception as exc:  # pylint: disable=broad-exception-caught
+      if "cannot identify image" in str(exc):
+        return f"error: cannot view {path}: it is no picture, PDF, CAD drawing or Office file; read_file or bash can say what it holds"
       return f"error: cannot view {path}: {str(exc)[:300]}"
     if region:
       label += f", region {parse_region(region)}"
     self.pending_images.append((f"{label} ({note})", url))
-    return f"{label}: the image follows these tool results ({note})"
+    pages_note = f" (of {total_pages} pages)" if total_pages and total_pages > 1 else ""
+    return f"{label}{pages_note}: the image follows these tool results ({note})" + (f"; {drawn}" if drawn else "")
+
+  async def _write_atomic(self, full: str, content: str | bytes) -> int:
+    """Writes `content` to a sibling temp file and atomically replaces `full`, preserving mode."""
+    parent = posixpath.dirname(full) or "/"
+    tmp = posixpath.join(parent, f".ple_tmp_{uuid.uuid4().hex[:12]}")
+    try:
+      size = await self.session.write_file(tmp, content, append=False)
+    except Exception:
+      try:
+        await self.session.exec(f"rm -f {shlex.quote(tmp)}", 15)
+      except taskbridge.TaskError:
+        pass
+      raise
+    script = (
+        "import os, sys\n"
+        "tmp, dst = sys.argv[1], sys.argv[2]\n"
+        "try:\n"
+        "    if os.path.exists(dst) and not os.path.islink(dst):\n"
+        "        os.chmod(tmp, os.stat(dst).st_mode & 0o7777)\n"
+        "    os.replace(tmp, dst)\n"
+        "except Exception as exc:\n"
+        "    try: os.unlink(tmp)\n"
+        "    except OSError: pass\n"
+        "    sys.exit(f'{type(exc).__name__}: {exc}')\n"
+    )
+    res = await self.session.exec(
+        f"python3 -c {shlex.quote(script)} {shlex.quote(tmp)} {shlex.quote(full)}",
+        30,
+    )
+    if res.get("ok") is False or res.get("exit_code", 0) != 0 or res.get("timed_out"):
+      try:
+        await self.session.exec(f"rm -f {shlex.quote(tmp)}", 15)
+      except taskbridge.TaskError:
+        pass
+      raise taskbridge.TaskError(
+          f"atomic write to {full} failed: {(res.get('output') or 'exec failed').strip()[:300]}"
+      )
+    return size
 
   async def write_file(
       self, path: str, content: str, append: bool = False
   ) -> str:
     """Writes or appends `content` to `path` in the task container.
+
+    Overwrites happen atomically via a temp file + `os.replace`, preserving mode.
 
     Args:
       path: Destination file path inside the task container.
@@ -933,33 +1402,41 @@ class Tools:
       Confirmation string with the resulting file size in bytes.
     """
     suffix = posixpath.splitext(path)[1].lower()
-    if suffix in {".xlsx", ".pdf", ".docx", ".zip", ".pptx"}:
+    if suffix in _BINARY_WRITE_EXTS:
       return (
           f"error: {suffix} is a binary package; create and validate it with"
           " bash and an appropriate tool such as Python/openpyxl or zip"
       )
-    if not content.strip():
+    if not content.strip() and posixpath.basename(path) not in _ALLOW_EMPTY_NAMES:
       return "error: refusing to create an empty file; write substantive content"
-    if UNRESOLVED_PLACEHOLDER.fullmatch(content):
+    if content and UNRESOLVED_PLACEHOLDER.fullmatch(content):
       return (
           "error: this is an unresolved placeholder; use the actual value from"
           " the task files or tool results"
       )
     mcp_names = {tool.get("name", "").casefold() for _, tool in self.mcp.values()}
-    if content.strip().casefold() in mcp_names:
+    if content.strip() and content.strip().casefold() in mcp_names:
       return (
           "error: this is the MCP tool name, not its returned value; use the"
           " exact value from the tool result"
       )
-    size = await self.session.write_file(
-        self.path(path), content, append=bool(append)
-    )
+    full = self.path(path)
+    if append:
+      size = await self.session.write_file(full, content, append=True)
+    else:
+      size = await self._write_atomic(full, content)
+    written = getattr(self, "written_files", None)
+    if written is None:
+      self.written_files = written = set()
+    written.add(full)
     return f"{path} now holds {size} bytes"
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
   ) -> str:
     """Replaces `old_text` with `new_text` in `path` inside the task container.
+
+    Uses UTF-8 with cp1252/latin-1 decoding fallback and writes back atomically.
 
     Args:
       path: Target file path inside the task container.
@@ -971,7 +1448,9 @@ class Tools:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
-    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    full = self.path(path)
+    raw = await self.session.read_file(full)
+    text, enc = _decode_text(raw)
     count = text.count(old_text) if old_text else 0
     if count == 0:
       return f"error: old_text was not found in {path}"
@@ -980,11 +1459,50 @@ class Tools:
           f"error: old_text occurs {count} times in {path}; add context to make"
           " it unique, or set replace_all"
       )
-    await self.session.write_file(
-        self.path(path),
-        text.replace(old_text, new_text, -1 if replace_all else 1),
-    )
+    updated = text.replace(old_text, new_text, -1 if replace_all else 1)
+    try:
+      payload = updated.encode(enc)
+    except UnicodeEncodeError:
+      payload = updated.encode("utf-8")
+    await self._write_atomic(full, payload)
+    written = getattr(self, "written_files", None)
+    if written is None:
+      self.written_files = written = set()
+    written.add(full)
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
+
+  def update_todo(self, items: Any) -> str:
+    """Keeps the model's checklist: each item's text and status."""
+    if isinstance(items, str):
+      try:
+        items = json.loads(items)  # some models send the array as a JSON string
+      except ValueError:
+        pass
+    if not isinstance(items, list):
+      return "error: items must be a list of {text, status} objects"
+    kept = []
+    for item in items[:200]:
+      if not isinstance(item, dict) or not str(item.get("text", "")).strip():
+        return "error: each item needs a text and a status (pending, in_progress or done)"
+      status = str(item.get("status") or "pending")
+      if status not in TODO_MARKS:
+        return f"error: status must be pending, in_progress or done, not {status[:40]!r}"
+      kept.append({"text": " ".join(str(item["text"]).split())[:300], "status": status})
+    self.todo = kept
+    count = {s: sum(i["status"] == s for i in kept) for s in TODO_MARKS}
+    return (f"Checklist saved: {count['done']} done, {count['in_progress']} in progress,"
+            f" {count['pending']} pending.")
+
+  def todo_note(self) -> str:
+    """The checklist as text, for the notes that replace older turns, or ""."""
+    todo = getattr(self, "todo", [])
+    if not todo:
+      return ""
+    return "\n\nYour checklist (todo):\n" + "\n".join(f"{TODO_MARKS[i['status']]} {i['text']}" for i in todo)
+
+  def open_todo(self) -> list[str]:
+    """The checklist items not marked done."""
+    return [i["text"] for i in getattr(self, "todo", []) if i["status"] != "done"]
 
   async def connect_mcp(self, read_only: bool = False) -> str:
     """Builds one bounded, frozen native menu plus a complete local MCP broker."""
@@ -995,18 +1513,34 @@ class Tools:
       async with semaphore:
         server = MCPServer(self.session, spec)
         left = self.session.time_left()
-        startup_limit = 60 if left is None else max(1, min(60, int(left - 5)))
-        server.timeout_sec = startup_limit
-        try:
-          await asyncio.wait_for(server.start(), startup_limit)
-          return server, None
-        except (taskbridge.TaskError, RuntimeError, ValueError, TimeoutError) as exc:
-          if getattr(server, "catalog_tools", None):
-            server.tools = server.catalog_tools
-            server.catalog_complete = False
-            server.catalog_warning = f"discovery deadline/failure after partial catalog: {type(exc).__name__}"
+        total_budget = 240 if left is None else max(1, min(240, int(left - max(5, getattr(self, "finish_margin", 5)))))
+        waits = iter(MCP_START_WAITS)
+        started = asyncio.get_running_loop().time()
+        last_err = ""
+        while True:
+          elapsed = asyncio.get_running_loop().time() - started
+          remaining = total_budget - elapsed
+          attempt_limit = max(1, min(60, int(remaining)))
+          server.timeout_sec = attempt_limit
+          try:
+            await asyncio.wait_for(server.start(), attempt_limit)
             return server, None
-          return server, f"{type(exc).__name__}: {exc}"
+          except (taskbridge.TaskError, RuntimeError, ValueError, TimeoutError, OSError) as exc:
+            if getattr(server, "catalog_tools", None):
+              server.tools = server.catalog_tools
+              server.catalog_complete = False
+              server.catalog_warning = f"discovery deadline/failure after partial catalog: {type(exc).__name__}"
+              return server, None
+            last_err = f"{type(exc).__name__}: {exc}"
+            if _PERMANENT_STARTUP.search(last_err):
+              return server, last_err
+            wait = next(waits, None)
+            elapsed = asyncio.get_running_loop().time() - started
+            remaining = total_budget - elapsed
+            if wait is None or remaining - wait < 2:
+              return server, last_err
+            await self.session.log(f"MCP server {server.name} startup failed ({last_err[:160]}); retrying in {wait}s")
+            await asyncio.sleep(wait)
 
     self.mcp_catalog_status = []
     for server, failure in await asyncio.gather(*(connect(spec) for spec in specs)):
@@ -1014,7 +1548,13 @@ class Tools:
         await self.session.log(f"MCP server {server.name} unavailable: {failure}")
         self.mcp_catalog_status.append(f"{server.name}: unavailable ({failure[:200]})")
         continue
-      for t in sorted(server.tools, key=lambda t: t["name"]):
+      for raw_tool in sorted(server.tools, key=lambda t: t["name"]):
+        t = dict(raw_tool)
+        if isinstance(raw_tool.get("inputSchema"), dict):
+          t["inputSchema"] = copy.deepcopy(raw_tool["inputSchema"])
+        for part in [p for parts in byte_parameters(t.get("inputSchema")).values() for p in parts]:
+          if FILE_ARGUMENT not in str(part.get("description", "")):
+            part["description"] = f"{part.get('description', '')} {FILE_ARGUMENT}".strip()
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
         self.mcp[unique_name(name, self.mcp)] = (server, t)
       complete = getattr(server, "catalog_complete", True)
@@ -1028,10 +1568,14 @@ class Tools:
 
     functions = {}
     for name, (_, t) in self.mcp.items():
+      desc = str(t.get("description") or t["name"])
+      if len(desc) > 1024:
+        marker = "... [truncated]"
+        desc = desc[:1024 - len(marker)] + marker
       functions[name] = {
           "type": "function", "function": {
               "name": name,
-              "description": (t.get("description") or t["name"])[:1024],
+              "description": desc,
               "parameters": {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
                   or {"type": "object", "properties": {}},
           },
@@ -1040,7 +1584,7 @@ class Tools:
     # A native menu never changes after startup, preserving request cache prefixes.
     existing = {t["function"]["name"] for t in self.tools}
     self.tools += [t for t in MCP_TOOLS if t["function"]["name"] not in existing]
-    limit = max(0, min(MAX_DIRECT_MCP, MAX_TOOLS - len(self.tools)))
+    limit = max(0, MAX_TOOLS - len(self.tools))
     budget = max(0, DIRECT_MCP_CHARS)
     if self.context_window:
       budget = min(budget, max(0, int(self.context_window * 4 * 0.06)))
@@ -1049,14 +1593,18 @@ class Tools:
     else:
       ranked = self.rank_mcp(self.session.instruction)
       selected, used = [], 2
-      # Include an observation capability from the same service for a selected
-      # mutator, when available. All omitted tools stay reachable via the broker.
+      # Include an observation capability from the same app prefix (falling back
+      # to the same server) for each selected mutator.
       ordered = []
       for (name, (server, t)), _ in ranked:
         if name not in ordered:
           ordered.append(name)
         if not is_read_only(t):
-          readers = [n for (n, (s, x)), _ in ranked if s is server and is_read_only(x)]
+          group = _app_group(t["name"])
+          readers = [
+              n for (n, (s, x)), _ in ranked
+              if s is server and is_read_only(x) and _app_group(x["name"]) == group
+          ] or [n for (n, (s, x)), _ in ranked if s is server and is_read_only(x)]
           if readers and readers[0] not in ordered:
             ordered.append(readers[0])
       for name in ordered:
@@ -1074,24 +1622,27 @@ class Tools:
     for name, (server, _) in self.mcp.items():
       servers.setdefault(server.name, []).append(name)
     lines = [f"{len(self.mcp)} registered tools; {len(selected)} direct functions; every registered tool is callable with mcp_call."]
-    if CATALOG_BOUNDED and len(self.mcp) > CATALOG_MAX_NAMES:
+    if len(self.mcp) > CATALOG_MAX_NAMES:
       for server, names in servers.items():
         groups: dict[str, list[str]] = {}
+        norm_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}__")
         for name in names:
           original = self.mcp[name][1]["name"]
-          groups.setdefault(re.split(r"[_-]", original)[0] or original, []).append(name)
+          groups.setdefault(_app_group(original), []).append(name)
         shown = "; ".join(
-            f"{g[:64]}_* ({len(v)}: {', '.join(x[len(server) + 2:] for x in v[:3])}"
+            f"{g[:64]}_* ({len(v)}: {', '.join(x[len(norm_prefix):] if x.startswith(norm_prefix) else self.mcp[x][1]['name'] for x in v[:3])}"
             + (", ..." if len(v) > 3 else "") + ")"
-            for g, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:12]
+            for g, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:CATALOG_MAX_GROUPS]
         )
-        lines.append(f"{server}: {len(names)} tools in {len(groups)} groups: {shown}")
+        more = len(groups) - CATALOG_MAX_GROUPS
+        lines.append(f"{server}: {len(names)} tools in {len(groups)} groups: {shown}"
+                     + (f"; and {more} smaller groups not named here" if more > 0 else ""))
     else:
       lines += [f"{server}: {', '.join(names)}" for server, names in servers.items()]
     lines += self.mcp_catalog_status
     lines.append("Call mcp_find with * and cursor to enumerate all registered names, or with words/exact name to inspect schemas. INCOMPLETE catalogs cannot support claims that a capability is absent.")
     catalog = "\n".join(lines)
-    if CATALOG_BOUNDED and len(catalog) > MCP_CATALOG_CHARS:
+    if len(catalog) > MCP_CATALOG_CHARS:
       suffix = "\n[Overview abbreviated. mcp_find query=* enumerates every registered tool and catalog completeness.]"
       catalog = catalog[:max(0, MCP_CATALOG_CHARS - len(suffix))] + suffix
     return MCP_CATALOG.format(catalog=catalog)
@@ -1159,13 +1710,13 @@ class Tools:
         tf = weighted.get(word, 0.0)
         if tf:
           score += (math.log(1 + (docs - df[word] + 0.5) / (df[word] + 0.5)) * tf * 2.2 /
-                    (tf + 1.2 * (0.5 + 0.5 * length / average))) if RANK_BM25 else min(tf, 4)
+                    (tf + 1.2 * (0.5 + 0.5 * length / average)))
       if exact or score:
         # Exact lookup must dominate any long fuzzy query or large catalog.
         ranked.append(((name, entry), score + (1e9 if exact else 0)))
     return sorted(ranked, key=lambda item: (-item[1], item[0][0]))
 
-  def find_mcp2(self, query: str, cursor: Any = None, part: Any = None) -> str:
+  def find_mcp(self, query: str, cursor: Any = None, part: Any = None) -> str:
     """Returns a bounded page with an explicit cursor and exact schema fallback."""
     try:
       if isinstance(cursor, bool) or isinstance(part, bool):
@@ -1255,44 +1806,3 @@ class Tools:
     header += f"; {left} more: ask again with cursor={cursor + len(found)}]" if left > 0 else "; no more]"
     return header + "\n" + "\n\n".join(found) + warning
 
-  def find_mcp(self, query: str) -> str:
-    """Finds MCP tools matching `query` and formats their schemas.
-
-    Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
-    (always at least one, without truncating any individual schema).
-
-    Args:
-      query: Tool name or search keywords.
-
-    Returns:
-      Formatted descriptions and JSON parameter schemas of matching tools.
-    """
-    words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
-
-    def score(item):
-      name, (_, t) = item
-      text = f"{name} {t.get('description') or ''}".lower()
-      return (
-          (query == name) * 100
-          + sum(w in name.lower() for w in words) * 3
-          + sum(w in text for w in words)
-      )
-
-    best = [
-        item
-        for item in sorted(self.mcp.items(), key=score, reverse=True)[:8]
-        if score(item) > 0
-    ]
-    if not best:
-      return (
-          f"no tool matches {query!r}; the names are listed in the system"
-          " prompt"
-      )
-    found = [
-        f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
-        f" {json.dumps(t.get('inputSchema') or {})}"
-        for name, (_, t) in best
-    ]
-    while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
-      found.pop()
-    return "\n\n".join(found)

@@ -1,4 +1,4 @@
-"""Offline regressions for completion, evidence and bounded independent review.
+"""Offline tests of the loop's exits: time running out, a model that fails, bad arguments, compaction.
 
 Fixtures are synthetic tasks. No evaluator, grader, answer key or model is used.
 """
@@ -8,237 +8,241 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import Agent
-import harness
-import checks
-from core.gateway import Reply
-from stages import ledger, quality, review, snapshot
+from core.gateway import OutOfTime, Reply, StreamCut
 from test_correctness import Session
+
+
+def reply(text="", calls=None, finish="stop"):
+  r = Reply()
+  r.text, r.finish = text, finish
+  r.calls = {k: {"extra": {}, "function_extra": {}, **c} for k, c in (calls or {}).items()}
+  return r
 
 
 class CompletionLifecycle(unittest.TestCase):
   def setUp(self):
-    self.directory = tempfile.TemporaryDirectory(prefix="ple-completion-")
+    self.directory = tempfile.TemporaryDirectory(prefix="ple-lifecycle-")
     self.session = Session(Path(self.directory.name), "Write `output/result.csv` with the source values.")
     self.agent = Agent(self.session)
-    self.agent.tool_calls_run = 1
-    p = Path(self.session.workdir, "output/result.csv")
-    p.parent.mkdir()
-    p.write_text("item,value\nB1,12.5\n")
+    for name in ("preflight_task_files", "preflight_named", "scan_workspace"):
+      setattr(self.agent, name, AsyncMock())
+    self.agent.connect_mcp = AsyncMock(return_value="")
 
   def tearDown(self):
     self.directory.cleanup()
 
-  def run_async(self, operation):
-    return asyncio.run(operation)
+  def script(self, *steps):
+    """The model's replies in order; an exception in the list is raised in its turn."""
+    steps = iter(steps)
+    async def complete(*args, **kwargs):
+      step = next(steps)
+      if isinstance(step, BaseException):
+        raise step
+      return step
+    self.agent.complete = complete
 
-  def source_scan(self, opened=()):
-    doc = {"path": "docs/criteria.txt", "chars": 100, "passage": "B1 requires 12.5 kN."}
-    scan = SimpleNamespace(opened=set(opened), inspected=set(), docs=[doc], key=[doc])
-    scan.unread = lambda: [] if doc["path"] in scan.opened else [doc]
-    scan.text_path = lambda d: "/tmp/ple_work/text/" + d["path"] + ".txt"
-    self.agent.intake = scan
-    self.agent.audit_unread_excerpt = AsyncMock(return_value="")
-    return scan
+  def test_a_model_that_stops_answering_near_the_deadline_gets_a_closing_summary(self):
+    self.script(OutOfTime())
+    self.agent.finish = AsyncMock(return_value="Summary of the work so far.")
+    result = asyncio.run(self.agent.run())
+    self.assertEqual("Summary of the work so far.", result)
+    self.assertIn("not answering", self.agent.finish.call_args.args[0])
 
-  def test_open_task_asks_alone_trigger_audit_instead_of_clean_acceptance(self):
-    self.run_async(self.agent.seed_ledger())
-    note = self.run_async(self.agent.audit_note("Done."))
-    self.assertIn("rows remain unverified", note)
-    self.assertIn("T01", note)
-    self.assertTrue(self.agent.audit_open)
-    self.assertFalse(any("nothing to fix" in log for log in self.session.logs))
+  def test_a_model_that_fails_after_an_answer_keeps_that_answer(self):
+    self.agent.finish_note = AsyncMock(return_value="Before you finish, fix row 4.")
+    self.script(reply("Demand 18 kN; output/result.csv written."), StreamCut("connection dropped"))
+    result = asyncio.run(self.agent.run())
+    self.assertEqual("Demand 18 kN; output/result.csv written.", result)
+    self.assertTrue(any("model call failed for good" in line for line in self.session.logs))
+    self.assertTrue(any(line.startswith("final status") and "Completion could not be confirmed" in line
+                        for line in self.session.logs))
 
-  def test_unread_sources_persist_beyond_excerpt_round_limit(self):
-    self.source_scan()
-    self.agent.audit_rounds = 2
-    with patch.object(quality, "AUDIT_UNREAD_ROUNDS", 2):
-      note = self.run_async(self.agent.audit_note("Done."))
-    self.assertIn("docs/criteria.txt", note)
-    self.assertIn("unread 1", self.session.logs[-1])
-    self.agent.audit_unread_excerpt.assert_not_called()
+  def test_a_model_that_fails_before_any_reply_raises_so_the_task_is_run_again(self):
+    self.script(StreamCut("connection dropped"))
+    with self.assertRaises(StreamCut):
+      asyncio.run(self.agent.run())
 
-  def test_unknown_check_scope_is_an_audit_deficit(self):
-    async def unknown():
-      self.agent.unchecked = ["UNKNOWN: a member could not be inspected"]
-      return []
-    self.agent.code_faults = unknown
-    note = self.run_async(self.agent.audit_note("Done."))
-    self.assertIn("UNKNOWN is not a pass", note)
-    self.assertIn("member could not be inspected", note)
+  def test_invalid_arguments_are_logged_by_size_not_content(self):
+    secret = "x" * 50 + "PRIVATE"
+    self.script(reply(calls={0: {"id": "c1", "name": "bash", "arguments": '{"command": "' + secret}}, finish="tool_calls"),
+                reply("Stopped."))
+    self.agent.finish_note = AsyncMock(return_value="")
+    asyncio.run(self.agent.run())
+    rejected = [line for line in self.session.logs if "rejected: invalid arguments" in line]
+    self.assertEqual(1, len(rejected))
+    self.assertNotIn("PRIVATE", rejected[0])
+    result = next(m for m in self.agent.messages if m["role"] == "tool")
+    self.assertIn("not a valid JSON object", result["content"])
 
-  def test_partial_check_scope_cannot_rank_or_roll_back_a_repair(self):
-    async def partially_checked():
-      self.agent.unchecked = ["UNKNOWN: archive members beyond the inspection cap were not inspected"]
-      return ["output/plan.dxf: corrupt header"]
-    self.agent.code_faults = partially_checked
-    self.assertIsNone(self.run_async(self.agent.fault_list()))
-    self.assertIsNone(self.run_async(self.agent.fault_count()))
-    self.agent.review_baseline, self.agent.review_faults = 0, []
-    self.agent.review_answer = "Earlier candidate."
-    self.agent.put_back = AsyncMock(return_value=True)
-    result = self.run_async(self.agent.check_repair("Current candidate with unchecked contents."))
-    self.assertEqual("Current candidate with unchecked contents.", result)
-    self.agent.put_back.assert_not_called()
+  def test_a_cut_reply_is_continued_and_joined(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("First half of the answer, ", finish="length"), reply("second half."))
+    result = asyncio.run(self.agent.run())
+    self.assertEqual("First half of the answer, second half.", result)
+    self.assertTrue(any("cut off at the" in str(m.get("content")) for m in self.agent.messages if m["role"] == "user"))
 
-  def test_bounded_stop_stays_incomplete_and_final_status_keeps_sources_and_asks(self):
-    self.run_async(self.agent.seed_ledger())
-    self.source_scan()
-    self.agent.audit_rounds = quality.AUDIT_ROUNDS
-    self.assertEqual("", self.run_async(self.agent.audit_note("All work complete.")))
-    self.assertIn("repair limit", self.agent.audit_stop_reason)
-    self.assertTrue(any("stopped incomplete" in log for log in self.session.logs))
-    final = self.run_async(self.agent.settle_final_claims("Results saved."))
-    self.assertIn("requirements lack verified evidence", final)
-    self.assertIn("key project sources remain unread", final)
-    self.assertIn("audit stopped with unresolved work", final)
+  def test_a_continuation_that_only_thinks_does_not_loop(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("First half, ", finish="length"), reply(finish="length"), reply("second half."))
+    self.assertEqual("First half, second half.", asyncio.run(self.agent.run()))
+    asks = [str(m["content"]) for m in self.agent.messages if m["role"] == "user"]
+    self.assertEqual(1, sum("Continue where it stopped" in t for t in asks))
+    self.assertEqual(1, sum("one small step" in t for t in asks))
 
-  def test_no_tool_stall_gives_a_concrete_source_read_then_stops_honestly(self):
-    self.source_scan()
-    self.run_async(self.agent.audit_note("Done."))
-    stalled = self.run_async(self.agent.audit_note("Done."))
-    self.assertIn("Next action: call read_file", stalled)
-    self.assertEqual("", self.run_async(self.agent.audit_note("Done.")))
-    self.assertIn("answers in a row ran no tool", self.agent.audit_stop_reason)
+  def test_an_answer_that_never_ends_is_taken_as_it_stands(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(*[reply(f"part {n} ", finish="length") for n in range(9)])
+    result = asyncio.run(self.agent.run())
+    self.assertTrue(result.startswith("part 0 part 1 part 2 part 3 part 4"), result)
 
-  def test_empty_exit_also_checks_open_requirements(self):
-    self.run_async(self.agent.seed_ledger())
-    self.assertIn("rows remain unverified", self.run_async(self.agent.empty_exit_gate()))
+  def test_the_start_of_an_answer_is_kept_when_the_model_stops_answering(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("The report is in output/a.docx, and ", finish="length"), *[reply(finish="length")] * 9)
+    with patch("harness.EMPTY_PERSIST", 2):
+      result = asyncio.run(self.agent.run())
+    self.assertIn("The report is in output/a.docx", result)
 
-  def test_guard_catches_a_read_and_write_in_one_command_without_output_literal(self):
-    self.source_scan(opened=("task.md",))
-    with patch.object(quality, "READ_GUARD", True):
-      note = self.agent.write_before_read("bash", {"command": "cat task.md; printf 'B1,12.5' > result.csv"})
-    self.assertIn("Not yet", note)
-    self.assertEqual(1, self.agent.read_guard_hits)
+  def test_compaction_runs_when_the_next_request_would_pass_the_line(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.agent.compact = AsyncMock(return_value=True)
+    self.agent.next_tokens = lambda: 10 ** 9
+    self.script(reply(calls={0: {"id": "c1", "name": "bash", "arguments": '{"command": "true"}'}}, finish="tool_calls"),
+                reply("Done."))
+    asyncio.run(self.agent.run())
+    self.agent.compact.assert_awaited()
 
-  def test_guard_honors_a_whole_project_source_shown_during_preflight(self):
-    self.source_scan(opened=("docs/criteria.txt",))
-    self.agent.preflight_opened = {"docs/criteria.txt"}
-    with patch.object(quality, "READ_GUARD", True):
-      self.assertEqual("", self.agent.write_before_read("write_file", {"path": "output/result.csv"}))
+  def test_the_empty_reply_limit_runs_the_finish_check_once_before_ending(self):
+    checks = AsyncMock(return_value="")
+    self.agent.finish_note = checks
+    self.script(reply(), reply(), reply())
+    with patch("harness.EMPTY_PERSIST", 2):
+      result = asyncio.run(self.agent.run())
+    self.assertEqual("", result)
+    checks.assert_awaited_once_with("")
 
-  def test_guard_allows_scratch_and_read_only_commands(self):
-    self.source_scan()
-    with patch.object(quality, "READ_GUARD", True):
-      self.assertEqual("", self.agent.write_before_read("write_file", {"path": "/tmp/notes.txt"}))
-      self.assertEqual("", self.agent.write_before_read("bash", {"command": "cat docs/criteria.txt"}))
+  def test_preflight_runs_before_system_and_folder_note_is_conditional(self):
+    order = []
+    async def p_named():
+      order.append("preflight_named")
+      self.agent.named_text = "Minimize total cable length across all routes."
+    async def p_contact():
+      order.append("place_contact_test")
+      return False
+    async def scan():
+      order.append("scan_workspace")
+    self.agent.preflight_named = p_named
+    self.agent.place_contact_test = p_contact
+    self.agent.scan_workspace = scan
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("Done."))
+    asyncio.run(self.agent.run())
+    self.assertEqual(order, ["preflight_named", "place_contact_test", "scan_workspace"])
+    sys_msg = self.agent.messages[0]["content"]
+    self.assertIn("Minimize total cable length", sys_msg)
+    self.assertNotIn(", the task folder;", sys_msg)
 
-  def test_seeded_task_requirement_identity_cannot_be_replaced(self):
-    self.run_async(self.agent.seed_ledger())
-    before = dict(self.agent.ledger["T01"])
-    result = self.run_async(self.agent.record_requirements([{
-        "id": "T01", "source": "invented.txt", "requirement": "An easier task", "kind": "soft",
-        "status": "met", "evidence": "Everything is done"}]))
-    for field in ("source", "requirement", "kind"):
-      self.assertEqual(before[field], self.agent.ledger["T01"][field])
-    self.assertIn("identities preserved", result)
-    self.assertIn("T01", self.agent.open_requirements())
+  def test_narration_fallback_preserved_when_next_call_fails(self):
+    self.agent.tool_calls_run = 1
+    self.agent.finish_note = AsyncMock(return_value="")
+    long_reply = "Key result: 42 kN. " + "Next, I will write the final summary."
+    self.script(reply(long_reply), StreamCut("dropped"))
+    result = asyncio.run(self.agent.run())
+    self.assertEqual(long_reply, result)
 
-  def test_task_instruction_is_written_once_per_source_check_batch(self):
-    writes = []
-    original = self.session.write_file
-    async def counted(path, data, append=False):
-      writes.append(path)
-      return await original(path, data, append)
-    self.session.write_file = counted
-    self.run_async(self.agent.record_requirements([
-        {"requirement": "Write result", "source": "task instruction"},
-        {"requirement": "source values", "source": "task instruction"}]))
-    self.assertEqual(1, writes.count("/tmp/ple_work/task_instruction.txt"))
+  def test_unclosed_think_reply_is_not_appended_to_history(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("<think>unclosed hidden chain"), reply("Clean answer."))
+    result = asyncio.run(self.agent.run())
+    self.assertEqual("Clean answer.", result)
+    self.assertFalse(any("<think>" in str(m.get("content", "")) for m in self.agent.messages if m["role"] == "assistant"))
 
-  def test_not_applicable_does_not_delete_a_seeded_task_ask(self):
-    self.run_async(self.agent.seed_ledger())
-    self.run_async(self.agent.record_requirements([{
-        "id": "T01", "status": "n/a", "evidence": "The task need not be checked."}]))
-    self.assertIn("T01", self.agent.open_requirements())
+  def test_length_continuation_warns_on_last_round_and_logs_truncation(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(*[reply(f"p{n} ", finish="length") for n in range(6)])
+    asyncio.run(self.agent.run())
+    user_msgs = [str(m.get("content", "")) for m in self.agent.messages if m["role"] == "user"]
+    self.assertTrue(any("last continuation round" in m for m in user_msgs))
+    self.assertTrue(any("still truncated at finish=length" in line for line in self.session.logs))
 
-  def test_oversized_evidence_is_unknown_without_hashing_it(self):
-    path = Path(self.session.workdir, "output/result.csv")
-    with path.open("r+b") as f:
-      f.truncate(1024 * 1024)
-    with patch.object(checks, "ARTIFACT_MAX_FILE_BYTES", 100):
-      self.run_async(self.agent.record_requirements([{
-          "source": "task instruction", "requirement": "Write result", "status": "met",
-          "evidence": "output/result.csv reopened and checked"}]))
-      self.assertEqual("unknown", self.agent.ledger["R001"]["evidence_check"])
-      self.assertIn("R001", self.agent.open_requirements())
-      self.assertEqual("", self.run_async(self.agent.artifact_hash([str(path)])))
-      self.assertIn("oversized", self.agent.artifact_scope_unknown)
+  def test_repaired_write_file_at_finish_length_is_refused(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    # Stray trailing bracket triggers repair_arguments while finish="length".
+    bad_write = '{"path": "output/a.txt", "content": "partial"]}'
+    self.script(reply(calls={0: {"id": "c1", "name": "write_file", "arguments": bad_write}}, finish="length"),
+                reply("Done."))
+    asyncio.run(self.agent.run())
+    tool_msg = next(m["content"] for m in self.agent.messages if m["role"] == "tool")
+    self.assertIn("refused to avoid a partial write", tool_msg)
+    self.assertFalse((Path(self.session.workdir) / "output" / "a.txt").exists())
 
-  def test_oversized_snapshot_is_rejected_before_hash_or_tar(self):
-    tar = str(Path(self.session.cache, "prior.tar"))
-    Path(tar).write_bytes(b"earlier valid candidate")
-    command = snapshot.save_command(self.session.workdir, self.session.local("/tmp/ple_work/start"), tar, 0)
-    command = command.replace("def digest(p):", "def digest(p):\n    raise AssertionError('oversized file must not be hashed')")
-    result = snapshot.parse(self.run_async(self.session.exec(command)))
-    self.assertFalse(result["whole"])
-    self.assertEqual(0, result["saved"])
-    self.assertEqual(b"earlier valid candidate", Path(tar).read_bytes())
+  def test_length_efforts_step_down_immediately_when_limit_is_two(self):
+    self.agent.effort = {"reasoning_effort": "high"}
+    self.agent.finish_note = AsyncMock(return_value="")
+    seen_efforts = []
+    steps = iter([reply(finish="length"), reply(finish="length"), reply("Done.")])
+    async def complete(*args, effort=None, **kwargs):
+      seen_efforts.append(effort)
+      return next(steps)
+    self.agent.complete = complete
+    with patch("harness.EMPTY_PERSIST", 2):
+      self.session.time_left = lambda: 100.0
+      self.agent.time_total = 1000.0
+      asyncio.run(self.agent.run())
+    self.assertEqual(seen_efforts, [None, "medium", "low"])
 
-  def test_mixed_repair_keeps_sourced_content_even_with_new_structural_fault(self):
-    self.agent.review_baseline = 1
-    self.agent.review_faults = ["output/rows.csv: missing required source IDs"]
-    self.agent.review_answer = "Earlier invented rows"
-    self.agent.fault_list = AsyncMock(return_value=["output/plan.dxf: invalid header", "output/package.zip: corrupt archive"])
-    self.agent.put_back = AsyncMock(return_value=True)
-    self.assertEqual("Sourced rows retained", self.run_async(self.agent.check_repair("Sourced rows retained")))
-    self.agent.put_back.assert_not_called()
+  def test_empty_checked_not_locked_after_early_file_note_exit(self):
+    calls = []
+    async def fake_finish_note(text):
+      calls.append(text)
+      if len(calls) == 1:
+        self.agent.checked_at = self.agent.tool_calls_run
+        self.agent.file_faults = ["missing output/result.csv"]
+        return "Fix missing file."
+      return ""
+    self.agent.finish_note = fake_finish_note
+    self.script(reply(), reply(), reply(), reply(), reply(), reply())
+    with patch("harness.EMPTY_PERSIST", 2):
+      asyncio.run(self.agent.run())
+    self.assertEqual(len(calls), 2)
 
-  def test_reviewer_repeated_failures_request_a_different_method_then_a_report(self):
-    with patch.object(review, "REVIEW_STALL_CALLS", 2):
-      self.assertEqual("", self.agent.review_progress_note("exit code 1\nKeyError"))
-      self.assertIn("actual header/schema", self.agent.review_progress_note("exit code 1\nKeyError"))
-      self.agent.review_progress_note("exit code 1\nKeyError")
-      self.agent.review_progress_note("exit code 1\nKeyError")
-    self.assertTrue(self.agent.review_stop_requested)
+  def test_turn_result_chars_lowers_floor_past_budget(self):
+    r = reply(calls={i: {"id": f"c{i}", "name": "bash", "arguments": json.dumps({"command": f"echo {i}"})}
+                     for i in range(40)}, finish="tool_calls")
+    async def fake_tool(name, args):
+      return "x" * 4000
+    self.agent.run_tool = fake_tool
+    with patch("harness.TURN_RESULT_CHARS", 16000):
+      asyncio.run(self.agent.run_calls(r, [{"command": f"echo {i}"} for i in range(40)]))
+    tool_lens = [len(m["content"]) for m in self.agent.messages if m["role"] == "tool"]
+    self.assertLess(sum(tool_lens), 60000)
 
-  def test_reviewer_call_cap_collects_one_tool_free_report(self):
-    self.agent.reserve = 100
-    self.agent.calls_made = 2
-    self.agent.connect_mcp = AsyncMock(return_value="")
-    self.agent.review_messages = AsyncMock(return_value=[{"role": "system", "content": "Review the work."}])
-    async def answer(**kwargs):
-      self.assertEqual("none", kwargs["tool_choice"])
-      reply = Reply()
-      reply.text, reply.finish = "Evidence incomplete. UNKNOWN", "stop"
-      return reply
-    self.agent.complete = AsyncMock(side_effect=answer)
-    with patch.object(harness, "REVIEW_MAX_CALLS", 2):
-      result = self.run_async(self.agent.run())
-    self.assertIn("UNKNOWN", result)
-    self.agent.complete.assert_awaited_once()
-    self.assertTrue(self.agent.review_scope_limited)
-
-  def test_missing_verdict_repairs_format_once_without_restarting_inspection(self):
-    self.session.final_message = "Result saved."
-    async def inspected(agent):
-      agent.inspection_ok = 1
-      return "The result lacks its governing source citation."
-    reply = Reply()
-    reply.text, reply.finish = "Correctness remains UNKNOWN.", "stop"
-    inspected_calls = []
-    async def counted(agent):
-      inspected_calls.append(agent)
-      return await inspected(agent)
-    with patch.object(Agent, "run", counted), patch.object(Agent, "complete", AsyncMock(return_value=reply)) as normalize:
-      result = self.run_async(self.agent.review())
-    self.assertEqual(1, len(inspected_calls))
-    normalize.assert_awaited_once()
-    self.assertEqual("none", normalize.call_args.kwargs["tool_choice"])
-    self.assertIn("source citation", result)
-    self.assertEqual("UNKNOWN", self.agent.verdict["state"])
-
-  def test_deterministic_snapshot_failure_does_not_repeat_the_whole_review(self):
-    with patch.object(review, "REVIEW_BACKUP_MB", 0):
-      self.assertEqual("", self.run_async(self.agent.review()))
-    self.assertEqual(1, self.agent.reviews)
-    self.assertEqual("UNKNOWN", self.agent.verdict["state"])
+  def test_parallel_ok_allows_distinct_view_image_only(self):
+    self.assertTrue(self.agent.parallel_ok({"name": "view_image"}, {"path": "a.png"}))
+    running, max_running = 0, 0
+    async def fake_tool(name, args):
+      nonlocal running, max_running
+      running += 1
+      max_running = max(max_running, running)
+      await asyncio.sleep(0.01)
+      running -= 1
+      return f"viewed {args['path']}"
+    self.agent.run_tool = fake_tool
+    # Distinct paths run in parallel
+    r1 = reply(calls={0: {"id": "c0", "name": "view_image", "arguments": '{"path":"a.png"}'},
+                      1: {"id": "c1", "name": "view_image", "arguments": '{"path":"b.png"}'}}, finish="tool_calls")
+    asyncio.run(self.agent.run_calls(r1, [{"path": "a.png"}, {"path": "b.png"}]))
+    self.assertEqual(max_running, 2)
+    # Same path serializes
+    running = max_running = 0
+    r2 = reply(calls={0: {"id": "c0", "name": "view_image", "arguments": '{"path":"a.png"}'},
+                      1: {"id": "c1", "name": "view_image", "arguments": '{"path":"a.png"}'}}, finish="tool_calls")
+    asyncio.run(self.agent.run_calls(r2, [{"path": "a.png"}, {"path": "a.png"}]))
+    self.assertEqual(max_running, 1)
 
 
 if __name__ == "__main__":

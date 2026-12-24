@@ -69,27 +69,32 @@ class DiagnosticAgent(Agent):
     self.trace_agent = self.trace.agents
 
   def actor(self, side=False):
-    return "notes" if side else "checker" if self.reserve is not None else "worker"
+    return "notes" if side else getattr(self, "role", "worker")
 
-  async def stream(self, messages, tool_choice, reserve, head=None, effort=None):
+  async def stream(self, messages, tool_choice, reserve, head=None, effort=None, *, no_tools=False):
     self.trace.calls += 1
     call = self.trace.calls
     started = time.monotonic()
+    requested_effort = effort or self.effort.get("reasoning_effort", "")
     self.trace.emit("model_request", agent=self.trace_agent, actor=self.actor(messages is not self.messages), call=call,
         message_refs=[self.trace.blob(m) for m in project_messages(messages, self.trace.redact)],
-        tools_ref=self.trace.blob(self.tools), tool_choice=tool_choice, head=visible(head),
-        effort=effort or self.effort.get("reasoning_effort", ""))
+        tools_ref=self.trace.blob([] if no_tools else self.tools), tool_choice=tool_choice, no_tools=no_tools, head=visible(head),
+        effort=requested_effort)
     try:
-      reply = await super().stream(messages, tool_choice, reserve, head, effort)
+      reply = await super().stream(messages, tool_choice, reserve, head, effort, no_tools=no_tools)
     except BaseException as exc:
+      sent_effort = getattr(self, "sending_effort", None)
+      actual_effort = sent_effort.get("reasoning_effort", "") if isinstance(sent_effort, dict) else requested_effort
       self.trace.emit("model_error", agent=self.trace_agent, actor=self.actor(messages is not self.messages), call=call,
                       seconds=time.monotonic() - started, error_type=type(exc).__name__, usage_reported=False,
-                      partial_reply_unavailable=True, usage_unknown=True,
+                      partial_reply_unavailable=True, usage_unknown=True, effort=actual_effort,
                       visible_candidate=visible(self.session.final_message))
       raise
+    sent_effort = getattr(self, "sending_effort", None)
+    actual_effort = sent_effort.get("reasoning_effort", "") if isinstance(sent_effort, dict) else requested_effort
     prompt, cached, written, output = usage_counts(reply.usage)
     self.trace.emit("model_reply", agent=self.trace_agent, actor=self.actor(messages is not self.messages), call=call,
-        seconds=time.monotonic() - started, finish=reply.finish, text=visible(reply.text),
+        seconds=time.monotonic() - started, finish=reply.finish, text=visible(reply.text), effort=actual_effort,
         tool_calls=[{"id": c.get("id"), "name": c.get("name"), "arguments": self.trace.redact.arguments(c.get("arguments", ""))}
                     for c in reply.calls.values()],
         usage={"input_tokens": prompt, "cache_read_tokens": cached, "cache_write_tokens": written,
@@ -109,38 +114,37 @@ class DiagnosticAgent(Agent):
                     seconds=time.monotonic() - started, observation=result)
     return result
 
-  async def leave(self, reviewing, text, normal=False):
-    self.trace.emit("exit_requested", agent=self.trace_agent, actor=self.actor(), normal=normal,
-                    termination_reason=getattr(self, "termination_reason", ""), audit_stop_reason=self.audit_stop_reason,
-                    audit_open=self.audit_open, review=self.verdict)
-    return await super().leave(reviewing, text, normal)
+  async def leave(self, text):
+    self.trace.emit("exit_requested", agent=self.trace_agent, actor=self.actor(),
+                    termination_reason=getattr(self, "termination_reason", ""), finish_check=list(self.last_check),
+                    finish_rounds=self.finish_rounds)
+    return await super().leave(text)
 
   async def run(self):
     self.trace.emit("agent_start", agent=self.trace_agent, actor=self.actor())
     try:
       result = await super().run()
       self.trace.emit("agent_finish", agent=self.trace_agent, actor=self.actor(), text=visible(result),
-                      termination_reason=getattr(self, "termination_reason", ""), review=self.verdict)
+                      termination_reason=getattr(self, "termination_reason", ""))
       return result
     except BaseException as exc:
       self.trace.emit("agent_error", agent=self.trace_agent, actor=self.actor(), error_type=type(exc).__name__)
       raise
     finally:
-      if self.reserve is None:
-        try:
-          remaining = self.session.time_left()
-          if remaining is not None and remaining < 6:
-            raise RuntimeError("manifest time unavailable")
-          command = "python3 -c " + shlex.quote(MANIFEST) + " " + shlex.quote(self.root()) + " " + shlex.quote(json.dumps(self.required_outputs()))
-          observed = await self.session.exec(command, min(30, int(remaining) - 2) if remaining is not None else 30)
-          manifest = json.loads(observed.get("output", "")) if not observed.get("timed_out") and observed.get("exit_code", 0) == 0 else None
-          self.trace.emit("output_manifest", agent=self.trace_agent, requested=self.required_outputs(), files=manifest,
-                          verified=manifest is not None)
-        except Exception as exc:
-          self.trace.emit("output_manifest", agent=self.trace_agent, requested=self.required_outputs(), verified=False,
-                          error_type=type(exc).__name__)
-        self.trace.emit("transcript_end", agent=self.trace_agent, final_text=visible(self.session.final_message),
-                        termination_reason=getattr(self, "termination_reason", ""), audit_stop_reason=self.audit_stop_reason)
+      try:
+        remaining = self.session.time_left()
+        if remaining is not None and remaining < 6:
+          raise RuntimeError("manifest time unavailable")
+        command = "python3 -c " + shlex.quote(MANIFEST) + " " + shlex.quote(self.root()) + " " + shlex.quote(json.dumps(self.required_outputs()))
+        observed = await self.session.exec(command, min(30, int(remaining) - 2) if remaining is not None else 30)
+        manifest = json.loads(observed.get("output", "")) if not observed.get("timed_out") and observed.get("exit_code", 0) == 0 else None
+        self.trace.emit("output_manifest", agent=self.trace_agent, requested=self.required_outputs(), files=manifest,
+                        verified=manifest is not None)
+      except Exception as exc:
+        self.trace.emit("output_manifest", agent=self.trace_agent, requested=self.required_outputs(), verified=False,
+                        error_type=type(exc).__name__)
+      self.trace.emit("transcript_end", agent=self.trace_agent, final_text=visible(self.session.final_message),
+                      termination_reason=getattr(self, "termination_reason", ""))
 
 
 async def solve(session):

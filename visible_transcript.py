@@ -34,10 +34,25 @@ def visible(text):
   return re.sub(r"<think>.*?(</think>|$)", "", str(text or ""), flags=re.S)
 
 
+_NON_SECRET_ENV = re.compile(
+    r"(?:TOKEN_LIMIT|TOKEN_BUDGET|TOKEN_COUNT|TOKEN_CAP|TOKEN_SIZE|TOKEN_MAX|TOKEN_WINDOW|TOKENIZER"
+    r"|(?:MAX|MIN|COMPACT_AT|CONTEXT|MODEL_CONTEXT|OUTPUT|INPUT|PROMPT|COMPLETION|CLOSING|IMAGE)_TOKENS?)$",
+    re.I,
+)
+
+
 def known_secrets(environment):
   """Returns values only; environment names/values are never emitted."""
-  return sorted({v for k, v in environment.items() if len(v) >= 8 and re.search(
-      r"(?:API_KEY|PROXY_KEY|(?:^|_)KEY$|TOKEN|PASSWORD|SECRET|CREDENTIAL|ACCESS_KEY)", k, re.I)}, key=len, reverse=True)
+  return sorted({
+      v for k, v in environment.items()
+      if len(v) >= 8
+      and not _NON_SECRET_ENV.search(k)
+      and re.search(
+          r"(?:API_KEY|PROXY_KEY|(?:^|_)KEY$|PASSWORD|PASSWD|SECRET|CREDENTIAL|ACCESS_KEY"
+          r"|(?:^|_)(?:AUTH_|ACCESS_|REFRESH_|SESSION_|BEARER_|API_|BOT_|CLIENT_|OAUTH_|PAT_)?TOKENS?$)",
+          k, re.I,
+      )
+  }, key=len, reverse=True)
 
 
 class Redactor:
@@ -71,6 +86,31 @@ class Redactor:
     return self(text)
 
 
+def _project_image_block(block):
+  """Replaces base64 data URIs with mime, approximate byte size, and label."""
+  out = {"type": block.get("type")}
+  if "detail" in block:
+    out["detail"] = block["detail"]
+  label = block.get("label") or block.get("name")
+  if label:
+    out["label"] = label
+  raw_url = block.get("image_url")
+  url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+  if isinstance(url, str):
+    match = re.match(r"^data:([^;,]+);base64,(.*)$", url, re.S)
+    if match:
+      mime, payload = match.group(1), re.sub(r"\s+", "", match.group(2))
+      pad = 2 if payload.endswith("==") else (1 if payload.endswith("=") else 0)
+      byte_count = max(0, (len(payload) * 3) // 4 - pad)
+      summary = {"mime": mime, "bytes": byte_count, "omitted": "base64 image payload omitted from trace"}
+      if isinstance(raw_url, dict) and raw_url.get("detail"):
+        summary["detail"] = raw_url["detail"]
+      out["image_url"] = summary
+    else:
+      out["image_url"] = raw_url
+  return out
+
+
 def project_messages(messages, redactor):
   """Whitelist visible content and native calls; omit all opaque/reasoning fields."""
   result = []
@@ -88,7 +128,7 @@ def project_messages(messages, redactor):
         if kind in {"text", "input_text", "output_text"}:
           blocks.append({"type": kind, "text": visible(block.get("text", "")) if out["role"] == "assistant" else block.get("text", "")})
         elif kind in {"image_url", "input_image"}:
-          blocks.append({k: block[k] for k in ("type", "image_url", "detail") if k in block})
+          blocks.append(_project_image_block(block))
         elif kind in {"thinking", "reasoning", "redacted_thinking"}:
           continue
         else:

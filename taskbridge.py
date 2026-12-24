@@ -43,8 +43,10 @@ import math
 import os
 import re
 import secrets
+import shlex
 import signal
 import sys
+import threading
 import time
 from typing import Any
 import urllib.parse
@@ -102,6 +104,8 @@ class Session:
         else None
     )
     self.final_message = ""
+    # a reply the deadline cut off after an earlier answer: logged, never graded
+    self.cut_fragment = ""
     self.cancelled = asyncio.Event()
     self._ids = itertools.count(1)
     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
@@ -301,6 +305,34 @@ class Session:
     if not isinstance(data, (bytes, bytearray, str)):
       raise TaskError("write_file: the data is bytes or text")
     data = data.encode() if isinstance(data, str) else bytes(data)
+    if not append and len(data) > WRITE_CHUNK:
+      tmp = f"{path}.ple_tmp_{secrets.token_hex(6)}"
+      size = 0
+      try:
+        for start in range(0, len(data), WRITE_CHUNK):
+          chunk = data[start : start + WRITE_CHUNK]
+          result = await self.request(
+              "write_file",
+              path=tmp,
+              append=start > 0,
+              content_b64=base64.b64encode(chunk).decode(),
+          )
+          if not result.get("ok"):
+            raise TaskError(result.get("error"))
+          size = result.get("size", size)
+        moved = await self.exec(
+            f"mv -f {shlex.quote(tmp)} {shlex.quote(path)}", 30
+        )
+        if moved.get("exit_code", 0) != 0:
+          raise TaskError(
+              f"write_file: failed to move temporary file into {path}: "
+              f"{str(moved.get('output', ''))[:300]}"
+          )
+      except BaseException:
+        with contextlib.suppress(Exception):
+          await self.exec(f"rm -f {shlex.quote(tmp)}", 15)
+        raise
+      return size
     size = 0
     for start in range(0, max(len(data), 1), WRITE_CHUNK):
       chunk = data[start : start + WRITE_CHUNK]
@@ -428,7 +460,10 @@ def _frame(message: dict[str, Any]) -> str:
     TaskError: If the serialized frame exceeds `MAX_FRAME` bytes.
   """
   # ASCII (non-ASCII is escaped), so its length is its size in bytes
-  frame = json.dumps(message)
+  try:
+    frame = json.dumps(message, allow_nan=False)
+  except (TypeError, ValueError) as exc:
+    raise TaskError(f"{message.get('type')}: message is not valid JSON ({exc})") from exc
   if len(frame) > MAX_FRAME:
     hint = (
         "write a long script with write_file and run that"
@@ -442,6 +477,8 @@ def _frame(message: dict[str, Any]) -> str:
   return frame
 
 
+# Logged when a run is interrupted. The notice goes to the run log only: graders
+# read the final message as the agent's summary of its work, not the harness's.
 INTERRUPTED_NOTICE = (
     "[Interrupted run: completion and verification are unconfirmed. "
     "Preserved text may be incomplete or outdated.]"
@@ -449,13 +486,24 @@ INTERRUPTED_NOTICE = (
 
 
 def interrupted_final(text: str) -> str:
-  """Labels useful preserved work without treating an interruption as success."""
-  text = str(text or "").strip()
-  if text.startswith(INTERRUPTED_NOTICE):
-    return text
-  return INTERRUPTED_NOTICE + "\n\n" + (
-      text or "Any saved work remains available for review."
-  )
+  """Returns the answer an interrupted run preserved, without a harness label.
+
+  The interruption is recorded with `log_interruption`, not in this text.
+  """
+  return str(text or "").strip()
+
+
+async def log_interruption(session: "Session", interrupted: bool = True) -> None:
+  """Records an interruption, and any reply the deadline cut off, in the run log."""
+  if interrupted:
+    await session.log(INTERRUPTED_NOTICE)
+  fragment = getattr(session, "cut_fragment", "")
+  if fragment:
+    await session.log(
+        "A reply cut off at the deadline was left out of the final message: "
+        + fragment
+    )
+    session.cut_fragment = ""
 
 
 def _final(text: str) -> str:
@@ -571,8 +619,8 @@ async def _session(ws: Any, handler: Any) -> None:
     handler: Async callable `handler(session)` returning the final message.
   """
   try:
-    task = json.loads(await ws.recv())
-  except ConnectionClosed:
+    task = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+  except (ConnectionClosed, asyncio.TimeoutError):
     return
   except ValueError:
     task = None
@@ -608,6 +656,7 @@ async def _session(ws: Any, handler: Any) -> None:
       final = answer if isinstance(answer, str) and answer else session.final_message
       if session.cancelled.is_set():
         final = interrupted_final(final)
+      await log_interruption(session, session.cancelled.is_set())
       await session.send({
           "type": "done",
           "final_message": _final(final),
@@ -626,6 +675,7 @@ async def _session(ws: Any, handler: Any) -> None:
                 :2000
             ]
         )
+        await log_interruption(session)
         await session.send(
             {"type": "done", "final_message": _final(interrupted_final(session.final_message))}
         )
@@ -650,6 +700,7 @@ async def _session(ws: Any, handler: Any) -> None:
           if isinstance(answer, str) and answer
           else session.final_message
       )
+      await log_interruption(session)
       await session.send({
           "type": "done",
           "final_message": _final(interrupted_final(final)),
@@ -657,8 +708,19 @@ async def _session(ws: Any, handler: Any) -> None:
   except ConnectionClosed:
     pass
   finally:
+    flush_hook = getattr(session, "on_close", None)
+    if callable(flush_hook):
+      with contextlib.suppress(Exception):
+        maybe = flush_hook()
+        if asyncio.iscoroutine(maybe):
+          await asyncio.wait_for(maybe, timeout=2)
     for t in (work, stop, reader):
       t.cancel()
+    with contextlib.suppress(asyncio.TimeoutError):
+      await asyncio.wait_for(
+          asyncio.gather(work, stop, reader, return_exceptions=True),
+          timeout=2,
+      )
 
 
 async def serve_forever(handler: Any, port: int | None = None) -> None:
@@ -669,15 +731,33 @@ async def serve_forever(handler: Any, port: int | None = None) -> None:
     port: TCP port to listen on (defaults to `$PORT` or `8765`).
   """
   port = int(port or os.environ.get("PORT", 8765))
+  shutdown = asyncio.Event()
+  active: set[asyncio.Task[Any]] = set()
+  if threading.current_thread() is threading.main_thread():
+    loop = asyncio.get_running_loop()
+    with contextlib.suppress(NotImplementedError, ValueError, RuntimeError):
+      loop.add_signal_handler(signal.SIGTERM, shutdown.set)
 
   async def on_connect(ws):
-    await _session(ws, handler)
+    task = asyncio.create_task(_session(ws, handler))
+    active.add(task)
+    try:
+      await task
+    finally:
+      active.discard(task)
 
   async with _ws_serve(
       on_connect, "0.0.0.0", port, max_size=MAX_FRAME, ping_interval=None
   ):
     print(f"listening on {port}", flush=True)
-    await asyncio.Future()
+    await shutdown.wait()
+    if active:
+      for t in list(active):
+        t.cancel()
+      with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            asyncio.gather(*active, return_exceptions=True), timeout=5
+        )
 
 
 def run(handler: Any, port: int | None = None) -> None:
@@ -796,6 +876,8 @@ class Relay:
       writer.write(head.encode("latin-1") + payload)
       await writer.drain()
     writer.close()
+    with contextlib.suppress(Exception):
+      await asyncio.wait_for(writer.wait_closed(), 2)
 
   async def _route(
       self,
@@ -1044,6 +1126,9 @@ class MCPClient:
       method: str,
       params: dict[str, Any] | None = None,
       notify: bool = False,
+      *,
+      read_only: bool = False,
+      _retried: bool = False,
   ) -> dict[str, Any] | None:
     """Sends a JSON-RPC request or notification to the MCP server.
 
@@ -1052,6 +1137,8 @@ class MCPClient:
       params: Optional JSON-RPC `params` object.
       notify: If `True`, sends a notification without an `id` and returns
         `None`.
+      read_only: Hint that the call only reads, so oversized replies do not
+        warn of an unknown write outcome.
 
     Returns:
       The JSON-RPC `result` dictionary, or `None` when `notify` is `True`.
@@ -1060,6 +1147,25 @@ class MCPClient:
       MCPError: If the response is truncated, has an HTTP status >= 400, returns
         a JSON-RPC error object, or contains no matching response message.
     """
+    is_read = read_only or method in (
+        "initialize", "tools/list", "resources/list", "prompts/list"
+    )
+    if not is_read and method == "tools/call" and isinstance(params, dict):
+      tname = params.get("name")
+      tool = next((t for t in self.catalog_tools if t.get("name") == tname), None)
+      if tool is not None:
+        ann = tool.get("annotations")
+        hint = ann.get("readOnlyHint") if isinstance(ann, dict) else None
+        if hint is True:
+          is_read = True
+        elif hint is None and isinstance(tname, str):
+          is_read = bool(re.match(
+              r"^(?:get|list|search|find|read|query|describe|show|fetch|lookup|count|status|preview|browse|inspect)_",
+              tname, re.I,
+          )) and not re.search(
+              r"(?:send|create|add|insert|update|edit|write|delete|remove|close|submit|post|put|patch|save|cancel|run|execute|store|drop|purge)",
+              tname, re.I,
+          )
     message = {
         "jsonrpc": "2.0",
         "method": method,
@@ -1073,6 +1179,7 @@ class MCPClient:
       raise MCPError(f"{method}: invalid JSON request; not sent: {exc}", outcome="not_sent") from exc
     if len(payload) > MAX_HTTP_BYTES:
       raise MCPError(f"{method}: request body exceeds {MAX_HTTP_BYTES} bytes; not sent", outcome="not_sent")
+    had_session = "Mcp-Session-Id" in self.headers
     try:
       reply = await self.session.http(
           self.url, "POST", dict(self.headers), payload,
@@ -1083,6 +1190,11 @@ class MCPClient:
       # Without positive pre-dispatch evidence, do not permit a blind replay.
       raise MCPError(f"{method}: unknown outcome after dispatch: {exc}", outcome="unknown") from exc
     if reply.get("truncated"):
+      if is_read:
+        raise MCPError(
+            f"{method}: the answer is larger than the 10 MB protocol limit; paginate or filter the query",
+            outcome="rejected",
+        )
       raise MCPError(
           f"{method}: the answer is larger than the protocol carries", outcome="unknown"
       )
@@ -1091,6 +1203,28 @@ class MCPClient:
         self.headers["Mcp-Session-Id"] = value
     body = reply["body"].decode("utf-8", "replace")
     if reply["status"] >= 400:
+      session_expired = (
+          had_session
+          and method != "initialize"
+          and not _retried
+          and (
+              reply["status"] == 404
+              or (
+                  reply["status"] == 400
+                  and bool(re.search(
+                      r"session.{0,30}(?:not found|expired|invalid|unknown|missing)|invalid.{0,20}session",
+                      body, re.I,
+                  ))
+              )
+          )
+      )
+      if session_expired:
+        self.headers.pop("Mcp-Session-Id", None)
+        if is_read or reply["status"] == 404 or reply["status"] == 400:
+          await self.initialize()
+          return await self.rpc(
+              method, params, notify=notify, read_only=read_only, _retried=True
+          )
       outcome = "rejected" if reply["status"] in (400, 401, 403, 404, 405, 413, 415, 422) else "unknown"
       raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}", outcome=outcome)
     if notify:
@@ -1160,7 +1294,14 @@ class MCPClient:
     self.headers["MCP-Protocol-Version"] = (
         version if isinstance(version, str) and version else self.VERSION
     )
-    await self.rpc("notifications/initialized", notify=True)
+    try:
+      await self.rpc("notifications/initialized", notify=True)
+    except MCPError as exc:
+      print(
+          f"taskbridge: notifications/initialized failed for {self.url}: {exc}",
+          file=sys.stderr,
+          flush=True,
+      )
     return result
 
   async def list_tools(self, max_pages: int = 100) -> list[dict[str, Any]]:

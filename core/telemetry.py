@@ -21,8 +21,26 @@ import hashlib
 import re
 import time
 from typing import Any
-from config import EVENTS, EVENTS_PATH, TURN_LOG, TURN_TEXT_CHARS
+from config import EVENTS_PATH, TURN_TEXT_CHARS
 from core.util import usage_counts, visible
+
+
+def tool_state(result: Any) -> tuple[bool, str, str]:
+  """Classifies a tool result consistently for telemetry, logs, and ok counts.
+
+  Returns:
+    Tuple of `(ok, event_state, log_state)`.
+  """
+  text = str(result)
+  if text.startswith("error"):
+    return False, "error", "error"
+  match = re.match(r"exit code (\d+)", text)
+  if match and match.group(1) != "0":
+    code = match.group(1)
+    return False, f"exit {code}", f"failed (exit {code})"
+  if "(timed out" in text[:80]:
+    return False, "timed out", "timed out"
+  return True, "ok", "ok"
 
 
 class Telemetry:
@@ -30,13 +48,11 @@ class Telemetry:
 
   def event(self, kind: str, **fields: Any) -> None:
     """Queues one structured event (a model call, a failed attempt, a tool run)."""
-    if not EVENTS:
-      return
-    self.events.append(json.dumps({"t": round(time.time(), 2), "kind": kind, "who": "checker" if self.reserve is not None else "worker", **fields}, default=str))
+    self.events.append(json.dumps({"t": round(time.time(), 2), "kind": kind, **fields}, default=str))
 
   async def flush_events(self, force: bool = False) -> None:
     """Appends the queued events to the event file in the task container."""
-    if not EVENTS or not self.events or (not force and len(self.events) < 25):
+    if not self.events or (not force and len(self.events) < 25):
       return
     lines, self.events = "\n".join(self.events) + "\n", []
     try:
@@ -53,18 +69,20 @@ class Telemetry:
       side: Whether this was a side call (the compaction notes).
     """
     self.calls_made += 1  # an id the action log uses: logging being off must not change it
+    if side:
+      self.side_call_seconds = [*getattr(self, "side_call_seconds", []), seconds][-5:]
+    else:
+      self.call_seconds = [*getattr(self, "call_seconds", []), seconds][-5:]
     usage = reply.usage
     prompt, cached, written, out = usage_counts(usage)
-    who = "notes" if side else ("checker" if self.reserve is not None else "worker")
+    who = "notes" if side else getattr(self, "role", "worker")
     effort = self.sending_effort.get("reasoning_effort", "-")
-    self.event("model_call", n=self.calls_made, side=side, prompt=prompt if usage else None, cached=cached if usage else None,
+    self.event("model_call", n=self.calls_made, who=who, side=side, prompt=prompt if usage else None, cached=cached if usage else None,
                cache_written=written if usage else None, out=out if usage else None, effort=effort, finish=reply.finish,
                seconds=round(seconds, 2), usage_reported=usage is not None, tool_calls=len(reply.calls))
-    if not TURN_LOG:
-      return
     # The evaluator's trajectory records task-container operations, not the worker's
-    # intermediate answers. Preserve those answers so audit stalls and false claims
-    # can be diagnosed without guessing from token counts. Do not log reasoning,
+    # intermediate answers. Preserve those answers so finish-check rounds and false
+    # claims can be diagnosed without guessing from token counts. Do not log reasoning,
     # request headers, credentials or tool argument values.
     answer = visible(reply.text)
     if answer and TURN_TEXT_CHARS:
@@ -91,27 +109,12 @@ class Telemetry:
     """Runs a tool and logs how long it took and whether it failed."""
     start = time.monotonic()
     result = await self.run_tool(name, args)
-    seconds = round(time.monotonic() - start, 2)
-    state_for_event = "ok"
-    if str(result).startswith("error"):
-      state_for_event = "error"
-    else:
-      match = re.match(r"exit code (\d+)", str(result))
-      if match and match.group(1) != "0":
-        state_for_event = f"exit {match.group(1)}"
-      elif "(timed out" in str(result)[:80]:
-        state_for_event = "timed out"
-    self.event("tool", name=name, seconds=seconds, state=state_for_event, chars=len(str(result)))
+    elapsed = time.monotonic() - start
+    _, state_for_event, state_for_log = tool_state(result)
+    text_len = len(str(result))
+    self.event("tool", name=name, seconds=round(elapsed, 2), state=state_for_event, chars=text_len)
     await self.flush_events()
-    if TURN_LOG:
-      state = "error" if result.startswith("error") else "ok"
-      match = re.match(r"exit code (\d+)", result)
-      if match and match.group(1) != "0":
-        state = f"failed (exit {match.group(1)})"
-      elif "(timed out" in result[:80]:
-        state = "timed out"
-      await self.session.log(
-          f"tool {name}: {time.monotonic() - start:.1f}s, {state},"
-          f" {len(result)} chars"
-      )
+    await self.session.log(
+        f"tool {name}: {elapsed:.1f}s, {state_for_log}, {text_len} chars"
+    )
     return result

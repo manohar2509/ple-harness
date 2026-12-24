@@ -19,15 +19,10 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
-# Qwen3.6-35B on llama.cpp (CPU): a 32,768-token window, slow to read. Keep tool results small and compact late.
+# Qwen3.6-35B on llama.cpp (CPU): a 32,768-token window, slow to read. Tool results and the file
+# inventory are sized from MODEL_CONTEXT_TOKENS; VIEW_IMAGES: "0" turns images off if they are too slow.
 env:
   MODEL_CONTEXT_TOKENS: "32768"
   REASONING_EFFORT: "off"
   MAX_OUTPUT_TOKENS: "4096"
   COMPACT_AT_TOKENS: "22000"
-  TOOL_RESULT_CHARS: "8000"
-  KEEP_RECENT_RESULTS: "4"
-  DRAFT_AFTER_CALLS: "15"
-  IMAGE_MAX_SIDE: "1280"
-  IMAGE_HOLD: "8"
-  INVENTORY_CHARS: "6000"

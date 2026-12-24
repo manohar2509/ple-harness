@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Settings read from the environment, regular expressions and prompts."""
+"""Settings, regular expressions and prompts.
+
+Only a few settings come from the environment: the model (`MODEL_NAME`, with
+`MODEL_BASE_URL` and `MODEL_API_KEY`), `REASONING_EFFORT`, `MAX_OUTPUT_TOKENS`,
+`MODEL_CONTEXT_TOKENS`, `COMPACT_AT_TOKENS`, `VIEW_IMAGES` and `TEXT_CALLS`.
+Everything else is a constant.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ import sys
 import types
 from typing import Any
 
+import httpx
 import openai
 import checks
 import intake
@@ -38,10 +45,12 @@ try:
 except ImportError:  # without Pillow the harness runs, but cannot view images
   Image = None
 
+# ---------------------------------------------------------------- the model
+
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
+# overrides it ("off" sends none).
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 EFFORT_SETTING = os.environ.get("REASONING_EFFORT")
 EFFORT = (
@@ -50,6 +59,20 @@ EFFORT = (
     else EFFORT_SETTING
     or ("max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high")
 )
+# The closing summary needs little thinking. Claude keeps its own effort: a changed
+# effort can make its prompt cache miss.
+SIDE_EFFORT = "" if "claude" in MODEL.lower() else "low"
+# Audit / review calls benefit from moderate reasoning without slowing down closing summaries.
+AUDIT_EFFORT = "" if "claude" in MODEL.lower() else "medium"
+# The notes replace all that was read, and are written once in a long run.
+NOTES_EFFORT = SIDE_EFFORT and "medium"
+# A reply cut off at the output limit before it wrote anything (all of it went to
+# thinking) is asked for again, in one small step: first at the worker's own effort,
+# since the decision it was working on still needs the thought, then at these lower ones.
+LENGTH_EFFORTS = (None, "medium", "low")
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+# a visible reply cut off at the limit is continued this many times in a row
+CONTINUE_ROUNDS = 4
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -60,290 +83,101 @@ RESPONSES_ONLY = re.compile(
 # Claude reuses a cached prompt prefix only where a request marks one
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = int(os.environ.get("TOOL_RESULT_CHARS", "30000"))
-# MCP tools are offered as functions up to this many characters of JSON in all
-DIRECT_MCP_CHARS = int(os.environ.get("DIRECT_MCP_CHARS", "24000"))
-MAX_DIRECT_MCP = int(os.environ.get("MAX_DIRECT_MCP", "16"))
-MCP_CATALOG_CHARS = int(os.environ.get("MCP_CATALOG_CHARS", "6000"))
-# functions one request may offer (OpenAI's limit), the built-in ones included
-MAX_TOOLS = 128
-KEEP_RECENT_RESULTS = int(os.environ.get("KEEP_RECENT_RESULTS", "12"))
-# Compaction goes down to this share of its threshold, so that history is
-# rewritten (and the prompt cache lost) rarely rather than every turn.
-COMPACT_LOW_SHARE = 0.6
-FINISH_MARGIN_SEC = 180
-# view_image (VIEW_IMAGES=0 turns it off): the longest side sent to the model
-# (IMAGE_MAX_SIDE), the tokens one image is counted as, and how many images the
-# conversation holds before all but the newest few are dropped
-VIEW_IMAGES = os.environ.get("VIEW_IMAGES", "1") != "0" and Image is not None
-IMAGE_MAX_SIDE = int(os.environ.get("IMAGE_MAX_SIDE", "2000"))
-IMAGE_TOKENS = 1600
-MAX_IMAGES = 8
-KEEP_IMAGES = 3
-# images the conversation holds before the old ones are replaced by a note. That
-# rewrites an old message, so the prompt cache misses from there on: keep it high.
-# A small window needs a low one (8 was the earlier value).
-IMAGE_HOLD = int(os.environ.get("IMAGE_HOLD", "24"))
-MAX_VIEW_BYTES = 60_000_000
-IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
-# an endpoint's error that says it cannot take the images
-IMAGE_ERROR = re.compile(r"image|vision|multimodal|mmproj", re.I)
-if Image is not None:
-  Image.MAX_IMAGE_PIXELS = 250_000_000  # large drawing scans
-# renders part of a PDF page, in the task container, with what it has
-PDF_RENDER = """
-import subprocess, sys
-path, page, out, side = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-left, top, right, bottom = map(float, sys.argv[5:9])
-try:
-    try:
-        import pymupdf
-    except ImportError:
-        import fitz as pymupdf
-except ImportError:
-    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), "-r", "200",
-                    "-png", "-singlefile", path, out[:-4]], check=True)
-    print("WHOLE")
-    sys.exit()
-doc = pymupdf.open(path)
-if not 1 <= page <= len(doc):
-    sys.exit(f"the PDF has {len(doc)} page(s)")
-sheet = doc[page - 1]
-area = sheet.rect
-clip = pymupdf.Rect(area.x0 + left * area.width, area.y0 + top * area.height,
-                    area.x0 + right * area.width, area.y0 + bottom * area.height)
-zoom = side / max(clip.width, clip.height)
-sheet.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False).save(out)
-print("PAGES", len(doc))
-"""
-# the requirement list (LEDGER=0 turns it off), saved in the task container
-LEDGER = os.environ.get("LEDGER", "1") != "0"
-LEDGER_PATH = "/tmp/ple_work/requirements.json"
-# a run that reaches its answer with an empty list is sent back once to make it
-LEDGER_REQUIRED = os.environ.get("LEDGER_REQUIRED", "1") != "0"
-LEDGER_FIELDS = (
-    "source", "clause", "requirement", "value", "kind", "applies_to", "status", "evidence"
+# A tool call a model writes as text is run: "auto" only for a model on this
+# machine (TEXT_CALLS=1: always, 0: never).
+TEXT_CALLS = os.environ.get("TEXT_CALLS", "auto")
+
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0),
 )
-# characters of the list that are repeated after older turns are summarized
-LEDGER_NOTE_CHARS = 12_000
-# after the first final answer a reviewer with a fresh context checks the work,
-# and what it finds goes back to be fixed (CHECK_ROUNDS=0: never); not with less
-# than CHECK_MIN_SEC of the task left
-CHECK_ROUNDS = int(os.environ.get("CHECK_ROUNDS", "1"))
-CHECK_MIN_SEC = int(os.environ.get("CHECK_MIN_SEC", "900"))
-REVIEW_TOOLS = ("bash", "read_file", "write_file", "view_image")
-START_MARK = "/tmp/ple_work/start"
-SNAPSHOT = "/tmp/ple_work/before_review.tar"
-# up to this many MB of the workspace are saved before a review, so that a
-# change the reviewer makes to any file can be undone (0: only the changed files)
-# whether the files from before a review are put back if the worker's repair leaves
-# more faults than there were (0: keep the repair)
-REPAIR_GUARD = os.environ.get("REPAIR_GUARD", "1") != "0"
-REVIEW_BACKUP_MB = int(os.environ.get("REVIEW_BACKUP_MB", "500"))
-# a review is PASS, FIX or UNKNOWN: a PASS from a reviewer that opened or ran
-# nothing, an empty report and a crashed review are UNKNOWN (tried once more),
-# and the verdict is logged with a hash of the files it looked at
-REVIEW_TYPED = os.environ.get("REVIEW_TYPED", "1") != "0"
-ARTIFACT_HASH = r"""
-import hashlib, sys
-h = hashlib.sha256()
-for p in sys.argv[1:]:
-    try:
-        item = hashlib.sha256()
-        with open(p, "rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                item.update(block)
-        digest = item.digest()
-    except OSError:
-        digest = hashlib.sha256(b"?").digest()
-    h.update(p.encode() + b"\0" + digest)
-print(h.hexdigest())
-"""
-VERDICT = re.compile(r"VERDICT:\W*(PASS|FIX)", re.I)
-# looks up clauses and values in the source files, in the task container
-SOURCE_CHECK = r"""
-import html, json, os, re, subprocess, sys, zipfile
-def text_of(path):
-    low = path.lower()
-    if low.endswith((".docx", ".xlsx", ".pptx")):
-        with zipfile.ZipFile(path) as z:
-            parts = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
-                     if n.endswith(".xml")]
-        joined = " ".join(re.sub(r"</(w:p|a:p|row|si)>", " ", p) for p in parts)
-        return html.unescape(re.sub(r"<[^>]+>", "", joined))
-    if low.endswith(".pdf"):
-        try:
-            try:
-                import pymupdf
-            except ImportError:
-                import fitz as pymupdf
-            return " ".join(p.get_text() for p in pymupdf.open(path))
-        except ImportError:
-            return subprocess.run(["pdftotext", path, "-"], capture_output=True,
-                                  check=True).stdout.decode("utf-8", "replace")
-    with open(path, "rb") as f:
-        return f.read(20_000_000).decode("utf-8", "replace")
-def plain(s):
-    return re.sub(r"\s+", " ", re.sub(r"(?<=\d),(?=\d{3})", "", s)).lower()
-strict = len(sys.argv) > 5 and sys.argv[5] == "1"
-def has_number(n, text):
-    return bool(re.search(r"(?<![\d.])" + re.escape(n) + r"(?!\.?\d)", text))
-def has_clause(clause, numbers, text):
-    if strict:
-        # 3.2 is not in 13.25
-        return not clause or has_number(clause, text) or (bool(numbers) and all(has_number(n, text) for n in numbers))
-    return not clause or clause in text or (bool(numbers) and all(n in text for n in numbers))
-typed = len(sys.argv) > 6 and sys.argv[6] == "1"
-MINUS = "-−–"
-UNIT = re.compile(r"\s{0,2}([a-zµ%°][a-zµ%°/²³^0-9]*)")
-def context(text, start, end):
-    # the sign, operator and unit written around the number at text[start:end]
-    before, after = text[max(0, start - 14):start], text[end:end + 14]
-    sign = ""
-    if before[-1:] in tuple(MINUS) and not re.search(r"[\w)]$", before[:-1]):
-        sign = "-"
-    elif before[-1:] == "+" and not re.search(r"[\w)]$", before[:-1]):
-        sign = "+"
-    op = re.search(r"(>=|<=|[<>≤≥])\s*[-+−]?$", before)
-    op = {"≤": "<=", "≥": ">="}.get(op.group(1), op.group(1)) if op else ""
-    unit = UNIT.match(after)
-    return sign.replace("+", ""), op, (unit.group(1) if unit else "")
-def typed_problems(value, text):
-    bad = []
-    for m in re.finditer(r"(?<![\d.])\d+(?:\.\d+)?", value):
-        want = context(value, m.start(), m.end())
-        found = [context(text, o.start(), o.end()) for o in re.finditer(r"(?<![\d.])" + re.escape(m.group(0)) + r"(?!\.?\d)", text)]
-        if not found:
-            continue  # absence is reported elsewhere
-        def fits(have):
-            return (have[0] == want[0]
-                    and (not want[1] or not have[1] or have[1] == want[1])
-                    and (not want[2] or not have[2] or have[2] == want[2]))
-        if not any(fits(h) for h in found):
-            seen = ", ".join(sorted({(h[1] + " " + h[0] + m.group(0) + " " + h[2]).strip() for h in found})[:3])
-            bad.append("the number " + m.group(0) + " is there, but not as " + (" ".join(x for x in (want[1], want[0] + m.group(0), want[2]) if x)) + " (the source has " + seen + ")")
-    return bad
-OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
-OLD_HEAD = re.compile(r"\b(?:superseded|cancell?ed|withdrawn|obsolete|void)\b", re.I)
-workdir, pages_on, copies = sys.argv[2], sys.argv[3] == "1", sys.argv[4]
-texts, errors, out = {}, [], []
-for item in json.load(open(sys.argv[1])):
-    path, problems = item["source"], []
-    if not os.path.isfile(path):
-        out.append([item["id"], "there is no source file at that path"])
-        continue
-    if path not in texts:
-        copy = os.path.join(copies, os.path.relpath(path, workdir) + ".txt")
-        try:
-            if pages_on and os.path.isfile(copy):
-                raw = open(copy, encoding="utf-8", errors="replace").read()
-            else:
-                raw = text_of(path)
-            texts[path] = raw
-        except Exception as exc:
-            errors.append(os.path.basename(path) + ": " + type(exc).__name__ + " " + str(exc)[:100])
-            texts[path] = ""
-    raw = texts[path]
-    text = plain(raw)
-    if not text.strip():
-        if typed:
-            out.append([item["id"], "UNKNOWN: the source gave no text (a scan or a drawing, or it could not be read), so the clause and value are not verified"])
-        continue  # a drawing or a scan: nothing to look up
-    if strict:
-        why = OLD_PATH.search(os.path.relpath(path, workdir)) or OLD_HEAD.search(raw[:1500])
-        if why:
-            problems.append("the source looks superseded or archived ('" + why.group(0)
-                            + "'): a requirement taken from it may not govern")
-    clause = plain(item.get("clause") or "")
-    numbers = re.findall(r"\d+(?:[.-]\d+)+|\d+", clause)
-    values = re.findall(r"\d+(?:\.\d+)?", plain(item.get("value") or ""))
-    pages = {}
-    if pages_on:
-        parts = re.split(r"\[page (\d+)\]", raw)
-        pages = {int(parts[i]): plain(parts[i + 1]) for i in range(1, len(parts) - 1, 2)}
-    if clause and not has_clause(clause, numbers, text):
-        problems.append("clause not found in the source")
-    elif len(pages) > 1 and clause and values:
-        on = [p for p, t in pages.items() if has_clause(clause, numbers, t)]
-        if on and not any(all(has_number(n, pages[p]) for n in values) for p in on):
-            anywhere = [p for p, t in pages.items() if all(has_number(n, t) for n in values)]
-            problems.append("the value is not on the page of the clause (page "
-                            + ", ".join(map(str, on[:3])) + ")"
-                            + (f"; it appears on page {anywhere[0]}" if anywhere else ""))
-    if not any(p.startswith("the value is not on") for p in problems):
-        missing = [n for n in values if not has_number(n, text)]
-        if missing:
-            problems.append("value not found in the source: " + ", ".join(missing))
-        elif typed and item.get("value"):
-            problems += typed_problems(plain(item["value"]), text)
-    if problems:
-        out.append([item["id"], "; ".join(problems)])
-print(json.dumps({"problems": out, "errors": errors}))
-"""
-# the requirement's value must be found with its sign, operator and unit, and a
-# source that gave no text is UNKNOWN; a reviewer's PASS needs inspections that
-# succeeded (0: numbers only, an attempt counts)
-SOURCE_TYPED = os.environ.get("SOURCE_TYPED", "1") != "0"
-# where the full text of a clipped tool result is kept, in the task container
-OUTPUT_DIR = "/tmp/ple_out"
-# turns with tool calls after which the model is told to have a first draft on disk (0: never)
-DRAFT_AFTER_CALLS = int(os.environ.get("DRAFT_AFTER_CALLS", "25"))
-DRAFT_NOTE = (
-    "\n[Checkpoint: unless every deliverable the task asks for is already on disk in its"
-    " required format and structure, write it now: the values you have derived, and"
-    " UNRESOLVED(<what is missing>) where a value still needs a source, never an invented"
-    " one. Then keep improving it.]"
-)
+
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # with a deadline, the most retries of one call (about an hour at the longest wait)
-MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "30"))
-# honour a Retry-After header (up to 300 s) and spread each wait by +-20% (0: the
-# fixed waits)
-RETRY_SMOOTHING = os.environ.get("RETRY_SMOOTHING", "1") != "0"
-# How endpoints word an error saying the conversation no longer fits (xAI's:
-# "maximum prompt length is N but the request contains M tokens"). OpenAI's
-# error for too many tools ("'tools': array too long") does not match.
-CONTEXT_FULL = re.compile(
-    r"context.?(length|window|size|limit)|maximum context|too many"
-    r" tokens|prompt is too long|maximum prompt length"
-    r"|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)"
-    r"|exceed[^.]{0,40}(token|context)",
-    re.I,
+MAX_RETRIES = 30
+
+# ---------------------------------------------------------------- context
+
+# Each model's context window in tokens, the prompt size at which compaction starts and
+# the most output tokens to ask for, by the first name its MODEL_NAME contains. Compaction replaces turns with
+# notes, losing detail and the prompt cache, so a model with a window of a million
+# tokens does it late: Gemini (the window as models.md gives it) at 800k, since its
+# cached tokens cost a twentieth of new ones and a history read again costs more than
+# one kept; Claude Opus 5.5 (as the hermes sample gives it) at 400k.
+# Any other model's window is unknown until an endpoint reports it
+# (its context-length error is read) and it compacts at 150k. Gemini's output limit
+# (models.md) covers its thinking too, which at high effort can pass 32,000 tokens on one
+# decision. MODEL_CONTEXT_TOKENS, COMPACT_AT_TOKENS and MAX_OUTPUT_TOKENS override these;
+# compaction never starts below a quarter of a known window, so a cheaper test of a 1M
+# model lowers both.
+MODEL_PROFILES = (
+    ("gpt-oss", 131072, 82000, 32000),
+    ("gemini", 1048576, 800000, 65536),
+    ("claude", 1000000, 400000, 32000),
 )
-# A reply that announces work instead of reporting it
-ANNOUNCES_WORK = re.compile(
-    r"\b(?:next,? I(?:['\u2019]ll| will)\b"
-    r"|I(?:['\u2019]ll| will) (?:now|next|then|proceed|start|begin)\b"
-    r"|let me (?:now|start|begin|proceed)\b"
-    r"|let(?:['\u2019]s| us) (?:begin|start)\b)",
-    re.I,
-)
-# Files an instruction asks for: under output/ or submission/, or named after
-# "save ... as/to" or "named".
-FILE_NAME = (
-    r"[\w./-]*[\w-]\.(?:docx|xlsx|pptx|pdf|zip|csv|json|md|py|ifc|dxf)\b"
-)
-NAMED_OUTPUT = re.compile(
-    rf"(?<![\w./-])((?:[\w./-]*/)?(?:output|submission)/{FILE_NAME})"
-    rf"|(?:\bsaved?\b[^.`\n]{{0,80}}?\b(?:as|to)|\bnamed)\s+`?({FILE_NAME})",
-    re.I,
-)
-EMPTY_BINARY_WRITE = re.compile(
-    r"(?:^|[;&|\n]\s*)(?:touch\b[^\n;|&]*"
-    r"|(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?"
-    r"|:\s*>\s*[^\n;|&]*?"
-    r"|cat\s*<<[^\n]*?>\s*[^\n;|&]*?)"
-    r"\.(?:xlsx|pdf|docx|pptx|zip)\b",
-    re.I,
-)
-# a file the instruction names as optional, a default or something a program
-# writes is not a deliverable the task requires
-OPTIONAL_NEAR = re.compile(
-    r"optional|if present|if you want|may write|may also|default|writes? (?:it|them|this)?\s*(?:to|as)\b|when (?:it )?run|when executed|side file|not a gate",
-    re.I,
-)
-UNRESOLVED_PLACEHOLDER = re.compile(r"^\s*<[^<>\n]{1,80}>\s*$")
+DEFAULT_CONTEXT_TOKENS, _DEFAULT_COMPACT_AT, _DEFAULT_OUTPUT = next(
+    (profile[1:] for profile in MODEL_PROFILES if profile[0] in MODEL.lower()), (0, 150000, 32000))
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS") or _DEFAULT_OUTPUT)
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS") or _DEFAULT_COMPACT_AT)
+# the model's context window in tokens (0: unknown until an endpoint reports it)
+CONTEXT_TOKENS = int(os.environ.get("MODEL_CONTEXT_TOKENS") or DEFAULT_CONTEXT_TOKENS)
+
+
+# room for a history of several hundred thousand tokens, with its pictures and long notes
+WIDE = CONTEXT_TOKENS >= 900_000
+
+
+def window_share(chars: int, share: int) -> int:
+  """`chars`, cut on a small window to 1/`share` of it (about 4 characters a token)."""
+  return chars if not CONTEXT_TOKENS else max(4000, min(chars, CONTEXT_TOKENS * 4 // share))
+
+
+# Compaction goes down to this share of its threshold, so that history is
+# rewritten (and the prompt cache lost) rarely rather than every turn.
+COMPACT_LOW_SHARE = 0.72
+# tool results compaction leaves whole, newest first
+KEEP_RECENT_RESULTS = 6
+# characters of a tool's schemas shown at once (a sixteenth of a small window)
+TOOL_RESULT_CHARS = window_share(24000, 16)
+# the tool results of one turn beyond this many characters are kept on disk and shown short
+TURN_RESULT_CHARS = 160_000 if WIDE else window_share(48000, 8)
+# characters of one tool result shown to the model: of a text file as many whole lines as fit, of a command's
+# output its first and last lines. The whole of a longer output is saved in the task container (OUTPUT_DIR), and
+# the shown part names the lines that are left out. Models read documents with commands too, several at once, and
+# do not open the saved copy afterwards, so a wide window shows ten pages more before it cuts.
+READ_CHARS = 60_000 if WIDE else TOOL_RESULT_CHARS
+OUTPUT_DIR = "/tmp/ple_work/saved"
+INCOMPLETE = "[incomplete output"
+# characters an unread tool result keeps, however full the context
+UNREAD_KEEP = 600
+# the head of the conversation that compaction never removes stays within this
+# share of the compaction threshold
+PIN_SHARE = 0.35
+# the notes of each compaction are kept whole and saved to a file
+NOTES_PATH = "/tmp/ple_work/notes.md"
+NOTES_HEAD = "Your notes on the work so far"
+NOTES_CHARS = 60000 if WIDE else 12000
+KEEP_NOTES = 3 if WIDE else 1  # how many of the latest notes stay in view, while they fit in NOTES_CHARS
+SUMMARY_PROMPT = f"""The conversation is getting long, so earlier turns will be replaced with one consolidated note, and \
+you will no longer see what it leaves out. Write a complete, factual engineering handoff of at most {NOTES_CHARS} \
+characters, covering ONLY verified facts:
+1. Required deliverables (exact paths, formats, zip members/root).
+2. Every limit, tolerance and requirement seen so far, one per line: what it applies to, the number with its unit, \
+whether it is a least, a most or an exact value, its document and clause or sheet, and whether the work meets it, breaks \
+it or has not applied it yet. Leave none out because it looks minor or settled.
+3. Governing sources read vs superseded/excluded sources.
+4. What the drawings, photos and scans show that the work needs, by sheet (dimensions, coordinates, notes): the pictures \
+go too.
+5. Exact derived numbers, units, and design decisions already made (with source document and clause/page), and the \
+alternatives compared, with their results.
+6. Current files/scripts written in workspace, `/tmp/ple_work/scratch`, `/tmp/ple_work/limits.py`, and exact `/tmp/ple_work/saved/` paths; exact MCP mutation receipts/IDs, sent emails, and uploaded paths; checks passed/failed; and remaining steps (a source you still have to read is one of these steps).
+7. Any `"as of"` cutoff dates and explicit out-of-scope exclusions.
+8. Open questions, with what the record says for and against each. Settle none of them here: the notes are a record, \
+and a conclusion reached while writing them has been checked against no source.
+Write the notes now as plain prose, from what is shown above: nothing more can be read first, no tool can run in this \
+reply, and a tool call written as text is discarded."""
 # The context window and the prompt's share of it, as vLLM, OpenAI, Anthropic,
 # Gemini and xAI word them in such an error.
 WINDOW_RE = re.compile(
@@ -360,9 +194,29 @@ PROMPT_RE = re.compile(
     r"|request \((\d+) tokens\) exceeds",
     re.I,
 )
+# How endpoints word an error saying the conversation no longer fits (xAI's:
+# "maximum prompt length is N but the request contains M tokens"). OpenAI's
+# error for too many tools ("'tools': array too long") does not match.
+CONTEXT_FULL = re.compile(
+    # a limit on the rate of calls or tokens passes by itself: the size of the request did not cause it
+    r"\A(?!.*(?:rate.?limit|quota|throttl|resource.?exhausted|(?:tokens?|requests?) per (?:second|minute|hour|day)"
+    r"|wait before|try again (?:later|in)))"
+    r"(?=.*(?:context.?(?:length|window|size|limit)|maximum context|too many tokens|prompt is too long|maximum prompt length"
+    r"|(?:input|prompt|request|messages?)\b[^.]{0,40}(?:too long|exceed)"
+    r"|exceed[^.]{0,40}(?:token|context)))",
+    re.I | re.S,
+)
+# of these, the errors about the length asked for the reply alone
+OUTPUT_FULL = re.compile(
+    r"\A(?!.*(?:context|prompt|input|messages))"
+    r"(?=.*(?:max_?(?:completion_|output_)?tokens|maxOutputTokens|(?:output|completion) tokens))",
+    re.I | re.S,
+)
+# The request holds too many bytes, whatever its number of tokens: pictures are what fills it.
+BODY_FULL = re.compile(
+    r"\b(?:payload|request body|request entity|content length)\b[^.]{0,30}(?:too large|exceed|larger)"
+    r"|\bexceed[^.]{0,30}\bbytes\b", re.I)
 MIN_OUTPUT = 1024  # the fewest output tokens to ask for
-# characters an unread tool result keeps, however full the context
-UNREAD_KEEP = 600
 # tokens left free in the window, since tokenizers count a little differently
 CONTEXT_MARGIN = 1024
 # How endpoints word an error refusing a parameter or value outright, unlike one
@@ -391,464 +245,695 @@ DELTA_FIELDS = {
     "reasoning",
 }
 
-client = openai.AsyncOpenAI(
-    base_url=os.environ.get("MODEL_BASE_URL"),
-    api_key=os.environ.get("MODEL_API_KEY") or "none",
-    max_retries=0,
-    timeout=900,
-)
+# ---------------------------------------------------------------- images
 
-# read every document in the workspace before the first model call
-INTAKE = os.environ.get("INTAKE", "1") != "0"
-# how often faults found by the code checks go back to the model (0: off)
-CODE_CHECK_ROUNDS = int(os.environ.get("CODE_CHECK_ROUNDS", "2"))
-# how often an answer is held back while documents that mention the task's terms
-# are unopened; each time the next one is put in front of the model
-UNREAD_ROUNDS = int(os.environ.get("UNREAD_ROUNDS", "6"))
-# reasoning effort for the closing summary and the compaction notes, which need
-# little thinking ("": the worker's own effort). Only changes an effort the
-# worker sends.
-# Claude keeps its own effort until measured: a changed effort may make its prompt
-# cache miss for the whole conversation, which would cost more than it saves.
-SIDE_EFFORT = os.environ.get(
-    "SIDE_EFFORT", "" if "claude" in MODEL.lower() else "low"
-)
-# how many times a reply that announces work still to do is sent back (0: never)
-ANNOUNCE_ROUNDS = int(os.environ.get("ANNOUNCE_ROUNDS", "2"))
-# whether to point out files the instruction names that do not exist (0: never)
-OUTPUT_CHECK = os.environ.get("OUTPUT_CHECK", "1") != "0"
-# whether a same-named file elsewhere counts as the deliverable only when it was
-# written during the task (0: any file with that name counts)
-OUTPUT_MUST_BE_NEW = os.environ.get("OUTPUT_MUST_BE_NEW", "1") != "0"
-UNREAD_CHARS = int(os.environ.get("UNREAD_CHARS", "5000"))
-
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash \
-(each command starts in {workdir}{folder_note}), read_file, write_file and edit_file. The container has no internet \
-access.{mcp}
-
-How to work:
-- Follow the task's file-order instructions literally. If it names an instruction
-  file such as task.md, read it first; if it does not name one, do not invent a path.
-- Plan before you write: list every deliverable the task asks for and what each must hold (files, sheets,
-  columns, one row per what, the members of a zip). Then read the project documents that govern the work
-  (specifications, schedules, drawings, memos, RFI responses, templates) and search the reference documents
-  (standards, codes, manuals) for the clauses you need rather than reading them whole. Where documents
-  conflict, decide which one governs and say why. Use templates for their structure; keep their names only
-  when the task requires those exact names.
-{vision}{ledger}{sheets}- Compute every number with code from values found in the sources, check units, and keep the \
-source of each value. Never invent a value, a row or a result. While a value cannot be derived yet, write \
-UNRESOLVED(<what is missing>) in its place and come back to it.
-- Keep your own scripts, notes and intermediate files in /tmp/ple_work/scratch. Keep superseded output versions \
-there too unless the task explicitly requests them. The grader reads every file you \
-create or change in the task folder as part of your answer, so leave only deliverables there.
-- If the task sets an early-submission milestone, meet it: write every required file in its required format and \
-structure, with the values derived so far and UNRESOLVED markers for the rest, then improve it in place. There is \
-no reward for finishing early: use the time to read, compute and check.
-- Do not repeat a failed command or API experiment with minor variations more than twice. After a second failure, switch to documented usage, inspect the relevant source or help, or record the limitation and continue with other deliverables.
-- After each useful source read, capture its governing values and decision in the work product or concise notes.
-- Before a negative conclusion (no record, no identifier, no test, or no evidence), search the relevant file inventory, extracted text and available application records. State the scope, terms and result of the search. A failed tool call, empty extraction or unread image leaves the question unverified; it does not prove absence.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for; a zip holds the files \
-the task lists, at the place in the archive it says (at the root unless told otherwise). Never use placeholder \
-bytes, empty templates, TODOs, sample or copied rows, or a file that only has the right name as a substitute for \
-the requested work.
-- When the task provides a template to edit, preserve and tailor its actual content. A newly written stub with \
-the same headings does not satisfy an instruction to edit that template. For a table with one row per item, \
-extract the actual item IDs from the governing source, compute each row, then compare the source and output ID \
-sets; headers alone and repeated example rows are incomplete.
-- Package files safely: collect the explicit input file list before opening a ZIP; exclude the destination ZIP \
-and every temporary archive. Use ZIP_DEFLATED, write the archive to a temporary path outside the input tree, \
-close it, reopen it to verify member names and CRCs, then atomically replace the requested ZIP with os.replace. \
-Never walk an output directory into an archive being written inside that directory. Check the final archive's \
-size and contents after the last edit; a failed packaging command can leave a corrupt file at the right name.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Never use `touch`, `echo`, or `printf` to create a PDF, spreadsheet, document,
-  presentation, or ZIP; generate and validate the actual format with code.
-- Never copy an angle-bracket placeholder literally into a deliverable; replace
-  it with the actual value found in the task files or tool results.
-- When a task asks you to use a tool's returned value, copy the value from the
-  tool result exactly; do not substitute the tool's name or description.
-- Before you finish, open every deliverable again, check it against the task item by item, and fix any errors. \
-  Replace every UNRESOLVED marker with the derived value or, only where the task permits it, a stated engineering \
-  assumption recorded as such in the deliverable. Never invent data merely to remove a marker; disclose a source \
-  gap you cannot resolve. A marker left in a numeric cell can make a whole package invalid. \
-  Do not report future steps for work that the task requires you to do now. Keep using tools until the requested \
-  work is complete or the task deadline is reached.
-{tool_errors}- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
-
-When the work is done, answer without calling a tool. That answer is graded together with your files, so write it \
-for the person who asked: first the direct answer to each question they asked, then the key figures with the document \
-each comes from, then the files you delivered. State only what you confirmed in a source, and do not narrate your own \
-checking."""
-
-# a spreadsheet library writes a formula without its result, and the programs that
-# read the file cannot calculate (0: leave this out of the prompt)
-# one log line per model call and per tool call (0: none)
-TURN_LOG = os.environ.get("TURN_LOG", "1") != "0"
-# Visible model replies used to disappear from run logs unless they were the final answer.
-# Keep bounded text (never hidden reasoning or tool argument values) for failure diagnosis.
-TURN_TEXT_CHARS = max(0, min(16000, int(os.environ.get("TURN_TEXT_CHARS", "12000"))))
-# tell the model which tool errors to retry, which to look into first
-TOOL_ERROR_CLASSES = os.environ.get("TOOL_ERROR_CLASSES", "1") != "0"
-TOOL_ERRORS_PLAIN = """- A tool error means the requested operation did not happen. Correct the method and retry; never claim a rejected \
-  or failed file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
+# view_image (VIEW_IMAGES=0 turns it off): the longest side sent to the model,
+# the tokens one image is counted as, and how many images the conversation holds
+VIEW_IMAGES = os.environ.get("VIEW_IMAGES", "1") != "0" and Image is not None
+IMAGE_MAX_SIDE = 2000
+IMAGE_TOKENS = 1600
+MAX_IMAGES = 8
+KEEP_IMAGES = 8 if WIDE else 3
+# Pictures the conversation holds, by number and by the characters of their data, before
+# the older ones are replaced by a note, down to half of both limits. That rewrites old
+# messages, so the prompt cache misses from there on, and the worker loses its drawings:
+# keep both high. A request also carries its text, below REQUEST_BYTES in all.
+IMAGE_HOLD = 90 if WIDE else 24
+IMAGE_HOLD_CHARS = 10 << 20
+MAX_VIEW_BYTES = 60_000_000
+IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
+# an endpoint's error that says it cannot take the images
+IMAGE_ERROR = re.compile(r"image|vision|multimodal|mmproj", re.I)
+if Image is not None:
+  Image.MAX_IMAGE_PIXELS = 250_000_000  # large drawing scans
+# renders part of a PDF page, in the task container, with what it has
+PDF_RENDER = r"""
+import re, subprocess, sys
+path, page, out, side = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+left, top, right, bottom = map(float, sys.argv[5:9])
+span_w, span_h = max(right - left, 1e-6), max(bottom - top, 1e-6)
+try:
+    try:
+        import pymupdf
+    except ImportError:
+        import fitz as pymupdf
+except ImportError:
+    def info(*of):
+        try:
+            return subprocess.run(["pdfinfo", *of, path], capture_output=True, text=True).stdout
+        except (FileNotFoundError, OSError):
+            return ""
+    m_pages = re.search(r"(?m)^Pages:\s+(\d+)", info())
+    count = int(m_pages[1]) if m_pages else 0
+    if count and not 1 <= page <= count:
+        sys.exit(f"the PDF has {count} page(s)")
+    told = info("-f", str(page), "-l", str(page))
+    size = re.search(r"(?m)^Page.* size:\s+([\d.]+) x ([\d.]+)", told)
+    cut = ["-r", "200"]
+    if size:  # only the region, as large as a picture may be, clamped to safe DPI and >=1 px
+        wide, high = float(size[1]), float(size[2])
+        if re.search(r"(?m)^Page.* rot:\s+(?:90|270)", told):
+            wide, high = high, wide
+        raw_dots = side / max(span_w * wide, span_h * high, 1e-6)
+        dpi = min(600.0, max(1.0, 72.0 * raw_dots))
+        dots = dpi / 72.0
+        cut = ["-r", f"{dpi:.3f}"]
+        cut += ["-x", str(max(0, round(left * wide * dots)))]
+        cut += ["-y", str(max(0, round(top * high * dots)))]
+        cut += ["-W", str(max(1, round(span_w * wide * dots)))]
+        cut += ["-H", str(max(1, round(span_h * high * dots)))]
+    subprocess.run(["pdftoppm", "-f", str(page), "-l", str(page), *cut, "-png", "-singlefile", path, out[:-4]], check=True)
+    print("" if size else "WHOLE", f"PAGES {count}" if count else "")
+    sys.exit()
+doc = pymupdf.open(path)
+if not 1 <= page <= len(doc):
+    sys.exit(f"the PDF has {len(doc)} page(s)")
+sheet = doc[page - 1]
+area = sheet.rect
+clip = pymupdf.Rect(area.x0 + left * area.width, area.y0 + top * area.height,
+                    area.x0 + max(right, left + 1e-6) * area.width,
+                    area.y0 + max(bottom, top + 1e-6) * area.height)
+zoom = min(600.0 / 72.0, side / max(clip.width, clip.height, 1e-6))
+sheet.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=clip, alpha=False).save(out)
+print("PAGES", len(doc))
 """
-TOOL_ERRORS_CLASSED = """- A tool error starts with `error`. `error[permanent]`: the call was refused or is wrong and the operation did not \
-  happen; correct the input and try again. `error[transient]`: a temporary failure; repeat it once if the call only \
-  reads. `error[unknown outcome]`, or a command that timed out: the operation may have run, so look at its effect \
-  first and do not repeat a send, create or delete that may have gone through. Never claim a rejected or failed \
-  file write succeeded. If deliverables remain incomplete at the deadline, state that plainly.
-"""
-# a record of the MCP calls that change something; an identical repeat of one that
-# went through (or may have) is held back once (0: every call runs)
-ACTION_LOG = os.environ.get("ACTION_LOG", "1") != "0"
+
+# ---------------------------------------------------------------- task tools (MCP)
+
+# functions one request may offer (OpenAI's limit), the built-in ones included
+MAX_TOOLS = 128
+# Task tools are offered as functions while their schemas fit in this many
+# characters of JSON; past that the most relevant ones are, and every tool stays
+# reachable through mcp_find and mcp_call.
+DIRECT_MCP_CHARS = 40000
+MCP_CATALOG_CHARS = 6000
+CATALOG_MAX_NAMES = 80
+# one gateway can front many applications, each a group of tools with one prefix
+# (13 in the app tasks); an application left out of the overview is one the model
+# does not know of
+CATALOG_MAX_GROUPS = 24
+# a record of the task-tool calls that change something; an identical repeat of
+# one that went through (or may have) is held back once
 ACTION_LOG_PATH = "/tmp/ple_work/actions.jsonl"
-# the scan also reads docx headers, footers, footnotes and comments, real sheet
-# names, IFC and DXF summaries, and lists scanned PDFs (0: the earlier scan)
-INTAKE_RICH = os.environ.get("INTAKE_RICH", "1") != "0"
-# a document counts as opened only after a successful read of it (0: any tool
-# call that names the file)
-STRICT_READS = os.environ.get("STRICT_READS", "1") != "0"
-# the requirement source check reads the scan's text copies and wants a clause and
-# its value on the same page of a PDF (0: the whole document)
-SOURCE_PAGES = os.environ.get("SOURCE_PAGES", "1") != "0"
-# read the small text files the instruction names in backticks before the model
-# starts, and rank documents by their terms too (0: only `task.md` when told to)
-PREFLIGHT_NAMED = os.environ.get("PREFLIGHT_NAMED", "1") != "0"
-# an empty reply cut off at the output limit (all of it went to thinking) is
-# followed by a call at this lower effort ("": the same effort again)
-LENGTH_EFFORT = os.environ.get("LENGTH_EFFORT", "low")
-# read_file takes start_line and end_line to read part of a long file (0: whole
-# files only)
-READ_SLICES = os.environ.get("READ_SLICES", "1") != "0"
-# two empty turns in a row no longer end the run before the missing-output, code
-# and review checks have run once; a length-cut empty reply keeps the lower
-# effort until the model writes something (0: the old exit)
-EMPTY_GATES = os.environ.get("EMPTY_GATES", "1") != "0"
-LENGTH_PERSIST = EMPTY_GATES
-# the workspace is recorded (size, sha256) at the start, so a starter stub or a
-# file moved in with an old time is told from one the task wrote
-START_MANIFEST_ON = os.environ.get("START_MANIFEST", "1") != "0"
-# a tool call printed as text is run only when the reply is the call and at most
-# 120 other characters, and never for a task tool that is not read-only (0: any
-# JSON in the reply)
-# a tool call written as text is run: `auto` only for a model on this machine
-TEXT_CALLS = os.environ.get("TEXT_CALLS", "auto")
-TEXT_CALLS_STRICT = os.environ.get("TEXT_CALLS_STRICT", "1") != "0"
-# an HTTP 413 drops older images, compacts or cuts unread results and retries,
-# instead of ending the run (0: the old end)
-REQUEST_TOO_LARGE = os.environ.get("REQUEST_TOO_LARGE", "1") != "0"
-# an MCP tool is read-only if any word of its name reads (`email_list`) and none
-# writes (0: only the first word counts)
-READ_NAME_ANYWHERE = os.environ.get("READ_NAME_ANYWHERE", "1") != "0"
-# read_file: an end before the start is an error, a binary or missing file points
-# to its text copy, and a slice of a file over 10 MB is cut out in the container
-READ_HINTS = os.environ.get("READ_HINTS", "1") != "0"
-# the worker is not told how to unpack the review's backup (a model ran it over
-# the workspace), and a repair that left faults gets one look to fix them before
-# any rollback (0: the old text, and rollback at once)
-REVIEW_NO_TAR = os.environ.get("REVIEW_NO_TAR", "1") != "0"
-REPAIR_RECHECK = os.environ.get("REPAIR_RECHECK", "1") != "0"
-# the source check also rejects 3.2 matching inside 13.25 and flags a source that
-# is archived or marked superseded (0: the plain substring match)
-SOURCE_AUTHORITY = os.environ.get("SOURCE_AUTHORITY", "1") != "0"
-# named_outputs skips a file named as optional, a default or a side file, and
-# keeps the fullest path of a file (0: the first match by base name)
-NAMED_OPTIONAL = os.environ.get("NAMED_OPTIONAL", "1") != "0"
-# each unread-document round shows a document not shown before (0: the first)
-UNREAD_CYCLE = os.environ.get("UNREAD_CYCLE", "1") != "0"
-# one reading of a reply's token usage for the prompt size, the report to the
-# evaluator and the log: cache reads and writes given outside the prompt count are
-# added to it (0: the prompt count as sent)
-USAGE_UNIFIED = os.environ.get("USAGE_UNIFIED", "1") != "0"
-# the code checks audit a delivered register CSV: each row's document must be a
-# real, current file in the workspace that holds its clause and value
-REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
-# compaction keeps the notes of each round whole (never summarizing them again), saves
-# them to a file, and the head that is never compacted stays within PIN_SHARE of the
-# compaction threshold (0: the old single replaced notes, and any head size)
-NOTES_KEEP = os.environ.get("NOTES_KEEP", "1") != "0"
-NOTES_PATH = "/tmp/ple_work/notes.md"
-NOTES_HEAD = "Your notes on the work so far"
-NOTES_CHARS = int(os.environ.get("NOTES_CHARS", "30000"))
-PIN_SHARE = float(os.environ.get("PIN_SHARE", "0.35"))
-# the finish gates cost model calls, so: the empty-list prompt is for a workspace
-# that has documents to take requirements from, and a task that created or changed
-# no file (and has no application tools) gets no review (0: both always)
-REVIEW_SKIP_EMPTY = os.environ.get("REVIEW_SKIP_EMPTY", "1") != "0"
-# the prefix of an answer cut at the output limit is dropped when a gate asks for a
-# whole new answer, and the text kept as the final answer is only that of a reply
-# without tool calls, never a remark made before a tool call (0: the old behaviour)
-HEAD_RESET = os.environ.get("HEAD_RESET", "1") != "0"
-FINAL_ONLY_ANSWERS = os.environ.get("FINAL_ONLY_ANSWERS", "1") != "0"
-# a mutating call that may have gone through (a timeout, or a connection that
-# dropped after the request was sent) is not repeated at once, a call is recorded
-# before it is sent, and `export` tools are not read-only (0: the old rules)
-ACTION_STRICT = os.environ.get("ACTION_STRICT", "1") != "0"
-# an MCP result keeps its structured content beside a text message, and an image
-# in it is shown to the model like a view_image (0: text only)
-MCP_EVIDENCE = os.environ.get("MCP_EVIDENCE", "1") != "0"
-# the size estimate of a request counts the tool definitions (0: messages only)
-COUNT_SCHEMAS = os.environ.get("COUNT_SCHEMAS", "1") != "0"
-# a repair after a review is checked on every exit (a deadline or a model failure
-# too), and the reviewer\'s bash may not change files outside /tmp (0: only the
-# normal exit checks, and the reviewer\'s bash is not restricted)
-EXIT_CHECK = os.environ.get("EXIT_CHECK", "1") != "0"
-REVIEW_BASH_GUARD = os.environ.get("REVIEW_BASH_GUARD", "1") != "0"
-REVIEW_WRITES = re.compile(
-    r"(?:^|[;&|\s(\"'])(?:rm|mv|cp|rmdir|truncate|chmod|chown|ln|install|dd|patch|git\s+(?:checkout|reset|clean|apply))\b"
-    r"|\bsed\s+(?:-[A-Za-z]*i|--in-place)|\btee\b|>>?\s*(?!/dev/null|/tmp/|&)\S",
-    re.I,
-)
-# a python call that changes a file: judged by the path literal that follows it (REVIEW_PY_WRITES=0: not at all)
-REVIEW_PY_WRITES = os.environ.get("REVIEW_PY_WRITES", "1") != "0"
-PY_WRITE_CALL = re.compile(
-    r"\bopen\(\s*([^,)]+)\s*,\s*['\"][wax][^'\"]*['\"]"
-    r"|\.(?:write_text|write_bytes|unlink|rmdir)\(|\b(?:shutil\.(?:rmtree|move|copy\w*|copytree)|os\.(?:remove|unlink|rmdir|rename|replace|makedirs))\(",
-)
-# mcp_find searches parameter names, descriptions, enums, the original name and
-# title, says how many tools match, pages, lists by server for an empty query, and
-# pages a schema too large for one answer (0: the old keyword search)
-FIND_V2 = os.environ.get("FIND_V2", "1") != "0"
-# a file named with a folder must be a regular file at that path (a same-named file
-# in another folder does not stand for it); "optionally" only frees the file in
-# its own clause; a requirement marked met with no source and no value stays open
-# (each: 0 for the old behaviour)
-OUTPUT_EXACT = os.environ.get("OUTPUT_EXACT", "1") != "0"
-OUTPUT_CLAUSES = os.environ.get("OUTPUT_CLAUSES", "1") != "0"
-LEDGER_EVIDENCE = os.environ.get("LEDGER_EVIDENCE", "1") != "0"
-# the review's hash covers every changed file and every declared output whatever
-# its time stamp (up to HASH_FILES); a repair is undone when it brings a new serious
-# fault even if the count falls (0: the old 200 changed files, count only)
-HASH_FULL = os.environ.get("HASH_FULL", "1") != "0"
-HASH_FILES = int(os.environ.get("HASH_FILES", "2000"))
-FAULT_IDENTITY = os.environ.get("FAULT_IDENTITY", "1") != "0"
-HARD_FAULT = re.compile(
-    r"empty|missing|no body|corrupt|cannot|could not|unreadable|not a valid|invalid"
-    r"|error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|no file was created|formula without",
-    re.I,
-)
-# an oversized, unreadable or missing reply, a cancel or a lost connection after a
-# task-tool call was sent is an unknown outcome, not a refusal (0: timeouts only)
-UNKNOWN_STAGE_ON = os.environ.get("UNKNOWN_STAGE", "1") != "0"
-# a tool result cut during compaction is first saved, and its stub says where (0:
-# the old stub, which says to run the tool again)
-COMPACT_POINTER = os.environ.get("COMPACT_POINTER", "1") != "0"
-# every clipped result says how much is shown, the evaluator's own cut is marked
-# incomplete, and a task tool's structured or resource payload reaches the output
-# guard whole to be saved (0: the old notes, and the 15k and 30k slices)
-CLIP_MARK = os.environ.get("CLIP_MARK", "1") != "0"
-INCOMPLETE = "[incomplete output"
-# files and zip members the code checks did not inspect are reported UNKNOWN (logged,
-# and given to the reviewer), not passed over in silence (0: not reported)
-UNCHECKED_UNKNOWN = os.environ.get("UNCHECKED_UNKNOWN", "1") != "0"
-# the next request is sized as the last measured count plus what was added since,
-# for compaction and for the room left for output; the tool results of one turn
-# beyond TURN_RESULT_CHARS are kept on disk and shown short (0: the last count only)
-NEXT_BUDGET = os.environ.get("NEXT_BUDGET", "1") != "0"
-TURN_RESULT_CHARS = int(os.environ.get("TURN_RESULT_CHARS", "120000"))
-# the reviewer gets the task's read-only tools (read-only hint, or a name that
-# only reads) to read back what the worker did (0: no task tools for it)
-REVIEW_MCP = os.environ.get("REVIEW_MCP", "1") != "0"
-# the last state of the files that passed the checks is kept, and put back if the
-# final state brings a new serious fault the kept one did not have (0: off)
-INCUMBENT = os.environ.get("INCUMBENT", "1") != "0"
-INCUMBENT_TAR = "/tmp/ple_work/incumbent.tar"
-# mcp_find ranks by weighted term frequency and inverse document frequency (BM25) over
-# the name, original name, title, description, parameter names (required ones count
-# more), their descriptions and enums (0: counting the query words found); a call
-# is checked against the tool's own schema before it is sent; a long catalog is
-# described as groups with examples, not as every name
-RANK_BM25 = os.environ.get("RANK_BM25", "1") != "0"
-MCP_VALIDATE = os.environ.get("MCP_VALIDATE", "1") != "0"
-CATALOG_BOUNDED = os.environ.get("CATALOG_BOUNDED", "1") != "0"
-CATALOG_MAX_NAMES = int(os.environ.get("CATALOG_MAX_NAMES", "80"))
-# the requirement list is looked at again once if files changed after it was last
-# saved; a task-tool call may not run into the final-summary reserve (0: off)
-LEDGER_FRESH = os.environ.get("LEDGER_FRESH", "1") != "0"
-MCP_TIME_CAP = os.environ.get("MCP_TIME_CAP", "1") != "0"
-# compaction replaces the history only with notes that were not cut at the output
-# limit, are not trivially short, name a deliverable, and make the request smaller;
-# otherwise the history is kept (0: any non-empty notes replace it)
-COMPACT_TX = os.environ.get("COMPACT_TX", "1") != "0"
-# an image a task tool returned is saved in the task container, and its path is told
-# (0: it is only shown once)
-MCP_IMAGE_SAVE = os.environ.get("MCP_IMAGE_SAVE", "1") != "0"
-# a read of some lines moves only those lines from the container, not the whole file
-# (0: the whole file is read and cut here)
-RANGED_READS = os.environ.get("RANGED_READS", "1") != "0"
-# the argument check goes into nested objects and the items of arrays (0: the top level)
-NESTED_VALIDATE = os.environ.get("NESTED_VALIDATE", "1") != "0"
-# how serious a fault is: 3 the file is unusable or missing, 2 wrong content, 1 the rest;
-# a repair is undone when its faults weigh more than before (weights 9, 3, 1), or when it
-# brings a new fault of level 2 or 3 (0: the keyword test only)
-SEVERITY_LEVELS = os.environ.get("SEVERITY_LEVELS", "1") != "0"
-SEV3 = re.compile(r"empty|missing|no body|corrupt|cannot|could not|unreadable|not a valid|invalid|no file was created|not a readable", re.I)
-SEV2 = re.compile(r"error|#REF|#N/A|#DIV|#VALUE|placeholder|truncated|formula without|differs from", re.I)
-# a structured event for each model call, failed attempt and tool run, written as
-# lines of JSON in the task container (not carried between tasks; 0: off)
-EVENTS = os.environ.get("EVENTS", "1") != "0"
-EVENTS_PATH = "/tmp/ple_work/events.jsonl"
-# a PDF, Office file or archive is never shown to the model as raw text, even when
-# its first 8 KB has no NUL byte (0: only a NUL byte marks a binary file)
-BINARY_EXT = os.environ.get("BINARY_EXT", "1") != "0"
-# a null is not accepted for a task-tool argument whose schema does not allow null
-# (0: a null passes any typed argument)
-NULL_STRICT = os.environ.get("NULL_STRICT", "1") != "0"
-# a run that ends with no answer text sends a closing message that lists the files the
-# task named and that exist, built by code (0: the empty answer is sent)
-EMPTY_FALLBACK = os.environ.get("EMPTY_FALLBACK", "1") != "0"
-# a tool call whose arguments are valid except for a stray closing bracket or brace at
-# the end (`"]}`) is run as the model meant it; a rejection shows where the error is
-# (0: every invalid call is rejected)
-ARGS_REPAIR = os.environ.get("ARGS_REPAIR", "1") != "0"
-# before the review, a task that asks for several things gets its own sentences back as
-# a numbered list: the worker must find each ask in the deliverable and fix any that is
-# missing (INSTRUCTION_ROUNDS times; 0 turns it off). Skipped for a task with fewer than
-# INSTRUCTION_MIN_ASKS asks, or with under INSTRUCTION_MIN_SEC left.
-# how many times a final answer that names files that do not exist, or states an unverified
-# absence, is sent back (0: never; it was fixed at 2)
-CLAIM_ROUNDS = int(os.environ.get("CLAIM_ROUNDS", "2"))
-# a run that sends empty turns (no text, no tool call) is kept going while most of its time is left:
-# up to EMPTY_PERSIST in a row, each nudge more concrete (it was 2, then the run ended with nothing)
-EMPTY_PERSIST = int(os.environ.get("EMPTY_PERSIST", "6"))
-EMPTY_TIME_SHARE = float(os.environ.get("EMPTY_TIME_SHARE", "0.5"))
-# a final answer given within EARLY_SHARE of the time budget is sent back once (EARLY_ROUNDS=0: never)
-# to list every item the task names and check each against the files
-EARLY_ROUNDS = int(os.environ.get("EARLY_ROUNDS", "1"))
-EARLY_SHARE = float(os.environ.get("EARLY_SHARE", "0.05"))
-# the unread gate shows a long document in parts, one more each round (0: the first part only, as before)
-UNREAD_PAGING = os.environ.get("UNREAD_PAGING", "1") != "0"
-INSTRUCTION_ROUNDS = int(os.environ.get("INSTRUCTION_ROUNDS", "1"))
-INSTRUCTION_MIN_ASKS = int(os.environ.get("INSTRUCTION_MIN_ASKS", "3"))
-INSTRUCTION_MIN_SEC = int(os.environ.get("INSTRUCTION_MIN_SEC", "600"))
-# The task folder. A task whose instruction says "You are working in `/filesystem/<task>`"
-# keeps its documents and its output/ there, while the evaluator starts every command in
-# its own working directory above it. With this on, bash starts in the task folder and
-# every relative path (tools, output checks, claims, the scan) resolves against it
-# (0: everything resolves against the evaluator's directory, as before).
-TASK_ROOT = os.environ.get("TASK_ROOT", "1") != "0"
-FOLDER_NOTE = ", the task folder; the task's relative paths, such as output/..., are relative to it"
-# where the model keeps its own scripts and notes (outside the task folder, apart from the harness's files)
-SCRATCH_DIR = "/tmp/ple_work/scratch"
-# Before any tool has run, a reply without a tool call is sent back with a nudge to start,
-# START_ROUNDS times, and no finish check runs on it (0: the finish checks run as before).
-START_ROUNDS = int(os.environ.get("START_ROUNDS", "3"))
-# Read before writing: a command or file write that creates deliverables while none of the project's
-# documents has been read is sent back (at most READ_GUARD_ROUNDS times) with the list to read first.
-# gpt-oss wrote placeholder deliverables on its first call in run 15 (0: no guard).
-READ_GUARD = os.environ.get("READ_GUARD", "1") != "0"
-READ_GUARD_ROUNDS = int(os.environ.get("READ_GUARD_ROUNDS", "2"))
-# One completion audit replaces the separate finish checks (unread documents, the
-# requirement list, missing outputs, code checks, early finish, the task's asks, claims).
-# It runs when the model answers without a tool call after work has started, and lists
-# only deficits the code found: missing or misplaced outputs, zip members, placeholders
-# and UNRESOLVED markers, faults, claims of files that do not exist, unknown checks,
-# open requirement evidence and key project documents not yet read. Source excerpts
-# are injected only in the first AUDIT_UNREAD_ROUNDS; source deficits never expire.
-# No deficit: the answer is accepted (the review follows if it is on). It is sent at most
-# AUDIT_ROUNDS times, and stops incomplete after AUDIT_STALL answers that ran no tool
-# (0: the separate gates, as before).
-AUDIT = os.environ.get("AUDIT", "1") != "0"
-AUDIT_ROUNDS = int(os.environ.get("AUDIT_ROUNDS", "3"))
-AUDIT_STALL = int(os.environ.get("AUDIT_STALL", "2"))
-AUDIT_UNREAD_ROUNDS = int(os.environ.get("AUDIT_UNREAD_ROUNDS", "2"))
-# A long document (over REFERENCE_CHARS characters of text) or one in a folder of
-# standards, codes, criteria or references is reference material: the model searches it
-# for the clauses it needs rather than reading it whole, so the unread checks leave it out
-# (0: every key document must be read).
-REFERENCE_DOCS = os.environ.get("REFERENCE_DOCS", "1") != "0"
-REFERENCE_CHARS = int(os.environ.get("REFERENCE_CHARS", "60000"))
-REFERENCE_FOLDERS = re.compile(
-    r"(?:^|/)(?:library|libraries|standards?|codes?|criteria|references?|regulations?|cfr|"
-    r"manuals?|handbooks?|guides?|guidance|public[_ -]?(?:docs|documents|standards))(?:/|$)", re.I)
-# Documents are ranked by the task's terms per length: a 500k-character regulation that
-# mentions every term ranks below a short project document about the task (0: raw sum).
-RANK_NORM = os.environ.get("RANK_NORM", "1") != "0"
-RANK_NORM_CHARS = int(os.environ.get("RANK_NORM_CHARS", "20000"))
-# The preflight lists every task file, grouped by folder (0: two folder levels, one path a line).
-INVENTORY_FULL = os.environ.get("INVENTORY_FULL", "1") != "0"
-INVENTORY_CHARS = int(os.environ.get("INVENTORY_CHARS", "14000"))
-# Content checks: the members of a zip the task lists (missing, nested, extra), more
-# placeholder forms ("(computed)", "(value from ...)", UNRESOLVED markers), and, as notes
-# to check rather than faults, tables whose rows repeat one another and near-empty
-# reports (0: the older checks only).
-CONTENT_CHECKS = os.environ.get("CONTENT_CHECKS", "1") != "0"
-# The requirement list starts with the task's own asks (T01, T02, ...), for the model to
-# mark as it checks them; open rows are reported, never counted as faults (0: it starts empty).
-LEDGER_SEED = os.environ.get("LEDGER_SEED", "1") != "0"
-# The faults that guard a repair and the incumbent are the code checks and the missing
-# outputs only, not open rows of the requirement list (0: open hard rows count too).
-FAULTS_CONTENT_ONLY = os.environ.get("FAULTS_CONTENT_ONLY", "1") != "0"
-# The reviewer's reasoning effort: "auto" is one level above the worker's (low -> medium,
-# medium -> high), "same" is the worker's, or a level by name.
-REVIEW_EFFORT = os.environ.get("REVIEW_EFFORT", "auto")
-# Keep independent review bounded so a looping checker cannot consume the repair
-# budget. At the cap, request its observed findings and typed verdict without tools.
-# Zero disables that cap for controlled experiments.
-REVIEW_MAX_CALLS = max(0, int(os.environ.get("REVIEW_MAX_CALLS", "24")))
-REVIEW_STALL_CALLS = max(1, int(os.environ.get("REVIEW_STALL_CALLS", "3")))
-# Tool-call arguments may hold raw control characters (a newline or tab inside a string),
-# as some models write them (0: strict JSON, such a call is rejected).
-ARGS_LENIENT = os.environ.get("ARGS_LENIENT", "1") != "0"
-ASK_WORDS = re.compile(
-    r"\b(?:need|needs|tell|state|give|include|settle|report|list|confirm|show|explain|say|provide|identify|decide|"
-    r"whether|what|which|how|must|should|has to|have to|required?|want|wants|compute|calculate|compare|record|name|"
-    r"cite|flag|note|disposition|attach|write|save|produce|draft|prepare)\b", re.I)
-# how many ranked documents the unread-documents gate tracks (it was 8), and whether the
-# image files a task asks about (a drawing, a figure, a sheet) are among them (0: not)
-KEY_DOCS = int(os.environ.get("KEY_DOCS", "12"))
-INTAKE_IMAGES = os.environ.get("INTAKE_IMAGES", "1") != "0"
-SHEET_VALUES = os.environ.get("SHEET_VALUES", "1") != "0"
-SHEET_HINT = """- A spreadsheet written by code (openpyxl and the like) stores a formula without its result, so a program that reads \
-the file sees an empty cell. Unless the task needs live formulas, write the computed values into the cells.
-"""
-
-VISION_HINT = """- Drawings, scanned pages and figures carry information that text extraction misses: look at them with \
-view_image, and zoom with region to read small text.
-"""
-
-LEDGER_HINT = """- As you read the governing documents and the task, record every requirement with record_requirements: the file, \
-clause and value as written there. Sweep each governing document for requirements rather than recording only the ones \
-you happen to use. Use source 'task instruction' for the task itself. Mark met only after checking the actual deliverable or application state, and record evidence with the exact target and observed check. Source matching alone does not establish engineering compliance. \
-This is internal working state saved in /tmp/ple_work/requirements.json; keep it there. Generate a register or compliance matrix in the workspace only when the task explicitly asks for one, following its rules for which rows belong in it.
-"""
-
+# a task often names an application by what it holds, not by the name of its tools
+MCP_APPS = """ The task may name an \
+application by what it holds (case tracking, a document store, a wiki, a mailbox): find it and read its records on the \
+subject. A file to be filed there also stays in the task folder; file the final version."""
+# added to a tool parameter that takes a file's bytes as base64
+FILE_ARGUMENT = 'To send a file, give "@" and its path instead, such as "@/path/report.docx": its bytes are encoded for you.'
+# the largest file sent this way (the bridge carries an HTTP body of 10 MB; 6 MB raw -> 8 MB base64)
+FILE_ARGUMENT_BYTES = 6_000_000
 MCP_DIRECT = """
 
-The task also offers its own tools (the functions named <server>__<tool>)."""
-
+The task also offers its own tools (the functions named <server>__<tool>). A tool that sends, creates or changes \
+something acts on the task's application: do it once, then check its effect rather than repeating it.""" + MCP_APPS
 MCP_CATALOG = """
 
 The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
-to run it.
+to run it. A tool that sends, creates or changes something acts on the task's application: do it once, then check \
+its effect rather than repeating it.""" + MCP_APPS + """
 {catalog}"""
 
-REVIEW_SYSTEM = """You are an independent engineering checker reviewing work another engineer delivered for the task \
-below. Your tools act in the task container: bash (each command starts in {workdir}{folder_note}), read_file, \
-write_file (under /tmp only){vision}. Do not change, create or delete anything in the workspace: put your own scripts \
-under /tmp/ple_check.
+# ---------------------------------------------------------------- the workspace
 
-Check the work against the task and its source documents, not against the worker's own claims or code:
-- Read the task's requirements and the governing documents yourself, and note which document governs where they differ.
-- Search all the documents for each item the task names. A governing document the worker never used is the most serious kind of problem.
-- Verify negative conclusions against searches with an explicit scope and terms. Empty extraction, unread drawings and failed tools are uncertainty, not proof that a record or evidence does not exist.
-- Open every deliverable. Check that it exists at the path asked for, in the format and layout asked for, and that a \
-packaged file (zip) holds the current versions.
-- Recompute the key numbers with your own code. Check every hard limit, and every question or item the task asks for.
-- Inspect the first lines and actual headers before parsing a data file. Skip leading comments and metadata \
-when appropriate, and use observed column names rather than guessed ones. Search extracted PDF text instead of \
-grepping binary PDF bytes. After repeated failed checks, change the method or report the check as unverified; \
-do not repeat the same parser or search in a loop.
-- Look for placeholders, missing rows, unit errors, and values taken from superseded or wrong documents.
-- Look for values that were invented rather than derived: rows that repeat one another, round numbers with no \
-source, and UNRESOLVED markers left in place.
-{verify}Report only problems you have confirmed, each with the evidence (the command you ran and the output that \
-shows it), the source and what would fix it, most serious first; no remarks on style. You have about {minutes} minutes. End your answer, given without a tool call, with \
-"VERDICT: PASS" if nothing needs fixing, or "VERDICT: FIX" if something does."""
+# The task folder: a task whose instruction says "You are working in
+# `/filesystem/<task>`" keeps its documents and its output/ there, while the
+# evaluator starts every command in its own working directory above it. bash
+# starts in the task folder and relative paths resolve against it.
+FOLDER_NOTE = ", the task folder; the task's relative paths, such as output/..., are relative to it"
+# where the model keeps its own scripts and notes (outside the task folder)
+SCRATCH_DIR = "/tmp/ple_work/scratch"
+# touched when the run starts: files newer than it were written by the run
+START_MARK = "/tmp/ple_work/start"
+# Makes the harness's own folder in the container. Where /tmp has no room (a full disk, a small mount), the
+# folder is a link to a place that has.
+SETUP = r"""room() { mkdir -p "$1/scratch" 2>/dev/null && head -c 4000000 /dev/zero > "$1/room" 2>/dev/null; ok=$?; rm -f "$1/room"; return $ok; }
+room /tmp/ple_work || for d in /dev/shm /var/tmp "$HOME"; do
+  room "$d/ple_work" && { rmdir /tmp/ple_work/scratch /tmp/ple_work; ln -s "$d/ple_work" /tmp/ple_work; } 2>/dev/null && echo "work folder: $d/ple_work" && break
+done
+mkdir -p """ + SCRATCH_DIR + " && touch " + START_MARK
+# The delivered files as text, for the side checks: read from here when the evaluator
+# cuts the printed copy (it keeps 100 KB of a command's output and drops the middle).
+DELIVERED_PATH = "/tmp/ple_work/delivered.txt"
+EVENTS_PATH = "/tmp/ple_work/events.jsonl"
+# how many documents the workspace scan names as key, with their matching lines
+KEY_DOCS = 12
+NOTE_CHARS = 40_000 if WIDE else 18_000  # the longest list of the workspace that the model is given
+# A long document (over REFERENCE_CHARS characters of text) or one in a folder
+# of standards, codes, criteria or references is reference material: the model
+# searches it for the clauses it needs rather than reading it whole.
+REFERENCE_CHARS = 60000
+REFERENCE_FOLDERS = re.compile(
+    r"(?:^|/)(?:library|libraries|standards?|codes?|criteria|references?|regulations?|cfr|"
+    r"manuals?|handbooks?|guides?|guidance|public[_ -]?(?:docs|documents|standards))(?:/|$)", re.I)
+# documents are ranked by the task's terms per this many characters of text, so a
+# long regulation that mentions every term ranks below a short project document
+RANK_NORM_CHARS = 20000
+# characters of the file inventory shown before the first call
+INVENTORY_CHARS = window_share(14000, 32)
+# characters of a run's own visible text kept in the run log per reply
+TURN_TEXT_CHARS = 12000
 
-SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every requirement so far with the \
-document and clause it comes from and its exact value, which sources you have already read, every file you created or \
-changed (with its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+# Files an instruction asks for: under output/ or submission/, or named after
+# "save ... as/to" or "named".
+FILE_NAME = (
+    r"[\w./-]*[\w-]\.(?:docx|docm|xlsx|xlsm|pptx|pptm|pdf|zip|csv|json|md|py|ifc|dxf|dwg|fcstd|step|stp|stl|obj|ply|svg)\b"
+)
+NAMED_OUTPUT = re.compile(
+    rf"(?<![\w./-])((?:[\w./-]*/)?(?:outputs?|submission)/{FILE_NAME})"
+    rf"|(?:\bsaved?\b[^.`\n]{{0,80}}?\b(?:as|to)|\bnamed)\s+`?({FILE_NAME})",
+    re.I,
+)
+# a file the instruction names as optional, a default or something a program
+# writes is not a deliverable the task requires
+OPTIONAL_NEAR = re.compile(
+    r"optional|if present|if you want|may write|may also|default|writes? (?:it|them|this)?\s*(?:to|as)\b|when (?:it )?run|when executed|side file|not a gate",
+    re.I,
+)
+# a shell command that makes an empty "office file" (touch, echo > x.xlsx)
+EMPTY_BINARY_WRITE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:touch\b[^\n;|&]*"
+    r"|(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?"
+    r"|:\s*>\s*[^\n;|&]*?"
+    r"|cat\s*<<[^\n]*?>\s*[^\n;|&]*?)"
+    r"\.(?:xlsx|pdf|docx|pptx|zip)(?=['\"]?(?:\s|$|[;|&)]))",
+    re.I,
+)
+UNRESOLVED_PLACEHOLDER = re.compile(r"^\s*<[^<>\n]{1,80}>\s*$")
+
+# ---------------------------------------------------------------- finishing
+
+FINISH_MARGIN_SEC = 300
+# the closing summary is written from the prompt as the model last saw it, which the
+# cache still holds: old results are cut before it only when the window has less room
+CLOSING_TOKENS = 4096
+# shares of the time budget after which a run that still misses a file it must write
+# is told so, once each
+DRAFT_SHARES = (1 / 3, 1 / 2, 2 / 3, 5 / 6)
+# The finish check: when the model answers without a tool call, the code looks
+# for what is unfinished (missing deliverables, faults in the files, files the
+# answer names that do not exist, open checklist items) and sends it back, at most
+# FINISH_ROUNDS times, never with less than FINISH_CHECK_MIN_SEC left.
+FINISH_ROUNDS = 2
+FINISH_CHECK_MIN_SEC = 300
+# replies that only announce work, sent on before they can count as the answer
+NARRATE_ROUNDS = 3
+# an answer before any tool ran is sent back this many times
+START_ROUNDS = 2
+# an answer within this share of the time budget is checked once against the task
+EARLY_SHARE = 0.05  # not where the second look follows: it asks the same with points to settle
+# empty turns (no text, no tool call) are sent back up to EMPTY_PERSIST times in a
+# row while more than EMPTY_TIME_SHARE of the time is left, else twice
+EMPTY_PERSIST = 6
+EMPTY_TIME_SHARE = 0.5
+# A reply that announces work instead of doing it
+ANNOUNCES_WORK = re.compile(
+    r"\b(?:next,? I(?:['’]ll| will)\b"
+    r"|I(?:['’]ll| will) (?:now|next|then|proceed|start|begin)\b"
+    r"|let me (?:now|start|begin|proceed)\b"
+    r"|let(?:['’]s| us) (?:begin|start)\b)",
+    re.I,
+)
+# but not where the step waits for someone else: "once you approve, I will proceed"
+WAITS_FOR_OTHERS = re.compile(
+    r"\b(?:if|once|when|upon|after|unless|until|as soon as|should|on)\b[^.!?\n]*"
+    r"\b(?:you|your|approv\w*|confirm\w*|receipt|receiv\w*|owner|client|engineer|manager|team|permits?|sign\w*)\b", re.I)
+ANNOUNCE_CHARS = 1500  # in a reply longer than this, a full answer, only the end can announce work
+ANNOUNCE_TAIL = 400
+# A short reply after a full answer adds to it. When files have changed since that answer, the whole is asked for once.
+FULL_ANSWER_NOTE = (
+    "The work is accepted as it stands. Your last reply only adds to an earlier answer, and files have changed since that"
+    " answer. Reply now, with no tool call, with your complete final answer: every result, file and open point as they"
+    " stand now. It replaces everything you wrote before."
+)
+
+# ---------------------------------------------------------------- the scored quantity
+# The words with which a task says that it scores a quantity on top of its limits: "at the
+# lowest cost", "as short as practical", "a cheaper design scores higher". A limit ("the
+# minimum cover") or an aim without a quantity ("minimise disruption") is not one.
+_QUANTITY = (r"(?:costs?|prices?|weight|tonnage|mass|lengths?|routes?|paths?|quantity|quantities|volume|footprint|energy"
+             r"|savings?|cables?|pipes?|piping|steel|concrete|materials?)")
+_SAME_SENTENCE = r"(?:[^.;\n]|\.(?=\d))"
+OBJECTIVE = re.compile(
+    rf"\b(?:minimi[sz]|maximi[sz])(?:e|es|ing)\b{_SAME_SENTENCE}{{0,90}}?\b{_QUANTITY}\b"
+    r"|\bas (?:short|light|cheap|low|small|compact|economical|few)(?:ly)? as (?:is )?(?:practica\w+|possible|reasonabl\w+)"
+    rf"|\b(?:lowest|least|cheapest|smallest|shortest|highest|greatest)[- ](?:[\w*-]+ ){{0,3}}?\**{_QUANTITY}\b"
+    rf"|\b(?:cheap|light|short|small|low|high)(?:er|est)\b(?! bound){_SAME_SENTENCE}{{0,90}}\b(?:scores?|wins?|prefer\w*|credit\w*|better|best)\b"
+    rf"|\b(?:divided by|ratio of)\b{_SAME_SENTENCE}{{0,60}}?\b(?:costs?|prices?|weight|tonnage|mass|lengths?)\b"
+    r"|\bobjective (?:credit|score|function|value|term)\b"
+    r"|\bmin\(1(?:\.0)?,[^()\n]{1,60}/ ?[A-Za-z_][^()\n]{0,60}\)", re.I)
+# how the worker's limits checker prints the total of the delivered design (stages/limits.py reads it)
+OBJECTIVE_LINE = '{{"objective": "what the task counts", "value": 1234.5, "unit": "m", "better": "lower"}}'
+
+# ---------------------------------------------------------------- the prompt
+
+SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act \
+inside it: bash (each command starts in {workdir}{folder_note}), read_file, write_file, edit_file{image_tool}, todo, \
+mcp_find and mcp_call (when task tools are listed).{mcp}
+
+How to work:
+- Read the task and every file it points to before you design anything: the project's own documents whole; in a long \
+standard, grep for the clauses you need and read the whole section around each hit, as exceptions, notes and \
+tables can change the value. /tmp/ple_work/text/<path>.txt holds each document's text. Where documents disagree or come \
+in several revisions, work from the governing one (the latest issued, or the one the project adopts) and say which. Keep to the date and the \
+scope the task sets: what came later, or is under another review, is not used as if it were known or asked.
+- Keep a checklist with the todo tool: each deliverable with its exact path and format, each requirement of the task \
+and its governing documents, and the steps left.
+- Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
+checked. Never invent a value or leave a placeholder, TODO or blank in a deliverable.
+- Write each deliverable early, exactly where and in the format the task asks (for a zip, its member names and \
+folders too), then improve it. Build files with code; write computed values into spreadsheet cells, not only \
+formulas, unless the task asks for live formulas (then recalculate the workbook with LibreOffice, so that each \
+formula has its stored value, and look for #REF!, #DIV/0!, #VALUE! and #NAME?). Where the workspace holds a template, guide specification or form for \
+a deliverable, edit a copy of it at the deliverable's path: keep its structure, numbering and wording, fill every blank, \
+and choose among its options with the project's values.
+- When the task says how it is graded, that text is your specification: make each term of it (each \
+scored family, hard constraint, column, section and file) an item on your checklist, and meet the hard ones first, \
+since one missed hard item can forfeit most of the score.
+- Where the task asks for a register, matrix or compliance list, give each row one requirement: its governing \
+document, and no other in that cell (named as the task asks, or else its printed title and revision, then the file \
+name in brackets), the clause as that document numbers it, and its value (or the figure of the drawing or table it \
+points to), every number of it, in plain digits (310000, not $310,000), as the document states it, never a result you computed. \
+A clause that sets several requirements gets a row for each. Register every requirement you applied or \
+checked, and what fixed your inputs (drawing notes, catalogue tables, surveys, prices, model properties \
+with the file's values): a limit met but not registered usually counts as missed. Stay within any limit the task sets \
+(rows read, clauses or numbers in a row), and do not cite superseded documents as governing.
+- Answer every question and request in the task explicitly, each in its own sentence or section; an implied answer is \
+not credited. Say of each finding and each decision what is the case (value, source), the rule or limit behind it \
+(clause), why it is so, what follows (for the decision and all other work it reaches, done or planned) and who has to \
+do what. Where the record supports an answer without proving it, give it first, then its basis and what could change \
+it; "cannot be verified" settles nothing.
+- Produce all deliverables from one script and one set of computed data, so every number agrees across files, and \
+compute declared totals from the line items and the selections, never as estimates.
+- Before you conclude that something is absent, search for it (the file list, /tmp/ple_work/text, the task's tools) \
+and say where you looked.
+- A tool error means the operation did not happen; `error[unknown outcome]` or a timeout means it may have, so look \
+before you repeat a change or a send. Before a step in an application that cannot be undone, check that it is right; \
+after it, read back what it left.
+- Where you deliver a design, data, a drawing, a model or code, write a limits checker early, /tmp/ple_work/limits.py, \
+and run it after every change; the harness runs it when you finish. It opens the delivered files themselves, by \
+absolute path (it runs delivered code as the task says and opens what that writes), never the variables that made \
+them, and tests every limit in the task and in your register on every item, pair and case. For each limit it prints \
+one JSON line: limit (the source's own words), source, tested (how many items), worst (the item, its value and the \
+bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it skips, tolerates or counts apart, with \
+the source's exact words that allow it). The rules in the task's own text count too: how it says the \
+work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
+where none may be (openings, gaps, edges, zones left out). Where a limit can be read two ways, meet the stricter reading, and keep clear of the bound itself: a \
+value exactly at its limit, or solids whose faces touch, can fail in another tool. Change the design until nothing fails.
+{vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
+what fails.
+- You have about {minutes} minutes; tool results show the time left.
+
+When you are done, reply without a tool call. That reply is graded with your files: first the direct answers and key \
+results with their sources, then each deliverable and where it is, then any real gap. Write it complete, not as a \
+list of your last changes."""
+
+VISION_HINT = """- Drawings, scanned pages and figures carry information that text extraction misses: look at them \
+with view_image, and zoom with region to read small text. Look at each drawing, figure and PDF you deliver the same \
+way, and fix what is cut off, overlapping, unreadable or missing.
+"""
+
+
+# for a task that wants a 3D model free of clashes (solids.py)
+SOLIDS_HINT = """- The solids of the 3D model must keep clear of one another. `python3 /tmp/ple_work/contacts.py <file>` lists \
+every pair that touches or overlaps, by any amount, in a model (.ifc) or in what a script (.py) writes: run it on \
+every version, and deliver a model with no such pair. A stated tolerance is for rounding, not room to design in, and a \
+clash test may count the slightest contact. Where two solids meet (two segments at a bend or a branch, a part on its \
+support), leave a real gap of 1 to 3 mm, unless the source says that they must touch, and record the connection in \
+the way the task asks.
+"""
+
+
+# for a task that scores a quantity on top of its limits (scored_quantity in stages/improve.py)
+OBJECTIVE_HINT = """- The task scores a quantity on top of its limits: {quote} The layout decides most of that total, and \
+the first one that works is rarely the best. Before you build, compare several clearly different designs with a script \
+that applies every limit to each (parts that are shared or left out, other positions, spacings, spans, sizes, products \
+or sequences), work out their totals as the task counts them, and build the best of those that keep clear of every \
+limit and need no exception: one broken limit usually costs more than any saving. The limits checker also prints \
+the total of the delivered design, as one JSON line: """ + OBJECTIVE_LINE + """.
+"""
+
+
+# ---------------------------------------------------------------- the requirements first
+# Where the task wants a register, the worker writes the requirements down before it designs
+# (stages/basis.py): the harness compares that file with the clauses of the documents as soon as
+# it is there, and asks for it after so many turns without it. BASIS_FIRST=0 leaves the
+# clause list as reading matter and the comparison to the finish check.
+BASIS_FIRST = os.environ.get("BASIS_FIRST", "1") != "0"
+BASIS_PATH = "/tmp/ple_work/requirements.tsv"
+BASIS_CHECKS = 4  # versions of the file that are checked
+BASIS_UNOPENED = 8  # current documents not opened yet that are named with the first check and with each reminder
+BASIS_ASKS = (10, 20, 40)  # turns with tool calls; both models watched began to design after about ten
+# characters shown of a clause in the list of the project's clauses, and in that of the long standards: half of
+# the clauses hold a number or a limit after their first 220
+CLAUSE_CHARS = "1000,220" if WIDE else "220,220"
+# follows the note on the clause lists (clauses.py)
+BASIS_NOTE = f"""
+Write the register first, as a step of its own before you design. Read the first list whole, and in the second the part \
+of each standard that your work uses, with the drawings, tables and models beside them. Then go through both again and \
+write {BASIS_PATH} (tab-separated, first line: document, clause, requirement, value, applies_to): each clause that your \
+work will apply, meet or check gets a row of its own, and so does what fixes your inputs (drawing notes, tables, surveys, \
+prices, model properties). The harness looks at the file as soon as it is there. A rough first version of the \
+deliverables that the task wants early may come before it. Unless the task words its register differently:
+- clause: as the document numbers it; in a data file the field, record or object that holds the figure. Of a table or a \
+file, only the lines that your work uses.
+- one requirement to a row: a clause that sets several gets a row for each, with its own value.
+- value: the figure that the clause sets and the factor on it, as it writes them, in plain digits with the unit. Where it \
+leaves the figure to a drawing, a survey, a table or a formula, the one that applies here (15.5 ft, not "as built"). \
+Where it prescribes a method or an option, that one's name in the words of the clause. What your design reaches is not a \
+requirement.
+Then design to it: a candidate has to pass every row that limits what is built, the limits checker tests these rows on \
+the delivered files, and your code builds the delivered register from this file, so that no row is lost in a rebuild."""
+BASIS_REPORT = "\n[The harness looked at {path}: {size}.{points}{next}]"
+BASIS_NEXT = """
+Then settle the design against the file before you build: a script applies each row that limits what is built to every \
+item of every candidate, also at its ends, crossings and supports. Build the best candidate that passes them all."""
+BASIS_ASK = (f"\n[{BASIS_PATH} is not there yet. Do the reading it still needs, then write it before you go on with the design:"
+             " it holds what the design has to meet and the rows of your register.{unread}]")
+BASIS_UNREAD = " Documents that use the task's words and that you have not opened yet: {names}."
+
+# ---------------------------------------------------------------- the ask list
+# One side call splits a long instruction into its separate requests; they are
+# pinned under the instruction, and at the first finish a second side call, with
+# no other context, names the ones the files and answer do not answer.
+ASK_LIST = os.environ.get("ASK_LIST", "1") != "0"
+ASK_MIN_CHARS = 600  # shorter instructions are their own list
+ASK_MAX = 40
+ASKS_PROMPT = """Split the task below into the separate things it asks the worker to deliver, answer or state. \
+One line per item, numbered "1. ", in the task's own terms, at most {limit} items. Include every question, every \
+"I need / tell me / say / state / give" request, every judgement or interpretation asked for (what something means, \
+why, where a fix belongs, what follows), every required file, section, sheet, column group and stated format rule, \
+and every scored or hard requirement in any grading section. Merge only true duplicates. If the task ranks valid \
+results by a quantity (the cheaper, shorter, lighter or less costly to run of two that comply is the better one), add \
+one last line: "SCORED: " and the task's own sentence that says so, word for word. A limit or a budget ranks nothing. \
+No preamble, no commentary."""
+ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed so that none is missed. Answer"
+             " each one explicitly in your deliverables (and the key ones in your final answer):\n")
+COVERAGE_PROMPT = """You check a submission against the task's list of requests. Below are the numbered requests, \
+then the text of the submitted files and the final answer. For each request that the submission does not answer \
+explicitly and specifically (an answer that is only implied, generic, missing a number or unit the request asks \
+for, or missing altogether), output one line: "N: what is missing" (at most 25 words). Judge only presence and \
+explicitness, not engineering correctness. A request met by an action in the task's applications (listed under \
+ACTIONS) counts as answered. A part marked as cut to fit, as the same content or as not shown here is delivered in \
+full: do not report it as missing. Output nothing else; if every request is answered, output "NONE"."""
+COVER_CHARS = 90000  # text of the delivered files sent to the coverage check
+
+# ---------------------------------------------------------------- the limits check
+# Much of a design's score hangs on every hard limit holding in the delivered files. In
+# two of the pilot runs the broken limit was known to the worker: overlaps its own check
+# printed as "joints", a cover its own register asked for. So the worker writes a checker,
+# LIMITS_PATH, that prints one JSON line per limit, and the harness runs it on the
+# delivered files at every finish. The work goes back, at most LIMITS_ROUNDS times (apart
+# from the rounds of the file checks), while the checker is missing, a limit is broken, or
+# something is left out without the source's words for it. A task that delivers only prose
+# has no such check. LIMITS_CHECK=0 turns it off.
+LIMITS_CHECK = os.environ.get("LIMITS_CHECK", "1") != "0"
+LIMITS_PATH = "/tmp/ple_work/limits.py"
+LIMITS_REPORT = "/tmp/ple_work/limits.json"
+LIMITS_ROUNDS = 3
+LIMITS_MOST = 6  # rounds while each one leaves fewer points open than the one before
+LIMITS_MIN_SEC = 900  # least seconds left: guarantees >= 8 min after limits.py for repair + closing summary
+LIMITS_RUN_SEC = 420  # the longest the checker may run (leaves ample repair time under LIMITS_MIN_SEC)
+# files that hold prose or pictures, not values a program can test
+LIMITS_PROSE = (".docx", ".doc", ".md", ".pdf", ".txt", ".rtf", ".html", ".htm", ".eml", ".pptx", ".log", ".png",
+                ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".tif", ".tiff", ".bak", ".tmp", ".keep", ".gitkeep")
+LIMITS_FORM = """- It opens the delivered files from disk, by absolute path ({files}). Where a deliverable is code, it runs the code as the \
+task says, in a temporary folder, and opens what that writes. It never imports or repeats the script that made the \
+files, and it changes no delivered file.
+- It tests every limit the task text sets and every limit in your own register or design basis: each minimum, maximum, \
+clearance, tolerance, capacity, fill, cover, spacing, count, date and budget. It tests all items, every pair, segment, \
+circuit and case the files hold, whatever their class, not only the ones you expect to matter.
+- For each limit it prints one line, a JSON object:
+{{"limit": "the limit in the source's own words, with its number", "source": "the document and clause, or: task", \
+"tested": 120, "worst": "the worst item, its value and the bound", "fails": ["item: value against bound"], \
+"left_out": [{{"item": "what is skipped, tolerated or counted apart", "words": "the source's exact words that allow it"}}]}}
+- One bound, one line: a clause that sets several gets a line for each. What it permits only under a condition ("up to \
+... where ...") is an exception: the line tests the base limit, and each item beyond it goes in left_out, with those \
+words, the condition included, and how it is met.
+- What two parts of the delivery describe (a line and the points on it, a drawing and its schedule) is tested from each of \
+them alone: a reader may go by either.
+- Nothing is left out quietly. An item the code skips, tolerates or reports under another name goes in left_out, and \
+if no words in the source allow it, it is a failure to fix.
+- Where a limit can be read two ways, it tests the stricter reading, and an item between two cases of a rule (a line that \
+runs neither along another nor straight across it) the stricter case. A value exactly on its bound, or two solids whose \
+faces touch, can fail by rounding or in another tool: leave a small margin wherever the design allows one.
+- A limit this work cannot touch gets "tested": 0 and "why". If no measurable limit applies at all, it prints one line \
+with "limit": "none" and "why"."""
+# added to the form where the task scores a quantity
+LIMITS_OBJECTIVE = """
+- The task also scores a quantity, so it prints the total of the delivered design, worked out from the files as the task \
+counts it, as one more JSON line: """ + OBJECTIVE_LINE
+LIMITS_ASK = """Before you finish, prove the limits on the delivered files. One hard limit missed in one place can \
+forfeit most of the score, and your limits checker, {path}, does not exist. Write it now:
+{form}
+Run it, change the design (not the checker) until nothing fails, and rebuild every file and zip that depends on the \
+change. The harness runs the checker again when you finish. Then reply with your complete final answer: it replaces \
+the earlier one."""
+# the second question about limits that stay broken as they were
+LIMITS_STILL = """The harness ran your limits checker again. These are open as before:
+{items}
+If a change of the design, or a right reading of the source, can settle one, do it now, and rebuild every file that \
+depends on it. If none can, change no file: say for each which limit it is, why it cannot be met and the closest value \
+reached. Either way, reply with your complete final answer: it replaces the earlier one. This is not asked again."""
+LIMITS_BACK = """Before you finish: the harness ran your limits checker, {path}, on the delivered files. It printed \
+{lines} limit(s). Still open:
+{items}
+Change the design, not the checker (correct the checker only where it misreads a file or a limit), rebuild every file \
+and zip that depends on the change, and run the checker again. Where a limit cannot be met, say so in the design basis \
+and in your answer, with the reason and the closest value reached. Then reply with your complete final answer: it \
+replaces the earlier one."""
+
+# ---------------------------------------------------------------- the independent check
+# The worker's limits checker cannot find a rule that the worker misread, as both share the
+# reading. So a version that passes goes once to a second agent with a context of its own: it
+# takes only the choices from the delivered files and works the deciding results out again from
+# the documents (stages/recheck.py). It runs on the design that the search for a better one has
+# ended with, which stands closest to its limits. RECHECK=0 turns it off.
+RECHECK = os.environ.get("RECHECK", "1") != "0"
+RECHECK_TURNS = 40  # calls after which it must report
+RECHECK_SHARE = 0.25  # of the time left that it may use
+RECHECK_SEC = 2700  # and no more than this
+RECHECK_MIN_SEC = 2400  # least seconds left: the check and the rework both need time
+RECHECK_MAX = 14  # points taken from it
+RECHECK_TOOLS = ("bash", "read_file", "view_image")
+RECHECK_PROMPT = """You are the checking engineer for a piece of engineering work that another engineer has finished. You get \
+the task, its documents and the delivered files, not how they were made. Your check is worth something only because it \
+is independent: a mistake that you share with them passes unseen.
+
+You work in a container through your tools (bash, read_file{image_tool}). The task folder is {workdir}. Put your own \
+scripts in /tmp/ple_work/check. Change nothing in the task folder, and leave {scratch} and {limits} closed: they hold \
+the other engineer's notes and programs.
+
+1. From the task and the documents that govern it, list what decides whether this delivery is accepted: each limit, \
+count, factor, load, permitted type, step of a prescribed method, required option and reported result, with its clause, \
+and what a rule asks for beyond the item itself, at its ends, edges, crossings and supports.{clauses}
+2. Take from the delivery only its choices (types, routes, positions, sizes, spacings, counts). Where two parts of it \
+describe the same thing (a line and the points on it, a drawing and its schedule), test each of them alone. From these and the \
+documents work out, with your own script, the value of every limit for every item it applies to, then the counts and \
+totals, and a few of each kind of reported result, not only the largest.
+3. Compare them with the limits and with the delivered values. Where yours differ by more than 2 %, or by less but across a limit or a whole number, read the clause \
+again and find the reading that gives each value. Check your own before you call theirs wrong.
+4. Where the words of a rule allow two readings, work out both: a quantity for each item or averaged over its group; \
+gross or net; to the face or to the centre; the pieces that a spacing asks for, with or without the one at the end; \
+before or after a factor; a limit on each part or on the whole; an item between two cases of a rule, under each case.
+You have {turns} turns, and one turn can hold several look-ups or a whole script. Go in this order: first the limits on \
+what is built or arranged, for every item, as one missed there can forfeit most of the score, with the rules in the \
+task's own text, the openings, gaps and edges where nothing may stand, and each exception that the worker allowed \
+itself; then the results of \
+prescribed calculations; last, by a sample, the totals and what was copied in (prices, rates, survey values). Report \
+when the first two are done.
+
+That another design would be cheaper, lighter or shorter is no fault: leave it out.
+Your last message has at most {limit} lines, the most serious first, each in one of these forms, and nothing else:
+WRONG: the item, the delivered value or choice, yours, the limit. WHY: the clause, in its own words.
+TIGHT: a limit that the delivery meets only in the easier of two readings, only by an exception or by less than 3 %: \
+the item, both values, the limit. WHY: the clause.
+AGREES: what you worked out again and found right (one line in all)."""
+RECHECK_CLAUSES = " {path} lists the numbered clauses that set a requirement, below the path of their document: start there."
+RECHECK_HALF = """{used} of your {turns} turns are used. Which limits on what is built or arranged have you not yet worked out \
+for every item they apply to? Do these next; prices, rates and other copied values come last."""
+RECHECK_NEAR = 6  # turns before the last at which it is told to come to its report
+RECHECK_SOON = "{left} turns are left. Finish the limit you are on, then report in the form asked for."
+RECHECK_STOP = "Stop here. Report now what you have found so far, in the form asked for, and nothing else."
+RECHECK_NOTE = """Before you finish: a checking engineer who has seen none of your notes or programs took the choices in your \
+delivered files and worked out the deciding results again from the documents. These points came of it:
+{items}
+Settle each one by the words of the document, not by your earlier result.
+- Where they are right, correct the method in your scripts and in the limits checker, change the design, and rebuild \
+every file, table and number that depends on it. If you searched for the design, search again with the corrected limits.
+- Where a limit holds only in one of two readings, or with less room than your analysis is sure of, change the design \
+so that it holds in both, with room, also where you find the easier reading more likely: one missed limit costs the \
+whole design, the stricter reading a few percent of the scored quantity. Work out what it costs. Keep the easier \
+reading alone only where the documents rule the stricter one out in so many words, or where the stricter one breaks \
+another limit or costs more than a fifth of the scored quantity.
+- Report the results of the reading that the words support better, the same in every file, and name the other with \
+its values in the design basis.
+- Where they are wrong, keep your result and give the reason, with the clause, in the design basis.
+Then reply with your complete final answer: it replaces the earlier one."""
+
+# ---------------------------------------------------------------- the improvement round
+# The harness keeps a copy of the last version of the delivered files that passed its checks
+# (VERSION_DIR), with the answer that belongs to it. It stands in when a later correction breaks a
+# limit, or when the time runs out in the middle of a change.
+# With IMPROVE=1, where the task scores a quantity, the work then goes back for clearly different
+# designs, and the worker's own newest checker judges both versions: the better one is handed over.
+# The round is off by default. Where the score is a share of the best total and a broken limit
+# forfeits it, a design that saves g is worth it only while it breaks a limit with a chance below g.
+# In the seven runs and tests where it took place, the best measured gain was 0.004, and twice a
+# design that saved 6 to 10 percent broke a limit that the worker's checker did not see, which cost
+# 0.06. The designs are compared before anything is built instead (OBJECTIVE_HINT), so that every
+# check follows.
+# Below IMPROVE_GAIN a total decides nothing: no second round follows, and a version that costs a
+# little more, for wider margins, stands.
+IMPROVE = os.environ.get("IMPROVE", "0") != "0"
+IMPROVE_ROUNDS = 2
+IMPROVE_GAIN = 0.05  # the share of the total that is worth a risk
+IMPROVE_MIN_SHARE = 0.25  # least share of the time budget that must be left
+IMPROVE_MIN_SEC = 1800
+IMPROVE_ENOUGH_SEC = 3600  # and with this much left there is time for it, whatever the share
+VERSION_DIR = "/tmp/ple_work/best"
+IMPROVE_NOTE = """{gain}Your work passes the checks, and the files as they stand{total} are saved with your answer. The task also \
+scores how good the design is:
+{quotes}
+Where every design that meets the rules earns the full score, leave the design as it is: widen the margins that are thin \
+or that rest on one reading of a rule, and answer again. Otherwise, the first layout that works is rarely the best one, \
+so look for a clearly better one now. Nothing can be lost by it: at \
+the end the harness runs your checker on the saved version and on the new one, and hands over the better of the two (the \
+saved files are in {folder}; copy them back to give an attempt up).
+1. Read again what the task counts in this quantity and what it leaves out, and list the few items that carry most of \
+the total.
+2. Ask of each of them what would make it much smaller: one part that serves two needs, a shared or a shorter path, \
+another position, spacing, span, sequence, product, grade or size that the documents allow, or doing without it. Name \
+the limit that stops each idea, with its clause and number: an idea that no limit stops is a candidate.
+3. Work out the totals of at least two clearly different designs, not the same one with other numbers, with a script \
+that applies every limit and searches over the choices that are free.
+4. Weigh each saving against its risk. One broken limit usually costs the whole score of the design, so a change that \
+saves 10 percent pays only if you are more than 90 percent sure that it breaks none. Take no change that holds only by \
+an exception, in the easier of two readings or by a calculation of your own where the saved version does without it, and \
+keep the margins you left there. A part that moves gets new neighbours, crossings, supports and ground: test it again \
+for every limit and with every input of its new place, also where the checker does not.
+5. If the total is still at least 5 percent better, rebuild every file, table and number with it and run your checker. \
+If not, leave the files as they are.
+{line}Then reply with your complete final answer, with the designs you compared and their totals. Write it for a reader who \
+has seen no earlier version: say what is delivered and why, with no word of saved files, rounds or changes. It replaces \
+the earlier answer."""
+IMPROVE_LINE = "6. Let the checker print the total of the delivered design as well, as one JSON line: " + OBJECTIVE_LINE.format() + ".\n"
+PUT_BACK_NOTE = """The harness ran your checker on your last version and on the one saved before it: {new} against {old}. The \
+saved one is better, so its files, your scripts of that time and its answer are back in place, and what you changed \
+since is gone. Work from these."""
+
+# ---------------------------------------------------------------- the second look
+# When the other checks send nothing back and much of the time is left, one reviewer call
+# with no other context tries to break the work. It gets the task, the delivered files and the
+# answer; with a wide window also the text of the project's own documents (not of the long
+# standards), the drawings the worker looked at and the requirements its register leaves open.
+# Its doubts go back to the worker once, as questions to settle against the record.
+# REVIEW_PASS=0 turns it off.
+REVIEW_PASS = os.environ.get("REVIEW_PASS", "1") != "0"
+REVIEW_MIN_SHARE = 0.30  # least share of the time budget that must be left
+REVIEW_MIN_SEC = 900  # least seconds left: the call and the rework both need time
+REVIEW_ENOUGH_SEC = 2700  # and with this much left there is time for both, whatever the share
+REVIEW_MAX = 10 if WIDE else 6  # doubts taken from the reviewer
+REVIEW_UNOPENED = 14  # unopened documents named to the reviewer and the worker
+REVIEW_DOCS_CHARS = 300_000 if WIDE else 0  # text of the project's documents shown to the reviewer
+REVIEW_DOC_CHARS = 40_000  # of one document
+REVIEW_DOCS_PATH = "/tmp/ple_work/review_docs.txt"
+REVIEW_IMAGES = 10 if WIDE else 0  # drawings shown to it
+REVIEW_IMAGE_CHARS = 8 << 20  # the data of these in all
+REVIEW_OPEN_CHARS = 8000  # requirements that the register leaves open
+REVIEW_PROMPT = """You are a senior engineer who must sign the work below, and you try to break it before you do. {seen}
+
+First ask, for each main conclusion, what must already be true at the moment it takes effect for it to hold \
+(something energised, live, signed, built, delivered, in force or in a given state), and whether anything in the \
+work, or the name of an unopened document, puts that in doubt. Then find the most serious ways the main \
+conclusions, decisions and numbers could be wrong:
+{sources}- a condition the conclusion silently depends on, including one that only fails at the moment that matters (a \
+step that is complete on paper but cannot be true yet, or two requirements that need each other);
+- a premise taken from a summary, a checklist, a status line or the requester's own wording instead of the \
+source it points to;
+- two parts of the work that cannot both hold, or a figure that is used but never recomputed;
+- something the task asks for that is answered with a general statement where a specific one is needed;
+- a limit in the task that the worker's limits checker does not test, tests on only part of the items, tests in the \
+easier of two readings (the number of pieces that a spacing asks for, gross or net, to the face or to the centre, a \
+sign), or excuses (a skipped class, a tolerance, a case reported under another name) without words in the task that \
+allow it, or that the design meets only by using up a tolerance, or by less than the doubt in the analysis behind it;
+- a term of the task's own scoring that this work loses or leaves open: a condition, a column, a file, a scored \
+quantity for which a plainly better design exists;
+- a document in the list of unopened documents whose name or title suggests that it bears on a conclusion.
+Judge substance only, not format or style. Do not praise. Do not repeat a doubt the delivered work already \
+answers with evidence. The work has to settle what the task asks, so do not ask for an answer to be withdrawn or \
+softened because the record does not prove it: name what is wrong in it, the answer that the record supports better, \
+or the condition that belongs beside it. A part marked as cut to fit, as the same content or as not shown here is \
+delivered in full: its absence from the text below is not a doubt. A picture of a delivered file \
+can be older than the file: where the two differ, the text counts.
+
+Then read the work once more as the person who asked for it and who has nothing else to go by. A finding or a decision is \
+complete when it says what is the case (with its value and source), the rule or limit behind it (with its clause), why \
+it is so, what follows from it (for the decision, and for all other work it reaches, done or planned), and what has to \
+be done and by whom. Find what the task or the documents call for and the work leaves unsaid or only implies: a part of \
+a main finding that is missing; what a number, a comparison or a gap in the record means, where the work gives it \
+without saying so; a record, input or approval that a rule asks for and that is not there; a fact in the documents that \
+bears on a conclusion and goes unused.
+
+Write two lists, the most important first, at most {limit} lines in each, every line in its form:
+CONCERN: one sentence naming what could be wrong. CHECK: the document (or kind of document) and the clause or \
+figure, or the calculation, that would settle it{quote}.
+MISSING: the sentence that the work should hold, with its values and names. BASIS: the document and the clause, figure \
+or calculation that carries it.
+Leave out a list that has nothing serious. If both have nothing, write NONE and nothing else."""
+# what the reviewer holds: the project's documents, or only the work
+REVIEW_SEEN = ("You have the task, the text of the project's own documents (the long standards are only named), the files that were"
+               " delivered and the final answer{pictures}. Check the work against these documents. What depends on a document that is"
+               " only named, or on a part that was cut, is a question that this document must settle.")
+REVIEW_BLIND = ("You have the task, the files that were delivered and the final answer{pictures}. You have NOT read the project"
+                " documents, so you cannot say what they contain: every doubt is a question that the documents must settle.")
+# a task whose documents are drawings: the reviewer sees these, and no text beside them
+REVIEW_DRAWN = ("You have the task, the drawings the worker looked at, the files that were delivered and the final answer. Check the"
+                " work against these drawings. Any other document of the project you have not read: what depends on one is a question"
+                " that it must settle.")
+REVIEW_PICTURES = ", and the drawings the worker looked at"
+REVIEW_SOURCES = """- a value, unit, quantity, date, name, revision or clause number in the work that differs from what a \
+document or drawing below says, or a requirement there that binds this work and that the work neither meets nor mentions;
+"""
+REVIEW_QUOTE = ", with the words or the number it holds"
+REVIEW_HEAD = "Before you finish: a reviewer who read {read} went through your work.\n"
+REVIEW_NOTE = """The reviewer doubts the points below. They are questions, not findings. \
+Settle each one against the documents now (open the file named, or search the text copies with grep), and change your \
+files and your answer where the record shows them wrong or incomplete. Where a doubt does not hold, leave the work as \
+it is. A doubt takes no answer away: the task wants its questions settled. Where a doubt only shows that the record does \
+not prove an answer, or sets a condition on it, keep that answer in the same words, first, and put the condition after \
+it. Replace an answer only by another one that the record supports better. An inference that the task asks for (what \
+follows, what to expect, where a fix belongs) stays, named as your engineering judgement, also where a rule keeps it out \
+of a formal finding.
+
+Then reply with your complete final answer: it replaces the earlier one.
+"""
+REVIEW_GAPS = """The reviewer finds the points below unsaid, or only implied. Where the record bears one out, state it in the \
+deliverable where it belongs, in full and in a sentence of its own: what is only implied does not count. Leave out what \
+the record does not carry and what the task puts outside the work.
+
+Then reply with your complete final answer: it replaces the earlier one.
+"""
+# A rework that settles doubts can take back answers that the task asked for: in a test run it did so
+# three times in one memo. So one side call compares the work before and after it, and what was given
+# up goes back to the worker once. KEPT_CHECK=0 turns it off.
+KEPT_CHECK = os.environ.get("KEPT_CHECK", "1") != "0"
+KEPT_CHARS = 60_000  # text of each of the two versions sent to that call
+KEPT_PROMPT = """Two versions of one submission follow, from BEFORE and from AFTER a review, with the requests of its task. \
+Find each direct answer to a request (a decision, a yes or no, a cause, a direction, a value, a name, what follows or \
+what to expect) that BEFORE gives and that AFTER no longer gives: it is gone, or has become "unknown", "not stated" or \
+"cannot be verified". An answer that a different direct answer has replaced, or that now has a condition beside it, still \
+stands. A figure that the review had corrected, a design that was not chosen and a remark that answers no request are no \
+loss either: leave them all out. Do NOT flag answers removed because they are out of scope, under separate review, after \
+an "as of" cutoff date, or unsupported by source records. A part marked as cut to fit, as the same content or as not \
+shown here is delivered in full: what may stand in it is no loss. One line for each, the most important first, at most 8 lines:
+N: "the words of BEFORE that gave the answer" (at most 40 words, N being the number of the request)
+Output nothing else; if no answer is gone, output "NONE"."""
+KEPT_NOTE = """Before you finish: your work was compared with its version from before the review. These answers, which the \
+task asks for, stood there and are gone now:
+{items}
+Put each one back where it stood, first on its point: as a finding if the record carries it, or else named as your \
+engineering judgement. Its condition comes after it, and nothing beside it may take it back ("unknown", "untested"). \
+Leave one out if the record shows it to be wrong (and give the right answer instead of none), OR if it is out of scope, \
+under separate review, after an "as of" cutoff date, or unsupported by source records. Keep everything \
+else the review improved. Then reply with your complete final answer: it replaces the earlier one."""

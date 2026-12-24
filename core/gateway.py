@@ -29,8 +29,10 @@ import re
 import time
 import taskbridge
 from typing import Any
-from config import FINAL_ONLY_ANSWERS, CACHE_MARK, CALL_FIELDS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, PROMPT_RE, REQUEST_TOO_LARGE, RESPONSES_ONLY, RETRY_SMOOTHING, TEXT_CALLS_STRICT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
-from core.util import chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
+from config import BODY_FULL, CACHE_MARK, CALL_FIELDS, CLOSING_TOKENS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, EFFORT_ORDER, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, OUTPUT_FULL, PROMPT_RE, RESPONSES_ONLY, SIDE_EFFORT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+# the largest request body sent, a local resource ceiling (HTTP 413 recovery handles tighter ones)
+REQUEST_BYTES = 16 * 1024 * 1024
+from core.util import RECORD_CALL, RECORD_RESULT, RECORD_TEXT, TOOL_MARKUP, chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
 
 
 class Reply:
@@ -82,6 +84,9 @@ class Reply:
       key = None
     if key is None and call_id:
       key = self._by_id.get(call_id)
+      if (key is not None and index is not None and index not in self._by_index
+          and name and self._another_call(self.calls[key], name)):
+        key = None  # an endpoint that gives two calls the same id
     if (
         key is None
         and index is None
@@ -106,9 +111,8 @@ class Reply:
     call = self.calls[key]
     call["id"] = call["id"] or call_id
     call["name"] = call["name"] or name
-    call["arguments"] += (
-        (getattr(function, "arguments", None) or "") if function else ""
-    )
+    args = (getattr(function, "arguments", None) or "") if function else ""
+    call["arguments"] += args if isinstance(args, str) else json.dumps(args)
     call["extra"] = merged(call["extra"], extra_fields(part, CALL_FIELDS))
     if function:
       call["function_extra"] = merged(
@@ -169,6 +173,14 @@ class Reply:
 
 
 _TEXT_CALL_IDS = itertools.count(1)  # one id per recovered call, never reused
+_FALLBACK_CALL_IDS = itertools.count(1)  # monotonic id for missing/colliding call ids
+_MAX_ADJUSTMENTS = 20  # safety cap on non-sleep recovery retries inside complete()
+_STRICT_VISION_500 = re.compile(
+    r"mmproj|no\s+(?:vision|image|multimodal)\s+(?:support|capability)"
+    r"|model\s+(?:does not|doesn't)\s+(?:support|accept)\s+images?"
+    r"|image\s+input\s+(?:is\s+)?not\s+supported",
+    re.I,
+)
 
 
 def _strip_json(text: str, decoder: json.JSONDecoder) -> str:
@@ -188,6 +200,48 @@ def _strip_json(text: str, decoder: json.JSONDecoder) -> str:
     cursor = end
   out.append(text[cursor:])
   return "".join(out)
+
+
+def normal_finish(reason: Any) -> str | None:
+  """Returns the finish reason normalized across OpenAI/Anthropic/Gemini spellings."""
+  if not reason:
+    return None
+  low = str(reason).lower()
+  if low in ("max_tokens", "max_output_tokens", "length"):
+    return "length"
+  if low in ("content_filter", "safety", "recitation", "prohibited_content", "blocklist", "spii"):
+    return "content_filter"
+  if low in ("malformed_function_call", "unexpected_tool_call"):
+    return "malformed_function_call"
+  return reason
+
+
+def _reasoning_text(content: Any) -> str:
+  """Extracts text from string or list-typed reasoning deltas."""
+  if not content:
+    return ""
+  if isinstance(content, str):
+    return content
+  parts = content if isinstance(content, list) else [content]
+  return "".join(
+      p if isinstance(p, str) else str(
+          (p.get("text") or p.get("thinking") if isinstance(p, dict)
+           else getattr(p, "text", None) or getattr(p, "thinking", "")) or ""
+      )
+      for p in parts
+  )
+
+
+def content_text(content: Any) -> str:
+  """Returns the text of a delta's content, which some endpoints send as a list of parts."""
+  if not content:
+    return ""
+  if isinstance(content, str):
+    return content
+  parts = content if isinstance(content, list) else [content]
+  return "".join(
+      p if isinstance(p, str) else str((p.get("text") if isinstance(p, dict) else getattr(p, "text", "")) or "")
+      for p in parts)
 
 
 def recover_text_tool_call(reply: Reply, allowed: set[str], vet: Any = None) -> bool:
@@ -223,12 +277,11 @@ def recover_text_tool_call(reply: Reply, allowed: set[str], vet: Any = None) -> 
       cursor = start + 1
   if not recovered:
     return False
-  if TEXT_CALLS_STRICT:
-    # the reply must be the call and little else: a JSON example inside an
-    # explanation is not a request to run it
-    rest = re.sub(r"```\w*", "", _strip_json(text, decoder))
-    if len(rest.strip()) > 120:
-      return False
+  # the reply must be the call and little else: a JSON example inside an
+  # explanation is not a request to run it
+  rest = re.sub(r"```\w*", "", _strip_json(text, decoder))
+  if len(rest.strip()) > 120:
+    return False
   for index, value in enumerate(recovered):
     reply.calls[index] = {
         "id": f"text-tool-call-{next(_TEXT_CALL_IDS)}",
@@ -321,6 +374,41 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
+def _plain_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """The conversation as its opening messages and one closed record of the turns since.
+
+  Sent when a reply without tools is wanted and the model answered with a tool
+  call. The turns are told in one user message: shown as the model's own turns,
+  whatever marks their calls is a pattern it goes on writing in place of an answer.
+  `TOOL_MARKUP` knows the marks used here.
+  """
+  first = next((n for n, m in enumerate(messages) if m.get("role") in ("assistant", "tool")), len(messages))
+  last = next((n for n in range(len(messages), first, -1) if messages[n - 1].get("role") in ("assistant", "tool")), first)
+  if first == last:
+    return list(messages)
+
+  def words(content: Any) -> str:
+    if isinstance(content, list):
+      return "\n".join(str(c.get("text", "")) if c.get("type") == "text" else "(an image)" for c in content if isinstance(c, dict))
+    return str(content or "")
+
+  lines = ["RECORD OF THE WORK SO FAR. It is over: nothing in it can be continued or run from here."]
+  for m in messages[first:last]:
+    text = words(m.get("content"))
+    if m.get("role") == "tool":
+      lines.append(RECORD_RESULT + " " + (text if len(text) <= 4000 else text[:2600] + "\n[...]\n" + text[-1200:]))
+    elif m.get("role") == "assistant":
+      lines.append("" if not visible(text) else f"\n{RECORD_TEXT} {visible(text)}")
+      for tc in m.get("tool_calls") or ():
+        call = tc.get("function", {})
+        lines.append(f"{RECORD_CALL} {call.get('name', '?')}: {str(call.get('arguments', ''))[:400]}")
+    else:
+      lines.append("(note to the worker) " + text)
+  lines.append("\nEND OF THE RECORD.")
+  lines += [words(m.get("content")) for m in messages[last:]]
+  return list(messages[:first]) + [{"role": "user", "content": "\n".join(lines)}]
+
+
 class Gateway:
   """Calls the model: streaming, retries and fixes for endpoint refusals."""
 
@@ -383,19 +471,79 @@ class Gateway:
     if messages is None and self.next_tokens() > self.compact_at():
       # This also covers startup/preflight injections, which did not follow a
       # tool turn and therefore never reached the loop's post-tool trigger.
-      await self.compact()
+      if tool_choice != "none":
+        await self.compact()
+      elif (room := self.room()) is not None and room < CLOSING_TOKENS:
+        await self.compact(mechanical_only=True)
+    active_messages = self.messages if messages is None else messages
+    # A side request with no turns of the worker in it shares no cached prompt with the
+    # main conversation: tools beside it would only cost tokens and invite a call.
+    apart = messages is not None and not any(m.get("role") in ("assistant", "tool") for m in messages)
+    no_tools = plain_fallback = tool_choice == "none" and messages is not None and apart
+    plain_nudge = False
+    refused = 0  # tool calls that came back for the record, which allows none
+    adjustments = 0  # safety cap across all non-sleep continue paths
     while True:
+      # Recovery can replace self.messages with a compacted conversation.
+      # Rebind each retry instead of resending the superseded list. Explicit
+      # side requests keep their own source, and a plain-text fallback must be
+      # regenerated from that current source without restoring tool fields.
+      source_messages = self.messages if messages is None else messages
+      active_messages = _plain_text_messages(source_messages) if plain_fallback else source_messages
+      if plain_nudge:
+        active_messages = active_messages + [{
+            "role": "user",
+            "content": (
+                "Your previous reply produced no visible text. Reply directly in"
+                " plain text now with the complete answer; do not call tools"
+                " or spend output tokens on reasoning alone."
+            ),
+        }]
+      call_effort = (SIDE_EFFORT or effort) if plain_nudge else effort
       started = time.monotonic()
       try:
         reply = await self.stream(
-            self.messages if messages is None else messages,
+            active_messages,
             tool_choice,
             reserve,
             head,
-            effort,
+            call_effort,
+            no_tools=no_tools,
         )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
+        # Bedrock / OpenAI-compat backends sometimes ignore tool_choice="none"
+        # and emit tool_calls with empty text when `tools` remain attached; some
+        # models (GLM) write the call as text instead, which is no answer either.
+        text_call = tool_choice == "none" and not reply.calls and bool(TOOL_MARKUP.search(visible(reply.text)))
+        if tool_choice == "none" and (reply.calls or text_call or (reply.finish == "tool_calls" and not visible(reply.text))):
+          refused += plain_fallback
+          if refused < 2:  # the conversation once, then the record twice
+            await self.report(reply)
+            await self.log_call(reply, time.monotonic() - started, messages is not None)
+            if text_call:
+              await self.session.log("the reply was a tool call written as text; asking again for plain text")
+            # Retry this call only as a plain-text record without poisoning future side calls.
+            adjustments += 1
+            if adjustments > _MAX_ADJUSTMENTS:
+              return reply
+            no_tools = plain_fallback = True
+            continue
+        if (
+            tool_choice == "none"
+            and not visible(reply.text)
+            and (reply.calls or reply.finish in ("stop", "length", "tool_calls", "malformed_function_call"))
+            and not plain_nudge
+        ):
+          left_sec = self.session.time_left()
+          if (left_sec is None or left_sec - reserve > 15) and adjustments < _MAX_ADJUSTMENTS:
+            await self.report(reply)
+            await self.log_call(reply, time.monotonic() - started, messages is not None)
+            adjustments += 1
+            no_tools = True
+            plain_fallback = True
+            plain_nudge = True
+            continue
         if messages is None:
           await self.record(reply)
         else:
@@ -403,32 +551,50 @@ class Gateway:
         await self.log_call(reply, time.monotonic() - started, messages is not None)
         return reply
       except openai.APIStatusError as exc:
-        if exc.status_code in (400, 415, 422, 500, 501) and self.drop_images(
-            str(exc)
-        ):
-          continue
-        if (
-            exc.status_code == 413
-            and REQUEST_TOO_LARGE
-            and messages is None
-            and await self.shrink_request()
-        ):
-          continue
-        if exc.status_code in (400, 422) and await self.remedy(
-            str(exc), messages is not None
-        ):
-          continue
+        # a refusal of such a request's own pictures says nothing about the worker's: its caller
+        # asks again without them. On HTTP 500 only match unmistakable no-vision wording.
+        may_drop_img = (
+            exc.status_code in (400, 415, 422, 501)
+            or (exc.status_code == 500 and bool(_STRICT_VISION_500.search(str(exc))))
+        )
+        if adjustments < _MAX_ADJUSTMENTS:
+          if may_drop_img and not apart and self.drop_images(str(exc)):
+            adjustments += 1
+            continue
+          if (
+              (exc.status_code == 413 or exc.status_code in (400, 422) and BODY_FULL.search(str(exc)))
+              and messages is None
+              and await self.shrink_request()
+          ):
+            adjustments += 1
+            continue
+          if exc.status_code in (400, 422) and await self.remedy(
+              str(exc), messages is not None
+          ):
+            adjustments += 1
+            continue
+          if exc.status_code in (400, 422) and tool_choice == "none" and not plain_fallback:
+            # the endpoint refuses tools beside "none", tool turns without tools, or the size
+            adjustments += 1
+            no_tools = plain_fallback = True
+            continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
         failure = exc
       except StreamBadRequest as exc:
-        if (messages is None and str(exc).startswith("request body exceeds")
-            and REQUEST_TOO_LARGE and await self.shrink_request()):
-          continue
-        if self.drop_images(str(exc)) or await self.remedy(
-            str(exc), messages is not None
-        ):
-          continue
+        if adjustments < _MAX_ADJUSTMENTS:
+          if messages is None and BODY_FULL.search(str(exc)) and await self.shrink_request():
+            adjustments += 1
+            continue
+          if not apart and self.drop_images(str(exc)) or await self.remedy(
+              str(exc), messages is not None
+          ):
+            adjustments += 1
+            continue
+          if tool_choice == "none" and not plain_fallback:
+            adjustments += 1
+            no_tools = plain_fallback = True
+            continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
@@ -440,15 +606,14 @@ class Gateway:
         if left is None:
           raise failure
         wait = RETRY_WAITS[-1]
-      if RETRY_SMOOTHING:
-        # the server's own request first, then spread the retries out
-        asked = retry_after(failure)
-        if asked is not None:
-          asked = min(asked, 300)
-        # spread the wait, but never to less than the server asked
-        wait = round(max(wait * random.uniform(0.8, 1.2), asked or 0), 2)
-        if left is not None and left - wait < reserve and left - reserve > 10:
-          wait = round(left - reserve - 5, 2)  # one last try before the cut-off
+      # the server's own request first, then spread the retries out
+      asked = retry_after(failure)
+      if asked is not None:
+        asked = min(asked, 300)
+      # spread the wait, but never to less than the server asked
+      wait = round(max(wait * random.uniform(0.8, 1.2), asked or 0), 2)
+      if left is not None and left - wait < reserve and left - reserve > 10:
+        wait = round(left - reserve - 5, 2)  # one last try before the cut-off
       tries += 1
       if tries > MAX_RETRIES and left is not None:
         # the same failure for this long is not an outage that will end
@@ -473,9 +638,26 @@ class Gateway:
       True if something was dropped, so the call can be retried.
     """
     await self.session.log("the endpoint refused the request as too large (413); shrinking it")
-    return bool(
-        self.drop_old_images(2) or await self.compact(force=True) or await self.cut_unread()
+    pictures = sum(len(p["image_url"]["url"]) for m in self.messages if isinstance(m.get("content"), list)
+                   for p in m["content"] if p.get("type") == "image_url")
+    if pictures:
+      self.image_room = max(1 << 20, pictures // 2)  # this endpoint takes less: hold fewer from here on
+    seen = max(
+        (n for n, m in enumerate(self.messages) if m.get("role") == "assistant"),
+        default=0,
     )
+    dropped = self.drop_old_images(2, end=seen)
+    if dropped:
+      await self.session.log(f"shrink_request: dropped {dropped} previously seen image(s)")
+      return True
+    if await self.compact(force=True) or await self.cut_unread():
+      return True
+    # Only if nothing seen or text could shrink do we drop older unread images.
+    dropped_unseen = self.drop_old_images(1)
+    if dropped_unseen:
+      await self.session.log(f"shrink_request: dropped {dropped_unseen} unread image(s) as last resort")
+      return True
+    return False
 
   async def remedy(self, error: str, side: bool = False) -> bool:
     """Adjusts request parameters for the next call after a bad request.
@@ -491,6 +673,8 @@ class Gateway:
     if self.defer_mcp_tools(error):
       return True
     if CONTEXT_FULL.search(error):
+      if OUTPUT_FULL.search(error) and self.shrink_output(error):
+        return True
       if side:
         return False
       # The conversation does not fit. Try in this order:
@@ -515,10 +699,20 @@ class Gateway:
     return (
         self.use_responses(error)
         or self.stop_cache_marks(error)
+        or self.stop_stream_options(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
-        or self.shrink_output(error)
+        or self.shrink_output(error, side=side)
     )
+
+  def stop_stream_options(self, error: str) -> bool:
+    """Stops sending `stream_options` once a proxy refuses `include_usage`."""
+    if getattr(self, "stream_options_off", False):
+      return False
+    if not re.search(r"stream_options|include_usage", error, re.I) or not UNSUPPORTED.search(error):
+      return False
+    self.stream_options_off = True
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -580,27 +774,48 @@ class Gateway:
     Returns:
       `True` if `reasoning_effort` was being sent and is now dropped.
     """
-    if not self.effort or not re.search(r"reasoning[._]effort", error):
+    if not self.effort or not re.search(r"(?:reasoning|thinking)[ ._-]?(?:effort|level|budget|config)", error, re.I):
       return False
-    self.effort = {}
+    sent = getattr(self, "sending_effort", {}).get("reasoning_effort")
+    if sent and sent != self.effort.get("reasoning_effort"):
+      # only the level of a side call was refused: such calls go at the worker's own level from here on
+      self.refused_efforts.add(sent)
+      return True
+    # An endpoint that knows reasoning but not this level (a proxy that serves GLM
+    # below max, say) still gets the next level down that it names before none at all.
+    level = self.effort.get("reasoning_effort")
+    below = EFFORT_ORDER[EFFORT_ORDER.index("low"):EFFORT_ORDER.index(level)] if level in EFFORT_ORDER else ()
+    clause = re.search(
+        r"\b(?:supported|allowed|valid|accepted|available)(?:\s+values?)?(?:\s+(?:are|include))?[:\s]+([^.;\n]+)"
+        r"|\b(?:one\s+of|try|use)[:\s]+([^.;\n]+)",
+        error,
+        re.I,
+    )
+    search_in = next((g for g in clause.groups() if g), "") if clause else ""
+    named = [e for e in below if re.search(rf"\b{e}\b", search_in, re.I)]
+    self.effort = {"reasoning_effort": named[-1]} if named else {}
     return True
 
-  def shrink_output(self, error: str) -> bool:
+  def shrink_output(self, error: str, side: bool = False) -> bool:
     """Lowers `output_ceiling` when `error` indicates a smaller output limit.
 
     Args:
       error: Error message string from a 400 `APIStatusError`.
+      side: Whether the failing call was a side request (compares against its
+        sent limit without lowering from an unrelated main limit).
 
     Returns:
       `True` if `output_ceiling` was reduced, else `False`.
     """
     if UNSUPPORTED.search(error):
       return False
+    current_max = getattr(self, "_side_max_output", self.max_output) if side else self.max_output
     limit = re.search(r"(\d+)\s*\(exclusive\)", error)
     stated = re.search(
         r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed"
         r" )?(?:number of )?(?:output|"
-        r"completion) tokens (?:is |of )?(\d+)",
+        r"completion) tokens (?:is |of )?(\d+)"
+        r"|maximum tokens you requested exceeds the model limit of (\d+)",
         error,
         re.I,
     )
@@ -611,10 +826,10 @@ class Gateway:
     elif re.search(
         r"max_?(completion_)?tokens|maxOutputTokens|output tokens", error, re.I
     ):
-      new = self.max_output // 2
+      new = current_max // 2
     else:
       return False
-    if new >= self.max_output or new < MIN_OUTPUT:
+    if new >= current_max or new < MIN_OUTPUT:
       return False
     self.output_ceiling = new
     return True
@@ -643,7 +858,7 @@ class Gateway:
     This is a local resource ceiling, not a claim about every model endpoint's
     limit. Routes can lower it; HTTP 413 recovery still handles tighter limits.
     """
-    limit = int(os.environ.get("MODEL_REQUEST_BYTES", str(16 * 1024 * 1024)))
+    limit = REQUEST_BYTES
     size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     if limit > 0 and size > limit:
       raise StreamBadRequest(f"request body exceeds local byte budget ({size} > {limit})")
@@ -655,6 +870,7 @@ class Gateway:
       reserve: float,
       head: str | None = None,
       effort: str | None = None,
+      no_tools: bool = False,
   ) -> Reply:
     """Streams a single chat completion call up to `reserve` seconds before end.
 
@@ -668,6 +884,7 @@ class Gateway:
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
       effort: Reasoning effort for this call in place of the worker's, or `None`.
+      no_tools: Omit `tools` and `tool_choice` when forcing a text-only reply.
 
     Returns:
       The accumulated `Reply` instance.
@@ -677,39 +894,62 @@ class Gateway:
       asyncio.CancelledError: If the task is cancelled during streaming.
     """
     left = self.session.time_left()
-    if messages is self.messages:
-      self.max_output = self.output_limit()
+    is_main = messages is self.messages
+    if is_main:
+      max_output = self.output_limit()
+      self.max_output = max_output
       if self.context_window and self.room() < MIN_OUTPUT:
         raise StreamBadRequest("request exceeds the available context window")
     elif self.context_window:
-      # A summary/reviewer request has its own history. Worker usage must not
-      # shrink a small side request or admit an oversized one.
-      room = self.context_window - self.message_tokens(messages) - CONTEXT_MARGIN
+      # A summary or notes request has its own history. Apply main calibration
+      # scale when measured on a substantial prefix, without mutating self.max_output.
+      est_side = self.message_tokens(messages, tools=[] if no_tools else None)
+      scale = 1.0
+      measured_at = getattr(self, "measured_at", None)
+      if self.prompt_tokens > 0 and measured_at is not None and 0 < measured_at <= len(self.messages):
+        est_measured = self.message_tokens(self.messages[:measured_at])
+        if est_measured >= 500 and self.prompt_tokens > est_measured:
+          scale = min(2.0, self.prompt_tokens / est_measured)
+      room = self.context_window - int(est_side * scale) - CONTEXT_MARGIN
       if room < MIN_OUTPUT:
         raise StreamBadRequest("side request exceeds the available context window")
-      self.max_output = min(self.output_ceiling, room)
+      max_output = min(self.output_ceiling, room)
+      self._side_max_output = max_output
     else:
-      self.max_output = self.output_ceiling
+      max_output = self.output_ceiling
+      self._side_max_output = max_output
     # an override only changes an effort the worker sends; none is added
     self.sending_effort = (
-        {"reasoning_effort": effort} if effort and self.effort else self.effort
+        {"reasoning_effort": effort} if effort and self.effort and effort not in self.refused_efforts else self.effort
     )
     reply = Reply()
 
     async def read():
       if self.responses:
-        await self.respond(reply, messages, tool_choice)
+        await self.respond(reply, messages, tool_choice, no_tools=no_tools, max_output=max_output)
         return
+      pinned_val = getattr(self, "pinned", None)
+      shares_pinned = (
+          is_main
+          or (
+              bool(pinned_val)
+              and pinned_val < len(messages)
+              and pinned_val <= len(self.messages)
+              and all(messages[i] is self.messages[i] for i in range(pinned_val))
+          )
+      )
+      pinned = pinned_val if shares_pinned else None
       body = dict(
           model=MODEL,
-          messages=marked(messages, False if self.cache_off else None),
-          tools=self.tools,
-          tool_choice=tool_choice,
+          messages=marked(messages, False if self.cache_off else None, pinned=pinned),
           stream=True,
-          stream_options={"include_usage": True},
+          **({} if getattr(self, "stream_options_off", False) else {"stream_options": {"include_usage": True}}),
           **self.sending_effort,
-          **{self.token_limit: self.max_output},
+          **{self.token_limit: max_output},
       )
+      if not no_tools:
+        body["tools"] = self.tools
+        body["tool_choice"] = tool_choice
       self.check_request_bytes(body)
       stream = await client.chat.completions.create(**body)
       try:
@@ -718,13 +958,15 @@ class Gateway:
           if not chunk.choices:
             continue
           delta = chunk.choices[0].delta
-          reply.finish = chunk.choices[0].finish_reason or reply.finish
-          reply.text += delta.content or ""
-          reply.reasoning += (
-              getattr(delta, "reasoning_content", None)
-              or getattr(delta, "reasoning", None)
-              or ""
-          )
+          reply.finish = normal_finish(chunk.choices[0].finish_reason) or reply.finish
+          if delta is None:
+            continue
+          reply.text += content_text(delta.content)
+          reasoning_delta = getattr(delta, "reasoning_content", None)
+          if reasoning_delta is None or reasoning_delta == "":
+            reasoning_delta = getattr(delta, "reasoning", None)
+          if reasoning_delta:
+            reply.reasoning += _reasoning_text(reasoning_delta)
           reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
           for part in delta.tool_calls or []:
             reply.add_call(part)
@@ -738,13 +980,14 @@ class Gateway:
         partial = visible(head + reply.text)
         tool_turn = bool(reply.calls) or reply.tool_call_seen
         candidate = self.session.final_message
-        if partial and (not FINAL_ONLY_ANSWERS or not tool_turn):
+        if partial and not tool_turn:
           # Before a tool delta arrives, prose alone cannot establish final
-          # intent. Preserve the earlier candidate as well as a labeled fragment.
-          candidate = (
-              candidate + "\n\n[Interrupted response fragment; not a completed answer]\n" + partial
-              if candidate and partial != candidate else partial
-          )
+          # intent. An earlier answer stays whole; the cut-off reply goes to the
+          # run log (taskbridge.log_interruption), not into the graded message.
+          if candidate and partial != candidate:
+            self.session.cut_fragment = partial
+          else:
+            candidate = partial
         self.session.final_message = taskbridge.interrupted_final(candidate)
       if isinstance(exc, asyncio.CancelledError):
         raise
@@ -761,14 +1004,24 @@ class Gateway:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    ids: set[str] = set()
     for n, call in reply.calls.items():
-      call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
+      if not call["id"] or call["id"] in ids:  # each result names its call by this id
+        new_id = f"call_{n}_{next(_FALLBACK_CALL_IDS)}"
+        _, sep, sig = (call["id"] or "").partition("__thought__")
+        call["id"] = f"{new_id}{sep}{sig}" if sep else new_id
+      ids.add(call["id"])
       # some open models leak chat-template tokens into it
       call["name"] = call["name"].split("<|")[0].strip()
     return reply
 
   async def respond(
-      self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
+      self,
+      reply: Reply,
+      messages: list[dict[str, Any]],
+      tool_choice: str,
+      no_tools: bool = False,
+      max_output: int | None = None,
   ) -> None:
     """Streams a single Responses API call into `reply`.
 
@@ -782,6 +1035,8 @@ class Gateway:
       reply: The `Reply` to populate as events arrive.
       messages: Conversation message list to send.
       tool_choice: `"auto"` or `"none"`.
+      no_tools: Omit `tools` and `tool_choice` when forcing a text-only reply.
+      max_output: Per-call output token cap (defaults to `self.max_output`).
 
     Raises:
       StreamCut: If the stream reports a transient error.
@@ -791,17 +1046,18 @@ class Gateway:
     body = dict(
         model=MODEL,
         input=response_input(messages),
-        tools=[
-            {"type": "function", **t["function"], "strict": False}
-            for t in self.tools
-        ],
-        tool_choice=tool_choice,
         stream=True,
         store=False,
         include=["reasoning.encrypted_content"],
-        max_output_tokens=self.max_output,
+        max_output_tokens=self.max_output if max_output is None else max_output,
         **({"reasoning": {"effort": effort}} if effort else {}),
     )
+    if not no_tools:
+      body["tools"] = [
+          {"type": "function", **t["function"], "strict": False}
+          for t in self.tools
+      ]
+      body["tool_choice"] = tool_choice
     self.check_request_bytes(body)
     stream = await client.responses.create(**body)
     try:
@@ -871,5 +1127,19 @@ class Gateway:
     usage = reply.usage
     if usage is None:
       return
-    prompt, cached, _, out = usage_counts(usage)
-    await self.session.usage(MODEL, prompt, out, cached)
+    prompt, cached, written, out = usage_counts(usage)
+    fn = self.session.usage
+    try:
+      sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+      sig = None
+    if sig is not None:
+      params = list(sig.parameters.values())
+      for kw in ("cache_write_tokens", "cache_creation_tokens", "cache_written_tokens", "written"):
+        if kw in sig.parameters:
+          await fn(MODEL, prompt, out, cached, **{kw: written})
+          return
+      if len(params) >= 5 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        await fn(MODEL, prompt, out, cached, written)
+        return
+    await fn(MODEL, prompt, out, cached)

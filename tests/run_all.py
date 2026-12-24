@@ -14,9 +14,11 @@ env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", ""
 scratch = tempfile.mkdtemp(prefix="ple_suites_")
 env["TMPDIR"] = scratch
 suites = ["run_scenarios.py", "test_checks.py", "test_intake.py", "test_context.py",
-          "test_tool_broker.py", "test_correctness.py", "test_gateway_budget.py", "test_source_coverage.py",
+          "test_tool_broker.py", "test_correctness.py", "test_gateway_budget.py", "test_source_scope.py",
           "test_interrupted_final.py", "test_content_checks.py", "test_prompt.py",
-          "test_run_telemetry.py", "test_stream_cleanup.py", "test_completion_lifecycle.py", "test_snapshot_restore.py", "test_visible_transcript.py"]
+          "test_run_telemetry.py", "test_stream_cleanup.py", "test_completion_lifecycle.py", "test_visible_transcript.py", "test_improvements.py", "test_compaction_retries.py", "test_asks.py", "test_profiles.py", "test_slow_runs.py", "test_review.py", "test_limits.py",
+          "test_solids.py", "test_clauses.py", "test_improve.py", "test_faults.py", "test_readers.py",
+          "test_formats.py", "test_recheck.py", "test_basis.py"]
 failures = []
 try:
   for name in suites:

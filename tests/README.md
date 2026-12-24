@@ -5,45 +5,53 @@ server, with a real shell and real task-side scripts. No paid model or key;
 the scenarios use loopback HTTP/WebSocket servers.
 
 ```bash
-python3 tests/run_all.py            # all suites serially; exits nonzero on a failure
-python3 tests/run_scenarios.py      # 506 scripted checks of the whole loop, MCP and the completion audit included
-python3 tests/test_checks.py        # checks.py on small generated files
-python3 tests/test_intake.py        # intake.py (needs pypdf, python-docx, openpyxl for some cases)
-python3 tests/test_tool_broker.py   # adversarial discovery, evidence, JSON and mutation outcomes
-python3 tests/test_context.py       # archival, compaction, images and request admission
-python3 tests/test_correctness.py   # evidence versions, snapshots, reviewer and final claims
-python3 tests/test_gateway_budget.py
-python3 tests/test_source_coverage.py
-python3 tests/test_interrupted_final.py # cancellation, stream fragments and truthful final state
-python3 tests/test_content_checks.py   # zip members, placeholders, repeated rows, stubs, item coverage; replays run 14
-python3 tests/test_prompt.py           # the system and review prompts, the task-folder pattern, reference documents
-python3 tests/test_completion_lifecycle.py # unknown checks, source coverage, seeded asks, repair ordering and bounded review
-python3 tests/test_run_telemetry.py     # visible replies, truncation, malformed Unicode and logging-independent usage
-python3 tests/test_stream_cleanup.py    # both provider APIs: success, failure, deadline and external cancellation
-python3 tests/test_snapshot_restore.py  # 4 checks: selective rollback, unchanged inode/ctime, types/links/modes/times, cap admission
+python3 tests/run_all.py                    # all suites serially; exits nonzero on a failure
+python3 tests/run_scenarios.py              # scripted runs of the whole loop (with scenarios_extra, _mcp and _finish)
+python3 tests/test_checks.py                # checks.py on small generated files
+python3 tests/test_content_checks.py        # zip members, placeholders, repeated rows, stubs, item coverage
+python3 tests/test_intake.py                # intake.py (needs pypdf, python-docx, openpyxl for some cases)
+python3 tests/test_source_scope.py          # project-folder hints in the scan's key documents
+python3 tests/test_prompt.py                # the system prompt, the task-folder pattern, reference documents, the inventory
+python3 tests/test_correctness.py           # the finish check, the checklist, claimed files and the closing answer
+python3 tests/test_completion_lifecycle.py  # the loop's exits: time, model failures, bad arguments, compaction, empty replies
+python3 tests/test_tool_broker.py           # MCP discovery, direct tools, evidence, JSON and mutation outcomes
+python3 tests/test_context.py               # archival, compaction, images and request admission
+python3 tests/test_compaction_retries.py    # compaction during retries and request-size recovery
+python3 tests/test_gateway_budget.py        # request byte budget and the closing summary
+python3 tests/test_interrupted_final.py     # cancellation, stream fragments and a truthful final state
+python3 tests/test_run_telemetry.py         # visible replies, truncation and usage events
+python3 tests/test_stream_cleanup.py        # both provider APIs: success, failure, deadline and external cancellation
+python3 tests/test_visible_transcript.py    # the diagnostic transcript
+python3 tests/test_improvements.py          # argument repair, cache marks, tool-free retries, parallel reads, workbook and intake text
+python3 tests/test_asks.py                  # the task's requests, listed at the start and checked at the first finish
+python3 tests/test_profiles.py              # each model's window, compaction point and effort; the declared model
+python3 tests/test_slow_runs.py             # long runs: waits, time limits and repeated failures
+python3 tests/test_review.py                # the reviewer: when it runs, what it is shown, what goes back
+python3 tests/test_limits.py                # the limits check: the worker's checker, run on the delivered files
+python3 tests/test_recheck.py               # the independent check: the second agent, its report and what it may not change
+python3 tests/test_improve.py               # the improvement round and the choice between two versions
+python3 tests/test_basis.py                 # the register first: the worker's early list, its check, whole-line reads
+python3 tests/test_clauses.py               # the requirements list, and the register compared with it
+python3 tests/test_solids.py                # the contact test for solids that touch or overlap
+python3 tests/test_readers.py               # the file reader: tables, workbooks, drawings, building models
+python3 tests/test_formats.py               # the file reader on small files of many other kinds
+python3 tests/test_faults.py                # small runtime faults: refused requests, streamed parts, failed calls, the last answer
 ```
 
-`run_scenarios.py` needs no environment variables. The first scripted runs were
-recorded before the ledger gate and the reviewer's shell guard existed, so it
-starts with `LEDGER_REQUIRED` and `REVIEW_BASH_GUARD` off; every later scenario
-sets the flags it needs. `PROFILE=production` leaves the harness defaults on
-instead (the oldest runs then differ, by design). `GOLDEN_OUT=file.json` writes
-every request and answer, to compare two versions of the harness.
+`run_scenarios.py` needs no environment variables. Scripted runs answer within a
+second and mostly before any tool, so it runs them with the start note and the
+early-finish round off (`finish_set()`); the finish check itself runs as in
+production. `scenarios_finish.py` turns the start note and the early-finish round
+on where it tests them, and also covers the checklist, template blanks, claimed
+files, the closing answer, the deadline, parallel reads, the reviewer and the
+limits check (both off in the other scenarios). `scenarios_mcp.py`
+puts a fake MCP server behind the session's `http` call and runs the real client
+over it: handshake order, paged and SSE `tools/list`, small and large catalogs,
+two servers, a server that fails to start, `mcp_find` and `mcp_call`, and a
+mutation that times out after it was sent. `GOLDEN_OUT=file.json` writes every
+request and answer, to compare two versions of the harness.
 
-The completion audit replaces the separate finish gates. The scenarios of those
-gates call `old_gates()` (`AUDIT=0`) and `new_gates()` around themselves, so both
-profiles still test them. `scenarios_audit.py` (run by `run_scenarios.py`) tests the
-task folder, the start nudge, the audit (no deficits, deficits fixed, deficits
-ignored twice, notes sent once, the task's asks), the kept summary with a missing
-file named, and the tool-call robustness items. `test_content_checks.py` replays the
-checks on the saved run-14 outputs in `../ple/runs/real14-gptoss` when they are
-present, and skips those cases otherwise.
+`test_content_checks.py` replays the checks on saved run outputs in
+`../ple/runs/real14-gptoss` when they are present, and skips those cases otherwise.
 
-Fixtures that isolate folder or format checks explicitly disable requirement
-seeding. Separate fixtures require open seeded asks to remain unverified; the
-production full-flow fixtures read back their files and record current evidence.
-Passing tests do not establish engineering correctness or score improvement.
-The pinned Linux runtime also runs offline with networking disabled; host
-development dependencies differ, so record the versions with each receipt.
-
-`scenarios_mcp.py` (run by `run_scenarios.py`) puts a fake MCP server behind the session's `http` call and runs the real client over it: handshake order, paged and SSE `tools/list`, small and large catalogs, two servers, a server that fails to start, `mcp_find` and `mcp_call`, and a mutation that times out or overflows after it was sent.
+Passing tests do not establish engineering correctness or a score improvement.

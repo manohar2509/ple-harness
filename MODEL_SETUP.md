@@ -27,6 +27,15 @@ and key for competition execution; do not commit a local API key.
 - For gated task data, Hugging Face access is required; see the dataset section
   below. If `HF_TOKEN` is stored in `~/.zshrc`, load it in the shell with
   `source ~/.zshrc`.
+- On a Mac with Apple silicon, the first run after Docker's images were deleted can stop
+  before the task starts: "image with reference harbor-prebuilt:... was found but does not
+  provide the specified platform (linux/amd64)". Harbor builds its network helper for the
+  Mac's own processor, while the kit runs everything as `linux/amd64`. Build the helper once
+  for both, with the tag from the message, then run again:
+
+  ```bash
+  docker buildx build --platform linux/amd64,linux/arm64 --load -t "<tag from the message>" "$(uv tool dir)"/harbor/lib/python3*/site-packages/harbor/environments/docker/harbor-docker-egress-control-sidecar
+  ```
 
 ## 1. Download the local model
 

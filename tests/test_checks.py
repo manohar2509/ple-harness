@@ -32,5 +32,15 @@ print(f"{sum(res)}/{len(res)}")
 d = tempfile.mkdtemp(); os.makedirs(d + "/output"); open(d + "/start", "w").close(); time.sleep(1.1)
 open(d + "/output/p.txt", "w").write("Cost: TBA\n")
 check("TBA is a placeholder", any("p.txt" in x and "placeholder" in x for x in run(d, "")), str(run(d, "")))
+# a guide specification's fill-in blanks left in place: "[_____]", even when Word splits it across runs
+d = tempfile.mkdtemp(); os.makedirs(d + "/output"); START = tempfile.mkdtemp() + "/start"; open(START, "w").close(); time.sleep(1.1)
+with zipfile.ZipFile(d + "/output/spec.docx", "w") as z:
+    z.writestr("word/document.xml", '<w:document><w:body>'
+               '<w:p><w:r><w:t>Rated voltage: [</w:t></w:r><w:r><w:t>_____</w:t></w:r><w:r><w:t>] V</w:t></w:r></w:p>'
+               '<w:p><w:r><w:t>Interrupting rating [ ___ ] kA</w:t></w:r></w:p></w:body></w:document>')
+open(d + "/output/notes.md", "w").write("- [ ] review later\n- [x] done\nUse snake__case and x[__] in code.\n")
+r = run(d, "")
+check("template blanks are flagged and counted", any("spec.docx" in x and "2 unfilled template blank(s)" in x for x in r), str(r))
+check("checkboxes and double underscores are not blanks", not any("notes.md" in x and "template blank" in x for x in r), str(r))
 
 raise SystemExit(0 if all(res) else 1)

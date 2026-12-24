@@ -6,6 +6,7 @@ mention. Nothing here depends on a particular task: the terms come from the
 instruction, and the files from the workspace.
 """
 
+import datetime
 import json
 import math
 import os
@@ -14,268 +15,231 @@ import re
 import shlex
 from typing import Any
 
+import readers
+
 TEXT_DIR = "/tmp/ple_work/text"
+SCAN_SECONDS = 240  # after this the scan reads no further file; the command itself may run for 300
+# A superseded, cancelled or archived file is known by its own path: ..._SUPERSEDED.pdf, 90_archive/,
+# spec_old.docx. A name that opens with the word (Old_Mill_Bridge) is a place, and system_archive/ a kind of data.
+OLD_NAME = (r"(?<!of_)(?<!of )(?<!of-)(?<!not_)(?<!not )(?<!not-)(?<!non_)(?<!non )(?<!non-)(?<!replaces_)(?<!replaces )(?<!replaces-)(?<!replace_)(?<!un)"
+            r"super[sc]ed(?:ed|ing)"
+            r"|(?:^|/)[\d._ -]*(?<!of_)(?<!of )(?<!of-)(?<!not_)(?<!not )(?<!not-)super[sc]ed(?:ed|ing)(?=/)"
+            r"|obsolete|withdrawn|cancell?ed|outdated|deprecated"
+            r"|archived(?![a-z])|(?:^|/)[\d._ -]*archives?(?:[ ._-]*\d+)?(?=/)"
+            r"|(?<![a-z])old(?=\W?(?:\.[a-z0-9]{1,5})?(?:/|$)|[ _-]+(?:versions?|revs?|revisions?|issues?|files?|cop(?:y|ies)"
+            r"|drafts?|drawings?|docs?|documents?)(?![a-z]))")
+OLD_PATH = re.compile(OLD_NAME, re.I)
+# engineering and document tools that a task container may have: the scan says which of them are there
+LIBRARIES = ("numpy scipy pandas sympy shapely networkx matplotlib PIL openpyxl xlrd docx pptx reportlab pymupdf pypdf pdfplumber"
+             " ezdxf ifcopenshell trimesh cadquery CoolProp")
+COMMANDS = "soffice pdftotext pdftoppm tesseract convert unzip git gcc node gmsh freecadcmd"
 # the index goes through a file: printed output is cut off for large workspaces
 INDEX_PATH = "/tmp/ple_work/intake.json"
 
-# Runs in the task container with its own python3: argv is the workspace, the
-# output folder and the terms as JSON. It needs only the standard library; PDF
-# text also needs PyMuPDF or pdftotext.
-SCRIPT = r'''
-import email, hashlib, html, json, math, os, re, subprocess, sys, zipfile
-from email import policy
+# Runs in the task container with its own python3 and what is in readers.py. argv: the workspace, the
+# folder for the text copies, the terms (JSON), the most characters of copies, the seconds after which no
+# further file is read, the instruction, and "plain" for a pass without tables and without a PDF library.
+SCRIPT = readers.source() + r'''
 # Keep library notices out of the JSON index redirected by command().
 INDEX_STDOUT, sys.stdout = sys.stdout, sys.stderr
 
-root, out, terms = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
-RICH = len(sys.argv) > 4 and sys.argv[4] == "1"
-SAFE = len(sys.argv) > 5 and sys.argv[5] == "1"  # whole-text identity, and a quota on the copies
-QUOTA = int(sys.argv[6]) if len(sys.argv) > 6 else 10**12
-written = 0
+root, out, terms, quota, stop, scope_instruction = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), time.time() + int(sys.argv[5]), sys.argv[6]
+if sys.argv[7] == "plain":
+    SLOW_AFTER, sys.modules["pymupdf"], sys.modules["fitz"] = 0, None, None
+named_hint = set(n.lower().lstrip("./") for n in (json.loads(sys.argv[8]) if len(sys.argv) > 8 else []))
+named_bases = {os.path.basename(n) for n in named_hint}
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv"}
-PLAIN = {".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml", ".xml", ".html", ".log", ".ics"}
-LIMIT = 400_000
-COPY_LIMIT = 5_000_000  # the text copy on disk; LIMIT only bounds what is ranked
-
-def unxml(data):
-    data = re.sub(r"</(w:p|a:p|row|w:tr)>", "\n", data)
-    data = re.sub(r"</(w:tc|c)>", " | ", data)
-    return html.unescape(re.sub(r"<[^>]+>", "", data))
-
-def notes(page):
-    """Returns the text of a page's comments and markups, which get_text skips."""
-    if not RICH:
-        return ""
-    try:
-        found = []
-        for a in page.annots() or []:
-            info = a.info or {}
-            text = " ".join((info.get("content") or "").split())
-            if text:
-                found.append(f"[annotation by {info.get('title') or 'unknown'}] {text}")
-        return ("\n" + "\n".join(found[:40])) if found else ""
-    except Exception:
-        return ""
-
-def pdf(path):
-    try:
-        try:
-            import pymupdf as fitz
-        except ImportError:
-            import fitz
-        with fitz.open(path) as doc:
-            return "\n".join(f"[page {i + 1}]\n{p.get_text()}{notes(p)}" for i, p in enumerate(doc))
-    except ImportError:
-        return subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True,
-                              text=True, timeout=60, check=True).stdout
-
-def sheet_names(z):
-    """Maps each worksheet part to the name the workbook gives it."""
-    try:
-        book = z.read("xl/workbook.xml").decode("utf-8", "replace")
-        rels = z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")
-        target = {}
-        for tag in re.findall(r"<Relationship\b[^>]*>", rels):
-            rid, to = re.search(r'Id="([^"]+)"', tag), re.search(r'Target="([^"]+)"', tag)
-            if rid and to:
-                target[rid.group(1)] = "xl/" + to.group(1).lstrip("/").removeprefix("xl/")
-        names = {}
-        for tag in re.findall(r"<sheet\b[^>]*>", book):
-            name, rid = re.search(r'name="([^"]*)"', tag), re.search(r'r:id="([^"]+)"', tag)
-            if name and rid and rid.group(1) in target:
-                names[target[rid.group(1)]] = html.unescape(name.group(1))
-        return names
-    except Exception:
-        return {}
-
-def office(path, ext):
-    with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        if ext == ".docx":
-            body = unxml(z.read("word/document.xml").decode("utf-8", "replace"))
-            if RICH:
-                for kind, pattern in (("header", r"word/header\d*\.xml"), ("footer", r"word/footer\d*\.xml"),
-                                      ("footnotes", r"word/footnotes\.xml"), ("endnotes", r"word/endnotes\.xml"),
-                                      ("comments", r"word/comments\.xml")):
-                    for n in sorted(n for n in names if re.fullmatch(pattern, n)):
-                        extra = unxml(z.read(n).decode("utf-8", "replace")).strip()
-                        if extra:
-                            body += f"\n[{kind}]\n{extra}"
-            return body
-        if ext == ".pptx":
-            slides = sorted(n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n))
-            return "\n".join(unxml(z.read(n).decode("utf-8", "replace")) for n in slides)
-        shared = []
-        if "xl/sharedStrings.xml" in names:
-            xml = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
-            shared = [unxml(s) for s in re.findall(r"<si>(.*?)</si>", xml, re.S)]
-        called = sheet_names(z) if RICH else {}
-        lines = []
-        for n in sorted(n for n in names if re.match(r"xl/worksheets/[^/]+\.xml$", n)):
-            try:
-                xml = z.read(n).decode("utf-8", "replace")
-                lines.append(f"[{called.get(n) or os.path.basename(n)[:-4]}]")
-                for row in re.findall(r"<row[^>]*>(.*?)</row>", xml, re.S):
-                    cells = []
-                    for attrs, body in re.findall(r"<c ([^>]*?)(?:/>|>(.*?)</c>)", row, re.S):
-                        value = re.search(r"<v>(.*?)</v>", body or "", re.S)
-                        try:
-                            if 't="s"' in attrs and value:
-                                cells.append(shared[int(value.group(1))].strip())
-                            elif value:
-                                cells.append(html.unescape(value.group(1)))
-                            elif body:
-                                cells.append(unxml(body).strip())
-                        except (IndexError, ValueError):
-                            cells.append("?")
-                    lines.append(" | ".join(cells))
-            except Exception:
-                lines.append("[this sheet could not be read]")
-        return "\n".join(lines)
-
-def ifc_summary(path):
-    """What an IFC file holds: entity counts, names and descriptions, no library needed."""
-    counts, names = {}, []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            m = re.match(r"#\d+\s*=\s*(IFC[A-Z0-9]+)\s*\((.*)", line)
-            if not m:
-                continue
-            counts[m.group(1)] = counts.get(m.group(1), 0) + 1
-            if len(names) < 60 and m.group(1) in ("IFCPROJECT", "IFCSITE", "IFCBUILDING", "IFCBUILDINGSTOREY", "IFCSPACE"):
-                names.append(m.group(1) + " " + " ".join(m.group(2).split())[:120])
-    top = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:25])
-    return "IFC model summary\nEntity counts: " + top + "\n" + "\n".join(names)
-
-def dxf_summary(path):
-    """What an ASCII DXF drawing holds: layers, entity counts and the text on it."""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        raw = f.read(40_000_000).splitlines()
-    pairs = [(raw[i].strip(), raw[i + 1].strip()) for i in range(0, len(raw) - 1, 2)]
-    layers, counts, texts, section, kind = [], {}, [], "", ""
-    for code, val in pairs:
-        if code == "0":
-            kind = val
-            if val == "ENDSEC":
-                section = ""
-            if section == "ENTITIES" and val not in ("SECTION", "ENDSEC"):
-                counts[val] = counts.get(val, 0) + 1
-        elif code == "2" and kind == "SECTION":
-            section = val
-        elif code == "2" and kind == "LAYER" and val not in layers:
-            layers.append(val)
-        elif code in ("1", "3") and section == "ENTITIES" and kind in ("TEXT", "MTEXT", "ATTRIB") and len(texts) < 200:
-            texts.append(val[:160])
-    top = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])[:20])
-    return ("DXF drawing summary\nLayers: " + ", ".join(layers[:60]) + "\nEntities: " + top
-            + "\nText on the drawing:\n" + "\n".join(texts))
-
-def text_of(path):
-    ext = os.path.splitext(path)[1].lower()
-    if ext == ".pdf":
-        return pdf(path)
-    if ext in (".docx", ".xlsx", ".xlsm", ".pptx"):
-        return office(path, ext)
-    if RICH and ext == ".ifc":
-        return ifc_summary(path)
-    if RICH and ext == ".dxf":
-        return dxf_summary(path)
-    if ext == ".eml":
-        with open(path, "rb") as f:
-            msg = email.message_from_binary_file(f, policy=policy.default)
-        body = msg.get_body(preferencelist=("plain", "html"))
-        head = "".join(f"{k}: {msg[k]}\n" for k in ("From", "To", "Date", "Subject") if msg[k])
-        return head + (body.get_content() if body else "")
-    if ext in PLAIN:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(COPY_LIMIT + 1 if RICH else LIMIT + 1)
-    return None
+LIMIT = 400_000  # the characters of a document that are ranked
+COPY_LIMIT = 5_000_000  # those of its text copy on disk
+MOST = 2000  # files
 
 def mentions(term, low):
     t = term.lower()
-    if RICH and (len(t) <= 3 or (len(t) <= 5 and re.search(r"\d", t))) and " " not in t:
+    if (len(t) <= 3 or (len(t) <= 5 and re.search(r"\d", t))) and " " not in t:
         # a short identifier is a word of its own: A1 is not in A1010
         return re.search(r"(?<![\w.])" + re.escape(t) + r"(?![\w])", low) is not None
     return t in low
 
-OLD_PATH = re.compile(r"supersed|archiv|obsolete|withdrawn|cancell?ed|outdated|deprecated|(?<![a-z])old(?![a-z])", re.I)
-docs, other, scanned, seen = [], [], [], {}
+def rev_rank(path):
+    """Higher tuple means a newer revision marker in the file name."""
+    name = os.path.basename(path)
+    m = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue|v)[\s._-]*(\d+)\b", name)
+    if m:
+        return (2, int(m[-1]))
+    m2 = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue)[\s._-]*([a-z])(?=$|[\s._-])", name)
+    if m2:
+        return (1, ord(m2[-1].upper()) - 64)
+    return (0, 0)
+
+def doc_date_of(rel, text):
+    """Extracts a clear ISO date (YYYY-MM-DD) from an email Date header, filename, or opening header."""
+    m = re.search(r"(?<!\d)(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)", rel)
+    if m:
+        try:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except ValueError:
+            pass
+    head = "\n".join((text or "").splitlines()[:20])
+    m = re.search(r"(?im)^(?:Date|Dated|Issued|Sent)\s*:\s*(.+)$", head)
+    if m:
+        raw_d = m.group(1).strip()
+        try:
+            import email.utils
+            dt = email.utils.parsedate_to_datetime(raw_d)
+            if dt:
+                return dt.date().isoformat()
+        except Exception:
+            pass
+        m2 = re.search(r"(?<!\d)(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?!\d)", raw_d)
+        if m2:
+            return f"{m2.group(1)}-{m2.group(2)}-{m2.group(3)}"
+        months = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+                  "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+        m3 = re.search(r"(?i)\b([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(20\d{2}|19\d{2})\b", raw_d)
+        if m3 and m3.group(1)[:3].lower() in months:
+            try:
+                return datetime.date(int(m3.group(3)), months[m3.group(1)[:3].lower()], int(m3.group(2))).isoformat()
+            except ValueError:
+                pass
+        m4 = re.search(r"(?i)\b(\d{1,2})\s+([A-Za-z]{3,9})\.?\s+(20\d{2}|19\d{2})\b", raw_d)
+        if m4 and m4.group(2)[:3].lower() in months:
+            try:
+                return datetime.date(int(m4.group(3)), months[m4.group(2)[:3].lower()], int(m4.group(1))).isoformat()
+            except ValueError:
+                pass
+        m5 = re.search(r"(?<!\d)(0?[1-9]|1[0-2])/(0?[1-9]|[12]\d|3[01])/(20\d{2}|19\d{2})(?!\d)", raw_d)
+        if m5:
+            try:
+                return datetime.date(int(m5.group(3)), int(m5.group(1)), int(m5.group(2))).isoformat()
+            except ValueError:
+                pass
+    return ""
+
+OLD_PATH, LIBRARIES, COMMANDS = re.compile(''' + repr(OLD_NAME) + ", re.I), " + repr(LIBRARIES) + ", " + repr(COMMANDS) + r'''
+found, omitted, omitted_dirs = [], 0, set()
 for folder, dirs, files in os.walk(root):
     dirs[:] = sorted(d for d in dirs if d not in SKIP)
     for name in sorted(files):
         path = os.path.join(folder, name)
-        rel = os.path.relpath(path, root)
-        if os.path.islink(path) or len(docs) + len(other) >= (2000 if RICH else 600):
+        if os.path.islink(path) or not os.path.isfile(path) or re.fullmatch(r"(?i)(?:sha\d+|md5|check)sums?(?:\.txt)?", name):
             continue
-        try:
-            text = text_of(path)
-        except Exception:
-            text = None
-        if RICH and path.lower().endswith(".pdf") and text is not None:
-            pages = len(re.findall(r"\[page \d+\]", text)) or text.count("\f") or 1
-            if len(re.sub(r"\[page \d+\]|\s", "", text)) < 40 * pages:
-                scanned.append(rel)
-        if text is None or not text.strip():
-            other.append(rel)
-            continue
-        cut = RICH and len(text) > COPY_LIMIT
-        full = text[:COPY_LIMIT] if RICH else text[:LIMIT]
-        if cut:
-            full += f"\n[TRUNCATED at {COPY_LIMIT} characters: the original is longer]\n"
-        whole = text
-        text = text[:LIMIT]
-        # two documents alike in their first LIMIT characters are not copies if they differ later
-        # Extraction can stop before the original ends. Identity must include
-        # the entire source, not only its extracted prefix.
-        source_hash = hashlib.sha256()
+        if len(found) < MOST:
+            found.append((os.path.getsize(path), path))
+        else:
+            omitted += 1
+            omitted_dirs.add(os.path.relpath(folder, root))
+docs, other, kinds, scanned, partly, seen, written = [], [], {}, [], {}, {}, 0
+disk = os.statvfs(out)
+quota = min(quota, disk.f_bavail * disk.f_frsize // 2)  # leave room for the work itself
+def primary_key(item):
+    size, path = item
+    rel = os.path.relpath(path, root)
+    low = rel.lower()
+    is_named = bool(named_hint) and (low in named_hint or os.path.basename(low) in named_bases
+                                     or any(low.endswith("/" + n) for n in named_hint if "/" in n))
+    return (size, not is_named, bool(OLD_PATH.search(rel)), -rev_rank(rel)[0], -rev_rank(rel)[1], rel)
+# the small files first: if time or room runs out, it is on the long standards;
+# among equal-size duplicates, prefer named, non-OLD_PATH, higher-revision copy
+for size, path in sorted(found, key=primary_key):
+    rel = os.path.relpath(path, root)
+    if time.time() > stop:
+        other.append(rel)
+        kinds[rel] = "not read: the scan ran out of time; read_file reads it"
+        continue
+    # Extraction can stop before the original ends. Identity must include
+    # the entire source, not only its extracted prefix.
+    source_hash = hashlib.sha256()
+    try:
         with open(path, "rb") as source:
             for block in iter(lambda: source.read(1024 * 1024), b""):
                 source_hash.update(block)
-        digest = source_hash.hexdigest() if SAFE else hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+        digest = source_hash.hexdigest()
         if digest in seen:
             seen[digest]["copies"].append(rel)
             continue
-        if SAFE and written + len(full) > QUOTA:
-            room = max(QUOTA - written, 0)
-            marker = "\n[TRUNCATED: extraction quota reached; inspect the original]\n"
-            full = full[:max(0, room - len(marker))] + marker[:room]
-            cut = True
-        written += len(full)
-        copy = os.path.join(out, rel + ".txt")
+        text = text_within(path, 60)
+    except Exception as exc:
+        text = None
+        kinds[rel] = f"not read ({str(exc)[:80] or type(exc).__name__}): open it with bash if it matters"
+    pages = len(re.findall(r"(?m)^\[page \d+\]$", text or ""))
+    if path.lower().endswith(".pdf") and pages:
+        if len(re.sub(r"\[page \d+\]|\s", "", text.replace(NO_TEXT, ""))) < 40 * pages:
+            scanned.append(rel)
+        elif NO_TEXT in text:
+            partly[rel] = [int(n) for n, body in re.findall(r"\[page (\d+)\]\n(.*?)(?=\n\[page \d+\]\n|\Z)", text, re.S) if NO_TEXT in body]
+    if text is None or not text.strip():
+        other.append(rel)
+        if kind_of(path):
+            kinds[rel] = kind_of(path)
+        continue
+    kinds.pop(rel, None)
+    cut = len(text) > COPY_LIMIT
+    full = text[:COPY_LIMIT]
+    if cut:
+        full += f"\n[TRUNCATED at {COPY_LIMIT} characters: the original is longer]\n"
+    whole = text
+    text = text[:LIMIT]
+    if written + len(full) > quota:
+        room = max(quota - written, 0)
+        marker = "\n[TRUNCATED: extraction quota reached; inspect the original]\n"
+        full = full[:max(0, room - len(marker))] + marker[:room]
+        cut = True
+    written += len(full)
+    copy = os.path.join(out, rel + ".txt")
+    try:
         os.makedirs(os.path.dirname(copy), exist_ok=True)
-        with open(copy, "w", encoding="utf-8") as f:
+        with open(copy, "w", encoding="utf-8", errors="replace") as f:
             f.write(full)
-        with open(copy + ".sha256", "w", encoding="ascii") as f:
-            f.write(source_hash.hexdigest())
-        with open(copy + ".text.sha256", "w", encoding="ascii") as f:
-            f.write(hashlib.sha256(full.encode("utf-8")).hexdigest())
-        lines = [" ".join(l.split()) for l in text.splitlines()]
-        lines = [l for l in lines if len(l) > 3 and not l.startswith("[")]
-        # Rank over the extracted content, including requirements after the
-        # preview boundary; keep only matching passages in the small index.
-        low = whole.lower()
-        if len(whole) > LIMIT:
-            extra = [" ".join(line.split())[:1000] for line in whole[LIMIT:].splitlines()
-                     if any(mentions(t, line.lower()) for t in terms)][:200]
-            lines += extra
-        docs.append({"path": rel, "copies": [], "chars": len(text), "cut": bool(cut), "title": (lines or [""])[0][:90],
-                     "source_sha256": source_hash.hexdigest(),
-                     "text_sha256": hashlib.sha256(full.encode("utf-8")).hexdigest(),
-                     "hits": [t for t in terms if mentions(t, low)],
-                     "lines": lines})
-        seen[digest] = docs[-1]
+    except OSError as exc:  # no room, or a name too long for the disk: it is listed all the same
+        other.append(rel)
+        kinds[rel] = f"no text copy ({exc.strerror or type(exc).__name__}); read_file reads it"
+        continue
+    with open(copy, "rb") as f:
+        text_digest = hashlib.sha256(f.read()).hexdigest()
+    lines = [re.sub(r" \(at -?\d[^()]*\)$", "", " ".join(l.split())) for l in text.splitlines()]
+    lines = [l for l in lines if len(l) > 3 and (
+        not l.startswith("[")
+        or l.startswith(("[annotation", "[comments", "[hidden", "[boxes on the form", "[form fields", "[speaker's notes", "[text deleted"))
+    )]
+    # Rank over the extracted content, including requirements after the
+    # preview boundary; keep only matching passages in the small index.
+    low = whole.lower()
+    if len(whole) > LIMIT:
+        extra = [" ".join(line.split())[:1000] for line in whole[LIMIT:].splitlines()
+                 if any(mentions(t, line.lower()) for t in terms)][:200]
+        lines += extra
+    docs.append({"path": rel, "copies": [], "chars": len(text), "cut": bool(cut), "title": "", "pages": pages,
+                 "doc_date": doc_date_of(rel, text),
+                 "source_sha256": digest, "text_sha256": text_digest,
+                 "hits": [t for t in terms if mentions(t, low)],
+                 "lines": lines})
+    seen[digest] = docs[-1]
 
+for held in (docs, other, scanned):
+    held.sort(key=lambda d: (d["path"] if isinstance(d, dict) else d).split("/"))
 count = {t: sum(t in d["hits"] for d in docs) for t in terms}
+# a document's title: its first line with words that does not stand at the head of others too, as a letterhead does
+heads = {}
 for d in docs:
+    for l in dict.fromkeys(d["lines"][:12]):
+        if not l.startswith("["):
+            heads[l] = heads.get(l, 0) + 1
+for d in docs:
+    title_lines = [l for l in d["lines"][:12] if not l.startswith("[")]
+    # the title block of a drawing names its sheet
+    said = [m[1] or b for a, b in zip(title_lines, title_lines[1:]) if (m := re.fullmatch(r"(?i)(?:sheet |drawing |dwg\.? )?title:?(?: \| (.+))?", a))][:1]
+    said += [l for l in title_lines if len(re.findall(r"[A-Za-z]", l)) > 3
+             and not re.search(r"(?i)\bpage \d+|^\W*(?:\d{1,2} )?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\W+(?:\d{1,2}\W+)?\d{4}\W*$", l)]
+    d["title"] = next((l for l in said if heads.get(l, 0) < 3), (said or [""])[0])[:90]
     weight = {t: math.log(1 + len(docs) / count[t]) for t in d["hits"]}
     d["score"] = round(sum(weight.values()), 2)
-    if RICH and OLD_PATH.search(d["path"]):
+    if OLD_PATH.search(d["path"]):
         d["score"] = round(d["score"] / 3, 2)  # an archived or superseded file ranks below the governing ones
     best = max(d["lines"], default="", key=lambda l: sum(
-        w for t, w in weight.items() if t.lower() in l.lower()))
+        w for t, w in weight.items() if mentions(t, l.lower())))
     d["snippet"] = best[:160] if weight else ""
     # the best-matching lines, each with the two that follow, in document order
-    value = [sum(w for t, w in weight.items() if t.lower() in l.lower()) for l in d["lines"]]
+    value = [sum(w for t, w in weight.items() if mentions(t, l.lower())) for l in d["lines"]]
     # a line that begins with an identifier the task names defines that item
     ids = [t.lower() for t in weight if re.search(r"\d", t)]
     for i, l in enumerate(d["lines"]):
@@ -291,7 +255,12 @@ for d in docs:
                 size += len(d["lines"][j][:300])
     d["passage"] = "\n".join("  " + d["lines"][j][:300] for j in sorted(keep))
     del d["lines"]
-print(json.dumps({"docs": docs, "other": other[:100], "scanned": scanned[:50]}), file=INDEX_STDOUT)
+# what the container has to work with: Python's own libraries and the commands, "-" before what is not there
+import importlib.util
+tools = {"python " + ".".join(map(str, sys.version_info[:2])): [n if importlib.util.find_spec(n) else "-" + n for n in LIBRARIES.split()],
+         "commands": [n if shutil.which(n) else "-" + n for n in COMMANDS.split()]}
+print(json.dumps({"docs": docs, "other": other, "tools": tools, "kinds": kinds, "scanned": scanned, "partly": partly,
+                  "omitted": omitted, "omitted_dirs": sorted(omitted_dirs)[:20], "scope_instruction": scope_instruction}), file=INDEX_STDOUT)
 '''
 
 _STOP = set(
@@ -300,39 +269,138 @@ _STOP = set(
     " one or our out output please should so tell than that the their them then there"
     " these they this to up us was we what when whether which who will with would you your"
     " answer back check current also make made work worked against dated happen create"
-    " created review reviewed final message workspace directory part save put".split()
+    " created review reviewed final message workspace directory part save put"
+    " word date page pages phase phases batch blind filesystem package summary version"
+    " draft write written working complete deliverable deliverables submission"
+    " instruction brief information relevant spread across within use using state"
+    " give note notes show explain include confirm identify decide provide"
+    " designer engineers company".split()
 )
 
 
-def terms_of(instruction: str, limit: int = 24) -> list[str]:
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _parse_date(text: str) -> str:
+  """Parses a calendar date string (YYYY-MM-DD, MM/DD/YYYY, Month D, YYYY, D Month YYYY) into ISO YYYY-MM-DD."""
+  t = text.strip().rstrip(".,;:)")
+  if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", t):
+    try:
+      return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+      return ""
+  if m := re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{2,4})", t):
+    y = int(m.group(3))
+    if y < 100:
+      y += 2000 if y < 70 else 1900
+    try:
+      return datetime.date(y, int(m.group(1)), int(m.group(2))).isoformat()
+    except ValueError:
+      return ""
+  if m := re.fullmatch(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})", t):
+    mon = _MONTHS.get(m.group(1)[:3].lower())
+    if mon:
+      try:
+        return datetime.date(int(m.group(3)), mon, int(m.group(2))).isoformat()
+      except ValueError:
+        return ""
+  if m := re.fullmatch(r"(\d{1,2})\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})", t):
+    mon = _MONTHS.get(m.group(2)[:3].lower())
+    if mon:
+      try:
+        return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
+      except ValueError:
+        return ""
+  return ""
+
+
+_CUTOFF_DATE_PAT = (
+    r"\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}"
+    r"|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+\d{1,2},?\s+\d{4}"
+    r"|\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+\d{4}"
+)
+_CUTOFF_RE = re.compile(
+    r"\b(?:records\s+as\s+they\s+stand\s+(?:at|on|as\s+of)|as\s+they\s+stand\s+(?:at|on)|"
+    r"as\s+of|through|cut[- ]?off(?:\s+date)?(?:\s+(?:is|of|:))?)\s+(?:the\s+)?(" + _CUTOFF_DATE_PAT + r")\b",
+    re.I,
+)
+
+
+def cutoff_date(instruction: str) -> str:
+  """Returns ISO YYYY-MM-DD when the instruction states an explicit as-of / through cutoff date."""
+  m = _CUTOFF_RE.search(instruction or "")
+  return _parse_date(m.group(1)) if m else ""
+
+
+def _rev_rank(path: str) -> tuple[int, int]:
+  name = posixpath.basename(path)
+  m = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue|v)[\s._-]*(\d+)\b", name)
+  if m:
+    return (2, int(m[-1]))
+  m2 = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue)[\s._-]*([a-z])(?=$|[\s._-])", name)
+  if m2:
+    return (1, ord(m2[-1].upper()) - 64)
+  return (0, 0)
+
+
+def terms_of(instruction: str, limit: int = 24, cutoff: str = "") -> list[str]:
   """Returns the identifiers, dates, names and word pairs the task mentions."""
   body = re.split(r"^#+\s*Where to put your answer", instruction, flags=re.M)[0]
-  if TERMS_NO_HEADINGS:
-    # a markdown heading names a section, not a term the documents would use
-    body = re.sub(r"^#+[^\n]*$", "", body, flags=re.M)
-  found = re.findall(r"\b[A-Z]{1,6}-?\d[\w.-]*\b", body)
-  found += re.findall(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b", body)
-  found += re.findall(r"(?<![.?!]\s)(?<!^)\b[A-Z][a-z]{3,}\b", body, re.M)
+  # a markdown heading names a section, not a term the documents would use
+  body = re.sub(r"^#+[^\n]*$", "", body, flags=re.M)
+  cutoff = cutoff or cutoff_date(instruction)
+  codes = re.findall(r"\b[A-Z]{1,6}-?\d[\w.-]*\b", body)
+  dates = re.findall(r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b", body)
+  dates += re.findall(r"\b(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:19|20)?\d{2}\b", body)
+  if cutoff:
+    dates = [d for d in dates if not (_parse_date(d) and _parse_date(d) > cutoff)]
+  propers = re.findall(r"(?<![.?!]\s)(?<!^)\b[A-Z][a-z]{3,}\b", body, re.M)
+  found = codes + dates + propers
   words = re.findall(r"[a-z][a-z-]+", body.lower())
   pairs = [
       f"{a} {b}" for a, b in zip(words, words[1:])
       if a not in _STOP and b not in _STOP
   ]
   singles = [w for w in words if len(w) > 5 and w not in _STOP]
+
+  def unique(items):
+    res = []
+    for item in items:
+      item = item.rstrip(".-")
+      if item and item.lower() not in _STOP:
+        res.append(item)
+    return res
+
   out, seen = [], set()
-  for term in found + pairs + singles:
-    term = term.rstrip(".-")
-    if term and term.lower() not in seen and term.lower() not in _STOP:
-      seen.add(term.lower())
-      out.append(term)
+  def take(items, cap):
+    added = 0
+    for term in unique(items):
+      if len(out) >= limit or added >= cap:
+        break
+      if term.lower() not in seen:
+        seen.add(term.lower())
+        out.append(term)
+        added += 1
+
+  # Reserve quota so alphanumeric codes cannot crowd out domain pairs/singles.
+  take(found, max(limit // 2, limit - 10))
+  take(pairs, max(limit // 3, 4))
+  take(singles, limit)
+  take(found + pairs, limit)
   return out[:limit]
 
 
-def command(workdir: str, instruction: str, rich: bool = True) -> str:
+def command(workdir: str, instruction: str, plain: bool = False, cutoff: str = "", named: Any = ()) -> str:
   """Returns the shell command that runs the scan in the task container."""
   args = " ".join(
       shlex.quote(a)
-      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction)), "1" if rich else "0", "1" if DEDUP_SAFE else "0", str(COPY_QUOTA))
+      for a in (workdir, TEXT_DIR, json.dumps(terms_of(instruction, cutoff=cutoff)), str(COPY_QUOTA),
+                str(SCAN_SECONDS), instruction, "plain" if plain else "full", json.dumps(list(named)))
   )
   return (
       f"mkdir -p {TEXT_DIR} && python3 - {args} > {INDEX_PATH}"
@@ -340,38 +408,106 @@ def command(workdir: str, instruction: str, rich: bool = True) -> str:
   )
 
 
-# a command that shows what a file holds, and one that only lists or measures files
-READ_COMMAND = re.compile(
-    r"\b(cat|head|tail|sed|awk|grep|rg|less|more|nl|cut|strings|xxd|od|pdftotext|pandoc|unzip|python3?|csvlook|jq)\b"
+# What a text copy holds that a plain extraction loses, for the kinds of file that are there.
+HOLDS = (
+    (r"\.pdf$", "PDF: a table row by row, with | between its columns; a page that is a picture or has a scrambled equation says so"),
+    (r"\.xls[xm]?$", "workbook: the values as its sheets show them, then the formulas, what is hidden, the comments"),
+    (r"\.docx?$", "Word: tables by rows, clause numbers, comments, what tracked changes took out"),
+    (r"\.dxf$", "CAD drawing: units, then the texts, symbols and shapes of each layer with their coordinates"),
+    (r"\.ifc$", "building model: storey, position, section and material of each element, then the property sets"),
+    (r"\.(?:eml|msg|zip)$", "mail or archive: what is attached or packed in it is read too"),
 )
-LIST_ONLY = re.compile(r"^\W*(ls|find|tree|stat|du|file|wc|md5sum|sha\d*sum)\b")
 
-
-TERMS_NO_HEADINGS = os.environ.get("TERMS_NO_HEADINGS", "1") != "0"
-READ_CLIPPED = os.environ.get("READ_CLIPPED", "1") != "0"
-DEDUP_SAFE = os.environ.get("DEDUP_SAFE", "1") != "0"
-COPY_QUOTA = int(os.environ.get("COPY_QUOTA", "400000000"))  # characters of text copies, all documents
-RECEIPTS = os.environ.get("READ_RECEIPTS", "1") != "0"
-IMAGE_EXT = re.compile(r"\.(?:png|jpe?g|gif|bmp|tiff?|webp)$", re.I)
+# a command that shows what a file holds, and one that only lists or measures files
+COPY_QUOTA = 400_000_000  # characters of text copies, all documents
+IMAGE_EXT = re.compile(r"\.(?:png|jpe?g|gif|bmp|tiff?|webp|svg)$", re.I)
 IMAGE_ASKS = re.compile(
     r"\b(?:drawings?|figures?|photos?|photographs?|pictures?|images?|sheets?|plans?|diagrams?|schematics?|screenshots?|"
     r"elevations?|sections?|renders?|charts?|plots?|scans?|dimensioned)\b", re.I)
+_GENERIC_SCOPE = frozenset(
+    "site bridge north south east west central upper lower phase hospital building project tower plant road line"
+    " main unit area zone block hall wing park mill dam port base yard design civil structural power water"
+    " data test eval spec plan calc core new old general report memo letter contract scope admin".split()
+)
 CUT_NOTE = " [text extraction is incomplete; inspect the remaining original source]"
+
+
+def project_branch(path: str) -> tuple[str, str] | None:
+  """The project sibling group and folder, only beneath a Projects segment."""
+  parts = posixpath.normpath(path).split("/")
+  for i, part in enumerate(parts[:-2]):
+    if part.casefold() == "projects":
+      return "/".join(parts[:i + 1]), parts[i + 1]
+  return None
+
+
+def project_scopes(paths: list[str], instruction: str) -> tuple[dict[str, set[str]], list[str]]:
+  """Uses explicit folder/ID or unique whole folder words as ranking hints.
+
+  An ambiguous word never chooses a project. Files outside these sibling
+  groups, including shared firm procedures, are unaffected.
+  """
+  groups: dict[str, set[str]] = {}
+  for path in paths:
+    branch = project_branch(path)
+    if branch:
+      groups.setdefault(branch[0], set()).add(branch[1])
+  text = instruction.casefold()
+  mentioned = lambda token: bool(re.search(r"(?<![\w-])" + re.escape(token.casefold()) + r"(?![\w-])", text))
+  scopes, hints = {}, []
+  for parent, siblings in groups.items():
+    if len(siblings) < 2:
+      continue
+    words: dict[str, set[str]] = {}
+    for folder in siblings:
+      for word in re.split(r"[^A-Za-z0-9]+", folder):
+        if word.isalpha() and len(word) >= 4 and word.casefold() not in _STOP and word.casefold() not in _GENERIC_SCOPE:
+          words.setdefault(word.casefold(), set()).add(folder)
+    selected = set()
+    for folder in sorted(siblings):
+      ids = [part for part in re.split(r"[_\s]+", folder)
+             if len(part) >= 4 and re.search(r"\d", part) and not re.fullmatch(r"(?:19|20)\d{2}", part)]
+      matches = ([folder] if mentioned(folder) else []) + [part for part in ids if mentioned(part)]
+      matches += [word for word, owners in words.items() if owners == {folder} and mentioned(word)]
+      if matches:
+        selected.add(folder)
+        hints.append(f"{parent}/{folder} (instruction mentions {matches[0]!r})")
+    if selected:
+      scopes[parent] = selected
+  return scopes, hints
 
 
 class Intake:
   """What the scan found, and which of those documents the model has opened."""
 
-  def add_images(self, instruction: str, limit: int = 6) -> None:
+  def named_path(self, path: str) -> bool:
+    low = path.lower()
+    return bool(self._named_paths) and (low in self._named_paths or posixpath.basename(low) in self._named_bases
+                                      or any(low.endswith("/" + n) for n in self._named_paths if "/" in n))
+
+  def project_allowed(self, path: str) -> bool:
+    branch = project_branch(path)
+    return not branch or branch[0] not in self.project_scopes or branch[1] in self.project_scopes[branch[0]]
+
+  def add_images(self, instruction: str, limit: int = 12) -> None:
     """Makes the image files a task asks about count as documents to open.
 
     A task that speaks of a drawing, a figure, a photo or a sheet is about the
     pictures in the workspace, which have no text for the scan to rank. Each one is
     added to the key documents, so the model is sent back until it has looked.
+    Boilerplate/asset images (`tools/`, `.venv/`, `logo`, `banner`, `icon`, `favicon`, `captures/`)
+    are excluded unless explicitly named in the task instruction.
     """
     if not IMAGE_ASKS.search(instruction):
       return
-    images = [p for p in self.other if IMAGE_EXT.search(p) and not p.startswith(("output/", "submission/"))][:limit]
+    non_evidence_img = re.compile(
+        r"(?:^|/)(?:tools|mcp_servers|captures|node_modules|\.venv|venv)/"
+        r"|(?:^|[/._-])(?:logo|banner|icon|favicon|avatar|badge|screenshot)[._/-]",
+        re.I,
+    )
+    images = [p for p in self.other if IMAGE_EXT.search(p) and not p.startswith(("output/", "submission/"))
+              and (self.named_path(p) or (self.project_allowed(p) and not non_evidence_img.search(p)))]
+    images = sorted(images, key=lambda p: not self.named_path(p))[:limit]  # the ones the task names come first
     for p in images:
       self.docs.append({
           "path": p, "copies": [], "chars": 0, "cut": False, "score": 50.0, "hits": ["image"],
@@ -381,7 +517,8 @@ class Intake:
     self.other = [p for p in self.other if p not in images]
 
   def __init__(self, output: str, key_docs: int = 8, rank_chars: int = 0,
-               reference: tuple[int, Any] | None = None, named: Any = ()):
+               reference: tuple[int, Any] | None = None, named: Any = (),
+               plain: bool = False, cutoff: str = ""):
     """Reads the scan's index.
 
     Args:
@@ -396,39 +533,95 @@ class Intake:
         a few reference ones to search; None treats every document alike.
       named: File names or paths the task's text names: those documents come
         first among the key documents, whatever their score.
+      plain: True when the workspace scan fell back to plain mode.
+      cutoff: Optional explicit as-of cutoff date (ISO YYYY-MM-DD).
     """
     data = json.loads(output.strip().splitlines()[-1])
     self.docs = data["docs"]
     self.other = data["other"]
     self.scanned = data.get("scanned", [])
+    self.partly = data.get("partly") or {}  # the pages of a document that are pictures
+    self.kinds = data.get("kinds") or {}  # what a file without text is
+    self.omitted = int(data.get("omitted") or 0)
+    self.omitted_dirs = data.get("omitted_dirs") or []
+    self.tools = data.get("tools") or {}  # what the container has to work with, "-" before what it has not
+    self.plain = bool(plain or data.get("plain"))
+    self.cutoff_date = cutoff or cutoff_date(data.get("scope_instruction", ""))
+    self.project_scopes, self.project_hints = project_scopes(
+        [p for d in self.docs for p in [d["path"]] + d.get("copies", [])] + self.other,
+        data.get("scope_instruction", ""))
     wanted = {str(n).lower().lstrip("./") for n in named if n}
     bases = {posixpath.basename(n) for n in wanted}
+    self._named_paths, self._named_bases = wanted, bases
     for d in self.docs:
-      low = d["path"].lower()
-      d["named"] = bool(wanted) and (low in wanted or posixpath.basename(low) in bases
-                                     or any(low.endswith("/" + n) for n in wanted if "/" in n))
+      all_paths = [d["path"]] + list(d.get("copies") or [])
+      if len(all_paths) > 1:
+        best = min(all_paths, key=lambda p: (not self.named_path(p), bool(OLD_PATH.search(p)), -_rev_rank(p)[0], -_rev_rank(p)[1], p))
+        if best != d["path"]:
+          old_primary = d["path"]
+          d["path"] = best
+          d["copies"] = [old_primary if p == best else p for p in d["copies"]]
+      d["named"] = any(self.named_path(p) for p in [d["path"]] + list(d.get("copies") or []))
       chars = max(int(d.get("chars") or 0), 1)
       d["rank"] = d["score"] * (min(1.0, math.sqrt(rank_chars / chars)) if rank_chars else 1.0)
       d["reference"] = bool(reference) and (chars > reference[0] or bool(reference[1].search(d["path"])))
     ranked = sorted(self.docs, key=lambda d: (not d["named"], -d["rank"]))
-    relevant = lambda d: d["score"] > 0 or d["named"]
+    def relevant(d):
+      if d["named"]:
+        return True
+      if d["reference"]:
+        return d["score"] > 0
+      allowed = any(self.project_allowed(p) for p in [d["path"]] + d.get("copies", []))
+      return d["score"] > 0 and allowed
     if reference:
       project = [d for d in ranked if relevant(d) and not d["reference"]][:key_docs]
       references = [d for d in ranked if relevant(d) and d["reference"]][:max(2, key_docs // 3)]
       self.key = project + references
     else:
       self.key = [d for d in ranked if relevant(d)][:key_docs]
+    # the documents shown whole before the first call (the note names them, not quotes them)
     self.opened: set[str] = set()
-    self.covered: dict[str, list[tuple[int, int]]] = {}  # merged line intervals, bounded by reads
-    self.inspected: set[str] = set()  # excerpts/searches, not whole-source coverage
     self.root = ""  # the workspace, set by the agent
 
-  def note(self, limit: int = 18000) -> str:
+  def _doc_tags(self, d: dict[str, Any]) -> str:
+    tags = []
+    if OLD_PATH.search(d["path"]):
+      tags.append(" [Rev/draft?]")
+    if self.cutoff_date and d.get("doc_date") and d["doc_date"] > self.cutoff_date:
+      tags.append(f" [POST-CUTOFF: {d['doc_date']}]")
+    if d.get("cut"):
+      tags.append(CUT_NOTE)
+    copies = d.get("copies") or []
+    if copies:
+      shown = ", ".join(copies[:3]) + (f", +{len(copies) - 3} more" if len(copies) > 3 else "")
+      tags.append(f" [same bytes at: {shown}]")
+    return "".join(tags)
+
+  def note(self, limit: int = 18_000) -> str:
     """Returns the message that tells the model what is in the workspace."""
+    pages = lambda d: f" ({d['pages']} pages)" if (d.get("pages") or 0) > 1 else ""
+    plain_banner = (
+        "\n\nWARNING: the workspace scan fell back to plain mode after a reader failure."
+        " Rich PDF extraction (PyMuPDF, tables, exponents, forms), LibreOffice conversions,"
+        " and deep/slow extraction were disabled; inspect original PDFs, Office files, and archives directly."
+        if getattr(self, "plain", False) else ""
+    )
+    held = [] if getattr(self, "plain", False) else [
+        says for kind, says in HOLDS if any(re.search(kind, d["path"], re.I) for d in self.docs)
+    ]
+    scan_alerts = [
+        f"- {p} (a scan: little or no text, so the figures are in the images;"
+        " look at the pages with view_image)"
+        for p in self.scanned
+    ] + [
+        f"- {p}: page {', '.join(map(str, pg[:20]))}{' and more' if len(pg) > 20 else ''} hold{'s' * (len(pg) == 1)}"
+        " a picture with little or no text; look at it with view_image"
+        for p, pg in self.partly.items()
+    ]
     # a key document already shown whole (the preflight's task.md) is named, not quoted again
     hits = "\n".join(
         ("- [reference: search it] " if d.get("reference") else "- ")
-        + f"{d['path']} (mentions {', '.join(d['hits'][:6])}){CUT_NOTE * bool(d.get('cut'))}. Matching lines:\n"
+        + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}. Matching lines:\n"
         f"{d['passage']}"
         for d in self.key if d["path"] not in self.opened
     )
@@ -439,20 +632,28 @@ class Intake:
     rest = [f"- {p} (shown in full above)" for p in shown] + [
         f"- ({copies} further files are identical copies of these)"
     ] * bool(copies) + [
-        f"- {d['path']}: {d['title']}{CUT_NOTE * bool(d.get('cut'))}" for d in self.docs if d["path"] not in seen
+        f"- {d['path']}{pages(d)}: {d['title']}{self._doc_tags(d)}" for d in self.docs if d["path"] not in seen
     ] + [
-        f"- {p} (no text: look at it if it matters)"
+        f"- {p} ({self.kinds.get(p) or 'no text: look at it if it matters'})"
         for p in self.other
         if p not in self.scanned
-    ] + [
-        f"- {p} (a scan: little or no text, so the figures are in the images;"
-        " look at the pages with view_image)"
-        for p in self.scanned
     ]
+    omitted_msg = ""
+    if getattr(self, "omitted", 0):
+      dirs = getattr(self, "omitted_dirs", [])
+      omitted_msg = (f" ({self.omitted} further workspace files omitted after scan cap"
+                     + (f"; affected folders include: {', '.join(dirs[:8])}" if dirs else "") + ")")
     note = (
-        f"A scan of the workspace read {len(self.docs)} documents. A text copy of"
+        f"A scan of the workspace read {len(self.docs)} documents"
+        + omitted_msg
+        + f". A text copy of"
         f" each is at {TEXT_DIR}/<path>.txt; search them all with grep -rni before"
-        " concluding that something is absent.\n\nDocuments that mention the"
+        " concluding that something is absent."
+        + (f"\nAs-of cutoff date detected: {self.cutoff_date}; documents dated after it are marked [POST-CUTOFF]." if self.cutoff_date else "")
+        + plain_banner
+        + ("\nWhat a copy holds, by kind of file:\n" + "\n".join(f"- {says}." for says in held) if held else "")
+        + ("\n\nScanned / image-only pages to inspect with view_image:\n" + "\n".join(scan_alerts) if scan_alerts else "")
+        + "\n\nDocuments that mention the"
         + (" task's terms most. Read each project document that bears on the question,"
            " in full, before you decide anything; search the reference documents (standards,"
            " codes, long regulations) for the clauses you need rather than reading them"
@@ -461,120 +662,16 @@ class Intake:
            " task's terms most. Read each one that bears on the question, in full,"
            " before you decide anything; the same label can mean different things in"
            " different documents")
-        + f":\n{hits or '- (none)'}\n\nOther files:\n"
+        + f":\n{hits or '- (none)'}"
+        + ("\n\nProject-folder ranking hint: " + "; ".join(self.project_hints[:6])
+           + ". Other sibling project files remain indexed and searchable, but are not compulsory key reads"
+           " unless named by the task. This hint does not establish that they are irrelevant."
+           if self.project_hints else "")
+        + "".join(f"\n\nThis container's {kind}: " + (" ".join(n for n in names if n[0] != "-") or "none of the usual ones")
+                  + ("; not there: " + " ".join(n[1:] for n in names if n[0] == "-") if any(n[0] == "-" for n in names) else "") + "."
+                  for kind, names in self.tools.items()).replace("\n\nThis container's commands", "\nIts commands")
+        + "\n\nOther files:\n"
         + "\n".join(rest)
     )
     return note if len(note) <= limit else note[:limit] + "\n[list truncated]"
 
-  def saw(self, arguments: str, name: str = "", result: str = "", strict: bool = False) -> None:
-    """Marks the documents a tool call names.
-
-    Args:
-      arguments: The call's arguments as the model sent them.
-      name: The tool's name.
-      result: What the tool returned.
-      strict: Count a document only if the call read it and succeeded: a failed
-        call, a listing or a write does not.
-    """
-    if strict:
-      if name in ("read_file", "view_image"):
-        ok = not result.startswith("error")
-      elif name == "bash":
-        ok = result.startswith("exit code 0") and bool(READ_COMMAND.search(arguments)) and not LIST_ONLY.search(arguments)
-      else:
-        ok = False
-      if not ok:
-        return
-    if not RECEIPTS:
-      for doc in self.docs:
-        if posixpath.basename(doc["path"]) in arguments:
-          self.opened.add(doc["path"])
-      return
-    if strict and name == "read_file" and re.search(r"is a binary file|is an image \(", result[:200]):
-      return  # a notice that the file is binary shows nothing of it
-    span = re.match(r"\[lines (\d+)-(\d+) of (\d+)\]", result) if name == "read_file" else None
-    clipped = re.search(r"\[clipped: (\d+) of (\d+) characters shown", result) if READ_CLIPPED else None
-    shown = int(clipped.group(1)) / max(int(clipped.group(2)), 1) if clipped else 1.0
-    for doc in self.matches(arguments):
-      self.inspected.add(doc["path"])
-      if strict and name == "bash":
-        try:
-          command = json.loads(arguments).get("command", "")
-        except (ValueError, TypeError, AttributeError):
-          command = ""
-        # A match, script or preview can be useful evidence, but it does not
-        # establish source coverage. Count only simple whole-text reads here;
-        # read_file's ranged receipts track partial coverage precisely.
-        if (not re.match(r"^\s*(?:cat|pdftotext|pandoc)\s", command)
-            or re.search(r"[|;&<>]|\$\(|`", command)
-            or clipped or "[incomplete output" in result):
-          continue
-      if span:
-        # a slice counts once the slices read cover half the file; a slice the
-        # output guard clipped counts only for the share of it that was shown
-        first, last, total = (int(g) for g in span.groups())
-        # A range header describes requested lines, not necessarily exposed
-        # lines. Head/tail clipping gives no trustworthy contiguous coverage.
-        if clipped or "[incomplete output" in result:
-          continue
-        body = result[span.end():].lstrip("\n")
-        actual = min(last - first + 1, len(body.splitlines()))
-        if not actual:
-          continue
-        intervals = self.covered.setdefault(doc["path"], [])
-        intervals.append((first, first + actual - 1))
-        merged = []
-        for lo, hi in sorted(intervals):
-          if merged and lo <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
-          else:
-            merged.append((lo, hi))
-        self.covered[doc["path"]] = merged
-        if total > 80 and sum(hi - lo + 1 for lo, hi in merged) * 2 < total:
-          continue
-      elif shown < 0.5:
-        continue  # most of what the call read was clipped away
-      self.opened.add(doc["path"])
-
-  def matches(self, arguments: str) -> list[dict]:
-    """Returns the documents whose own path a call names, not just a same name."""
-    by_path = {path: d for d in self.docs for path in [d["path"]] + d.get("copies", [])}
-    by_name: dict[str, list[dict]] = {}
-    for path, d in by_path.items():
-      group = by_name.setdefault(posixpath.basename(path), [])
-      if d not in group:
-        group.append(d)
-    found = {}
-    tokens = []
-    try:
-      args = json.loads(arguments)
-      if isinstance(args, dict):
-        tokens += [v for k, v in args.items() if k in {"path", "file_path", "filename"} and isinstance(v, str)]
-        if isinstance(args.get("command"), str):
-          tokens += shlex.split(args["command"])
-    except (ValueError, TypeError):
-      pass
-    tokens += re.findall(r"[\w./~@+-]+\.[A-Za-z0-9]{1,5}(?![\w])", arguments)
-    for token in tokens:
-      rel = None
-      if self.root and token.startswith(self.root + "/"):
-        rel = token[len(self.root) + 1:]
-      elif token.startswith(TEXT_DIR + "/"):
-        rel = token[len(TEXT_DIR) + 1:]
-        rel = rel[:-4] if rel.endswith(".txt") and rel[:-4] in by_path else rel
-      elif not token.startswith("/"):
-        rel = posixpath.normpath(token.removeprefix("./"))
-      if rel in by_path:
-        found[rel] = by_path[rel]
-      elif "/" not in token.strip("/") and len(by_name.get(posixpath.basename(token), [])) == 1:
-        # a bare name that only one document has
-        doc = by_name[posixpath.basename(token)][0]
-        found[doc["path"]] = doc
-    return list(found.values())
-
-  def text_path(self, doc: dict) -> str:
-    return f"{TEXT_DIR}/{doc['path']}.txt"
-
-  def unread(self) -> list[dict]:
-    """The key documents not yet read; reference documents are searched, not read, so they are left out."""
-    return [d for d in self.key if d["path"] not in self.opened and not d.get("reference")]

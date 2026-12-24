@@ -42,6 +42,7 @@ class MCPSession(Session):
 def catalog(n, wide=False):
   return [{"name": f"tool_{i}", "description": f"does thing {i}", "inputSchema": {"type": "object", "properties": {"x": {"type": "string", "description": "d" * (700 if wide else 5)}}}} for i in range(n)]
 
+import core.tools; core.tools.MCP_START_WAITS = (0.01, 0.01)  # a server that fails is tried again at once
 def connect(world, **kw):
   s = MCPSession(world, **kw); a = serve.Agent(s); text = asyncio.run(a.connect_mcp()); return a, s, text
 
@@ -74,7 +75,7 @@ check("mcp: no servers means no tool section", asyncio.run(serve.Agent(Session()
 # discovery over the real catalog
 w = MCPWorld([{"name": "set_cell", "title": "Write a cell", "description": "write a value", "inputSchema": {"type": "object", "properties": {"sheet": {"type": "string", "enum": ["Q1", "Q2"]}}}}] + catalog(60, wide=True))
 a, s, text = connect(w)
-r = a.find_mcp2("Q2")
+r = a.find_mcp("Q2")
 check("mcp: find reaches a tool by a parameter enum over a real connection", "office__set_cell" in r.split("\n\n")[0], r[:120])
 # a call goes through, with its arguments
 out = asyncio.run(a.run_tool("mcp_call", {"tool": "office__tool_3", "arguments": {"x": "1"}}))
@@ -97,28 +98,6 @@ a, s, text = connect(w)
 asyncio.run(a.run_tool("office__get_mail", {})); asyncio.run(a.run_tool("office__get_mail", {}))
 check("mcp: a read is run again after a timeout", len(w.calls) == 2)
 
-# --- the reviewer reads the task's apps, and cannot change them
-_mail_tools = [
-  {"name": "send_mail", "description": "send", "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}}}},
-  {"name": "get_sent", "description": "list sent mail", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": True}},
-]
-setg("CHECK_ROUNDS", 1); setg("CODE_CHECK_ROUNDS", 0); setg("REVIEW_MCP", True)
-w = MCPWorld(_mail_tools); s = MCPSession(w, instruction="Send the report to ana@example.com.")
-a, out = run(s, [call("office__send_mail", to="ana@example.com"), say("Sent."), call("office__get_sent"), say("Read back: one mail to ana. VERDICT: PASS"), say("Sent.")])
-rev = [r for r in requests if r["messages"][0]["role"] == "system" and "independent engineering checker" in r["messages"][0]["content"]]
-rtools = {t["function"]["name"] for t in rev[0]["tools"]} if rev else set()
-check("review mcp: the reviewer is offered the read-only task tool only", "office__get_sent" in rtools and "office__send_mail" not in rtools, str(sorted(rtools)))
-check("review mcp: its prompt says they only read", rev and "only those that read" in rev[0]["messages"][0]["content"])
-check("review mcp: it read back through the app", ("get_sent", {}) in w.calls and w.calls.count(("send_mail", {"to": "ana@example.com"})) == 1, str(w.calls))
-a = serve.Agent(MCPSession(MCPWorld(_mail_tools))); asyncio.run(a.connect_mcp()); a.reserve = 100.0
-check("review mcp: a mutating tool is refused to the checker", "only reads" in asyncio.run(a.run_tool("office__send_mail", {"to": "x"})))
-setg("REVIEW_MCP", False)
-w = MCPWorld(_mail_tools); s = MCPSession(w, instruction="Send the report.")
-a, out = run(s, [call("office__send_mail", to="a"), say("Sent."), say("looked. VERDICT: PASS"), say("Sent.")])
-rev = [r for r in requests if r["messages"][0]["role"] == "system" and "independent engineering checker" in r["messages"][0]["content"]]
-check("REVIEW_MCP=0: the reviewer has no task tools", rev and not any(t["function"]["name"].startswith("office__") for t in rev[0]["tools"]))
-setg("REVIEW_MCP", True); setg("CHECK_ROUNDS", 0)
-
 # --- ranked search, argument validation, a bounded catalog
 def spec(name, desc="", props=None, required=(), title=""):
   return {"name": name, "title": title, "description": desc, "inputSchema": {"type": "object", "properties": props or {}, "required": list(required)}}
@@ -126,14 +105,10 @@ noise = [spec(f"misc_{i}", "this tool also mentions recipient and email and send
 tools = noise + [spec("emailSend", "dispatch a message", {"recipient": {"type": "string"}, "body": {"type": "string"}}, ["recipient"], "Send an email"),
                  spec("calendar_add", "put an event on the calendar", {"when": {"type": "string"}}, ["when"])]
 w = MCPWorld(tools); a, s, text = connect(w)
-top = a.find_mcp2("send email to a recipient").split("\n\n")[0]
+top = a.find_mcp("send email to a recipient").split("\n\n")[0]
 check("rank: the tool whose name, title and required parameter match comes first", "office__emailSend" in top.split("\n")[1], top[:160])
-check("rank: a camelCase name is found by its words", "office__emailSend" in a.find_mcp2("email send").split("\n")[1])
-check("rank: a plural query finds the singular", "office__calendar_add" in a.find_mcp2("events").split("\n")[1] or "office__calendar_add" in a.find_mcp2("events"))
-setg("RANK_BM25", False)
-old = a.find_mcp2("send email to a recipient").split("\n")[1]
-setg("RANK_BM25", True)
-check("RANK_BM25=0: the old counting is still there", old.startswith("[matches") is False and old.startswith("office__"), old[:80])
+check("rank: a camelCase name is found by its words", "office__emailSend" in a.find_mcp("email send").split("\n")[1])
+check("rank: a plural query finds the singular", "office__calendar_add" in a.find_mcp("events").split("\n")[1] or "office__calendar_add" in a.find_mcp("events"))
 # validation before dispatch
 st = [spec("set_cell", "write", {"cell": {"type": "string"}, "value": {"type": "number"}, "mode": {"type": "string", "enum": ["raw", "formula"]}, "force": {"type": "boolean"}}, ["cell", "value"])]
 w = MCPWorld(st); a, s, text = connect(w)
@@ -145,31 +120,24 @@ r = asyncio.run(a.run_tool("mcp_call", {"tool": "office__set_cell", "arguments":
 check("validate: the same through mcp_call", "missing required" in r and not w.calls)
 check("validate: a valid call goes through", asyncio.run(a.run_tool("office__set_cell", {"cell": "A1", "value": 3.5, "mode": "raw", "force": False})) == "set_cell ok" and len(w.calls) == 1)
 check("validate: a refusal is not an unknown outcome and can be repeated", "unknown outcome" not in asyncio.run(a.run_tool("office__set_cell", {"cell": "A1"})))
-setg("MCP_VALIDATE", False)
-asyncio.run(a.run_tool("office__set_cell", {"cell": "A1"}))
-check("MCP_VALIDATE=0: an incomplete call is sent", len(w.calls) == 2)
-setg("MCP_VALIDATE", True)
 # a long catalog is described by groups
 big = [spec(f"{g}_{i}", f"{g} thing {i}") for g in ("docs", "sheets", "email", "cad") for i in range(60)]
 w = MCPWorld(big); a, s, text = connect(w)
 check("catalog: 240 tools are described as groups, not 240 names", "240 tools in 4 groups" in text and "docs_* (60" in text and len(text) < 2500 and "office__docs_59" not in text, f"{len(text)} {text[:200]}")
-check("catalog: the full names are still one * away", "office__docs_59" in a.find_mcp2("*") or "more" in a.find_mcp2("*"))
-setg("CATALOG_BOUNDED", False)
-w = MCPWorld(big); a, s, text2 = connect(w)
-check("CATALOG_BOUNDED=0: every name is listed", "office__docs_59" in text2 and len(text2) > 3500)
-setg("CATALOG_BOUNDED", True)
+check("catalog: the full names are still one * away", "office__docs_59" in a.find_mcp("*") or "more" in a.find_mcp("*"))
 
 # --- a task-tool call may not run into the final-summary reserve
 w = MCPWorld(catalog(2)); s = MCPSession(w, left=100.0); a = serve.Agent(s); asyncio.run(a.connect_mcp()); a.finish_margin = 60
 asyncio.run(a.run_tool("office__tool_0", {"x": "1"})); srv = a.mcp["office__tool_0"][0]
-check("mcp time: the call's timeout is the time left less the reserve", srv.timeout_sec == 40, str(srv.timeout_sec))
-s.left = 1000.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
-check("mcp time: never above the usual 300 s", srv.timeout_sec == 300, str(srv.timeout_sec))
-s.left = 30.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
-check("mcp time: never below 5 s", srv.timeout_sec == 5, str(srv.timeout_sec))
-setg("MCP_TIME_CAP", False); s.left = 100.0; asyncio.run(a.run_tool("office__tool_0", {"x": "1"}))
-check("MCP_TIME_CAP=0: left as it was", srv.timeout_sec == 5)
-setg("MCP_TIME_CAP", True)
+limits_seen, plain_call = [], srv.call  # the limit holds for the time of the call alone
+async def timed_call(*args, **kw):
+  limits_seen.append(srv.timeout_sec); return await plain_call(*args, **kw)
+srv.call = timed_call; asyncio.run(a.run_tool("office__tool_0", {"x": "2"}))
+check("mcp time: the call's timeout is the time left less the reserve", limits_seen[-1] == 40, str(limits_seen))
+s.left = 1000.0; asyncio.run(a.run_tool("office__tool_0", {"x": "3"}))
+check("mcp time: never above the usual 300 s", limits_seen[-1] == 300, str(limits_seen))
+s.left = 30.0; asyncio.run(a.run_tool("office__tool_0", {"x": "4"}))
+check("mcp time: never below 5 s", limits_seen[-1] == 5, str(limits_seen))
 
 # --- nested argument validation
 nest = {"type": "object", "properties": {
@@ -184,6 +152,4 @@ check("nested: a nested object's required field", any("missing required 'style.b
 check("nested: a nested enum", any("'style.align' must be one of" in p for p in _sp(nest, {"rows": [], "style": {"bold": True, "align": "up"}})))
 check("nested: an array item enum", any("'tags[1]' must be one of" in p for p in _sp(nest, {"rows": [], "tags": ["a", "z"]})))
 check("nested: an array of the wrong item type", any("'tags[0]' must be string" in p for p in _sp(nest, {"rows": [], "tags": [3]})))
-setg("NESTED_VALIDATE", False)
-check("NESTED_VALIDATE=0: the top level only", _sp(nest, {"rows": [{"value": "x"}]}) == [])
-setg("NESTED_VALIDATE", True)
+

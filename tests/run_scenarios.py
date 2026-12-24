@@ -14,7 +14,7 @@ class H(BaseHTTPRequestHandler):
   def do_POST(self):
     body = json.loads(self.rfile.read(int(self.headers["content-length"])))
     requests.append(body)
-    step = script.pop(0)(body) if script else ("text", "Notes: " + "the task, what was read, what was written to output/report.docx, and what is left. " * 4 if body["messages"][-1].get("content") == serve.SUMMARY_PROMPT else "Done.")
+    step = script.pop(0)(body) if script else ("text", "Notes: " + "the task, what was read, what was written to output/report.docx, and what is left. " * 4 if str(body["messages"][-1].get("content") or "").endswith(serve.SUMMARY_PROMPT) else "Done.")
     if step[0] == "http":
       data = json.dumps({"error": {"message": step[2]}}).encode()
       self.send_response(step[1]); self.send_header("content-type", "application/json")
@@ -47,7 +47,9 @@ class H(BaseHTTPRequestHandler):
 server = ThreadingHTTPServer(("127.0.0.1", 0), H)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 os.environ.update(MODEL_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1", MODEL_NAME="test-model",
-                  MODEL_API_KEY="x", REASONING_EFFORT="off", DRAFT_AFTER_CALLS="0")
+                  MODEL_API_KEY="x", REASONING_EFFORT="off",
+                  # these scenarios count model calls: the later checks have their own tests
+                  REVIEW_PASS="0", LIMITS_CHECK="0", RECHECK="0")
 sys.path.insert(0, HARNESS)
 import serve, taskbridge
 from PIL import Image
@@ -57,33 +59,14 @@ def setg(name, value):
     if m is not None and n.split(".")[0] in {"common", "core", "stages", "harness"} and hasattr(m, name):
       setattr(m, name, value)
 setg("RETRY_WAITS", (0.01, 0.01))
-setg("CHECK_ROUNDS", 0)
-# The first scripted runs were recorded before the ledger gate and the reviewer's shell
-# guard existed, and some of them have the reviewer change files to prove the restore.
-# They run with both off; every later scenario sets the flags it needs itself.
-# PROFILE=production leaves the harness defaults (those old runs then differ).
-if os.environ.get("PROFILE") != "production":
-  setg("LEDGER_REQUIRED", False)
-  setg("REVIEW_BASH_GUARD", False)
-  setg("INCUMBENT", False)
-  setg("COMPACT_TX", False)
-  setg("UNREAD_PAGING", False)
-  # recorded before the completion audit: the separate finish gates
-  setg("AUDIT", False)
-  setg("FAULTS_CONTENT_ONLY", False)
-
-# scripted runs finish within a second, so they would always meet the early-finish round and the long empty-turn
-# run; the scenarios for those two set them on themselves. Most scripted runs also answer without any tool,
-# which the start nudge would always meet; its scenarios set it on themselves (scenarios_audit.py).
-setg("EARLY_ROUNDS", 0)
+# Scripted runs answer within a second, mostly before any tool: the start note and the
+# early-finish round would meet nearly every one of them, so both are off here and their
+# own scenarios set them on (scenarios_finish.py). The finish check runs as in production.
+FINISH_DEFAULT = serve.FINISH_ROUNDS
+def finish_set(rounds=FINISH_DEFAULT, start=0, early=0):
+  setg("FINISH_ROUNDS", rounds); setg("START_ROUNDS", start); setg("EARLY_SHARE", early)
+finish_set()
 setg("EMPTY_PERSIST", 2)
-setg("START_ROUNDS", 0)
-setg("READ_GUARD", False)  # scripted runs write first; the guard's own scenarios set it on themselves
-# The completion audit replaces the separate finish gates (unread, requirement list, output, code
-# checks, early finish, instruction, claims). The scenarios of those gates run with it off.
-AUDIT_DEFAULT = serve.AUDIT
-def old_gates(): setg("AUDIT", False)
-def new_gates(): setg("AUDIT", AUDIT_DEFAULT)
 
 import atexit
 MADE = []  # the folders the scenarios make, removed when the run ends
@@ -118,6 +101,10 @@ class Session:
     data = data.encode() if isinstance(data, str) else data
     open(path, "ab" if append else "wb").write(data); return os.path.getsize(path)
 
+def status_log(session):
+  """The harness's closing status: it goes to the run log, never into the graded answer."""
+  return "\n".join(l for l in session.logs if l.startswith("final status"))
+
 results = []
 def check(name, ok, detail=""):
   results.append(ok); print(("PASS " if ok else "FAIL ") + name + (f"  [{detail}]" if detail else ""))
@@ -148,7 +135,8 @@ check("outage longer than the retry list is waited out", out == "Finished.", f"{
 try: run(Session(left=None), [fail(503)] * 6); check("no deadline: gives up", False)
 except Exception as e: check("no deadline: gives up", "503" in str(e))
 a, out = run(Session(), [call("bash", command="echo hi"), fail(401, "bad key")])
-check("unrecoverable error ends with explicit uncertainty, not a crash", "Completion and verification could not be confirmed" in out and any("for good" in l for l in a.session.logs))
+check("unrecoverable error ends with explicit uncertainty in the run log, not a crash", "Completion could not be confirmed" in status_log(a.session)
+      and "could not be confirmed" not in out and any("for good" in l for l in a.session.logs), repr(out))
 try: run(Session(), [fail(401, "bad key")]); check("error before any reply still raises", False)
 except Exception: check("error before any reply still raises", True)
 a, out = run(Session("read `task.md` there first"), [say("Finished.")])
@@ -162,14 +150,17 @@ legit = ["Memo issued. Recommended next steps for the owner are listed in sectio
 check("legitimate final answers accepted", not any(serve.ANNOUNCES_WORK.search(t) for t in legit))
 check("announcements of work caught", all(serve.ANNOUNCES_WORK.search(t) for t in
       ["Next, I will write the workbook.", "Let me start by reading the files.", "I'll now create the report.", "Let's begin."]))
-old_gates()  # the separate output gate (the completion audit's own scenarios are in scenarios_audit.py)
 a, out = run(Session("Write `output/a.csv` and save it as report.docx."),
-             [say("All done."), call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done, a.csv only.")])
-nudge = requests[1]["messages"][-1]["content"]
-check("missing deliverables are pointed out once", "output/a.csv" in nudge and "report.docx" in nudge and out == "Done, a.csv only.", nudge[:90])
-new_gates()
-a, out = run(Session("Write `output/a.csv`."), [call("bash", command="mkdir -p output && echo 1 > output/a.csv"), say("Done.")])
-check("no nudge when the file exists", len(requests) == 2 and out == "Done.")
+             [call("bash", command="true"), say("All done."), call("bash", command="mkdir -p output && echo 1 > output/a.csv"),
+              say("Done, a.csv only."), say("report.docx was not made: no template for it.")])
+nudge = requests[2]["messages"][-1]["content"]
+check("missing deliverables are pointed out", "output/a.csv does not exist" in nudge and "report.docx" in nudge, nudge[:200])
+second = requests[4]["messages"][-1]["content"]
+check("the next check names only what is still missing", "report.docx" in second and "output/a.csv does not exist" not in second, second[:200])
+check("the answer after the last round stands, and what is open goes to the run log only",
+      "report.docx was not made" in out and "report.docx" in status_log(a.session) and len(requests) == 5, repr(out))
+a, out = run(Session("Write `output/a.csv`."), [call("bash", command="mkdir -p output && printf 'item,value\\nload,12\\n' > output/a.csv"), say("Done.")])
+check("no nudge when the file exists", len(requests) == 2 and out == "Done.", f"{len(requests)} requests, {out!r}")
 sys_prompt = requests[0]["messages"][0]["content"]
 check("prompt says to keep scratch files in /tmp", "/tmp/ple_work" in sys_prompt)
 
@@ -184,12 +175,12 @@ async def rewrites():
   for turn in range(40):
     a.messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": str(turn), "type": "function", "function": {"name": "bash", "arguments": "{}"}}]})
     a.messages.append({"role": "tool", "tool_call_id": str(turn), "content": "y" * 8000})
-    a.prompt_tokens = a.estimate_prompt_tokens()
+    a.prompt_tokens, a.measured_at = a.estimate_prompt_tokens(), len(a.messages)  # as record() sets them
     before = [str(m["content"]) for m in a.messages]
     if a.prompt_tokens > a.compact_at(): await a.compact()
     changed += before != [str(m["content"]) for m in a.messages]
     worst = max(worst, a.prompt_tokens)
-  notes = [r for r in requests if r["messages"][-1]["content"] == serve.SUMMARY_PROMPT]
+  notes = [r for r in requests if str(r["messages"][-1].get("content") or "").endswith(serve.SUMMARY_PROMPT)]
   uncut = all("removed to save context" not in str(r["messages"][3:8]) for r in notes[:1])
   return a, changed, worst, len(notes), uncut
 a, changed, worst, n, uncut = asyncio.run(rewrites())
@@ -227,8 +218,9 @@ check("old images dropped past the limit", held <= serve.MAX_IMAGES, f"{held} he
 setg("IMAGE_HOLD", 24)
 a, out = run(s, [call("view_image", path="plan.png"), fail(500, "image input is not supported - hint: provide the mmproj"), say("Text only.")])
 last = requests[-1]
-check("endpoint without vision: images removed and run continues with disclosed limits", out.startswith("Text only.") and "unverified" in out and "image_url" not in json.dumps(last)
-      and "view_image" not in [t["function"]["name"] for t in last["tools"]])
+closing = [l for l in s.logs if l.startswith("final status")]
+check("endpoint without vision: images removed, run continues, and the limit is logged", out == "Text only." and closing and "took no images" in closing[-1]
+      and "image_url" not in json.dumps(last) and "view_image" not in [t["function"]["name"] for t in last["tools"]], repr(out))
 noise = Image.frombytes("RGB", (2100, 2100), __import__("random").Random(1).randbytes(2100 * 2100 * 3)); noise.save(os.path.join(s.workdir, "big.png"))
 a, out = run(s, [call("view_image", path="big.png"), say("ok")])
 check("file over 10 MB is read in parts", requests[1]["messages"][-1]["role"] == "user", f"{os.path.getsize(os.path.join(s.workdir,'big.png'))} bytes")
@@ -277,57 +269,6 @@ mk = serve.marked([{"role": "system", "content": "s"}, {"role": "user", "content
 check("Claude cache mark on a content list", "cache_control" in mk[-1]["content"][-1])
 setg("CACHE_MARK", False)
 
-# --- requirement list
-import zipfile
-old_gates()
-s = Session()
-open(os.path.join(s.workdir, "crit.md"), "w").write("4.2.1 Minimum headroom is 2,600 mm.\nTable 7-3 clearance 460 mm.\n")
-with zipfile.ZipFile(os.path.join(s.workdir, "spec.docx"), "w") as z:
-  z.writestr("word/document.xml", "<w:p><w:r><w:t>5.1 Flow 1.5 m/s</w:t></w:r></w:p>")
-items = [{"source": "crit.md", "clause": "4.2.1", "requirement": "headroom", "value": "2600 mm", "kind": "hard"},
-         {"source": "spec.docx", "clause": "5.1", "requirement": "flow", "value": "1.5 m/s"},
-         {"source": "crit.md", "clause": "9.9", "requirement": "bad clause", "value": "46 mm"},
-         {"source": "none.pdf", "clause": "1", "requirement": "no file"}]
-a, out = run(s, [call("record_requirements", items=items), say("Done."),
-                 call("record_requirements", items=[{"id": f"R00{i}", "status": "met"} for i in range(1, 5)]), say("Checked.")])
-r = requests[1]["messages"][-1]["content"]
-check("good entries pass the source check", "R001:" not in r and "R002:" not in r, r.replace("\n", " / ")[:200])
-check("wrong clause, value and file are reported", "R003: clause not found in the source; value not found in the source: 46" in r and "R004: there is no source file" in r, r)
-check("open requirements are sent back once", "4 recorded requirements" in requests[2]["messages"][-1]["content"] and out == "Checked.")
-saved = json.load(open(serve.LEDGER_PATH if False else os.path.join(s.workdir, serve.LEDGER_PATH)))
-check("list is saved with statuses", len(saved) == 4 and all(e["status"] == "met" for e in saved) and saved[0]["value"] == "2600 mm")
-check("list follows the notes", "R001 | met | hard | crit.md | 4.2.1 | headroom | 2600 mm" in a.ledger_note())
-async def again():
-  await a.record_requirements([items[0]]); return len(a.ledger)
-check("recording the same requirement updates it", asyncio.run(again()) == 4)
-new_gates()
-
-# --- checker
-setg("CHECK_ROUNDS", 1)
-import time
-def mk(): return call("bash", command="sleep 1; echo good > out.txt")
-s = Session()
-a, out = run(s, [mk(), say("Made out.txt."),
-   call("bash", command="echo vandal > out.txt; echo junk > extra.txt"),
-   call("write_file", path="note.md", content="x"),
-   call("write_file", path="/tmp/ple_check/n.md", content="x"),
-   say("out.txt is wrong. VERDICT: FIX"), call("bash", command="echo better > out.txt"), say("Fixed out.txt.")])
-read = lambda n: open(os.path.join(s.workdir, n)).read()
-check("checker starts from a fresh context", len(requests[2]["messages"]) == 2 and "Made out.txt." in requests[2]["messages"][1]["content"] and "out.txt" in requests[2]["messages"][1]["content"])
-check("checker has only review tools", {t["function"]["name"] for t in requests[2]["tools"]} == {"bash","read_file","write_file","view_image"})
-check("checker cannot write in the workspace", "under /tmp only" in requests[4]["messages"][-1]["content"])
-check("checker's changes are undone before repair", requests[6]["messages"][-1]["content"].startswith("An independent checker") and out == "Fixed out.txt." and read("out.txt") == "better\n" and not os.path.exists(os.path.join(s.workdir, "extra.txt")), f"{read('out.txt')!r}")
-setg("REVIEW_BASH_GUARD", False); setg("INCUMBENT", False)
-s = Session()
-a, out = run(s, [mk(), say("Made it."), call("read_file", path="out.txt"), say("All good. VERDICT: PASS")])
-check("a pass keeps the worker's answer and files", out == "Made it." and s.final_message == "Made it." and read("out.txt") == "good\n" and len(requests) == 4)
-a, out = run(Session(), [mk(), say("Made it."), fail(401, "bad key"), fail(401, "bad key")])
-check("a failing checker preserves the answer and states that review remains unverified", out.startswith("Made it.")
-      and "independent review did not establish" in out and a.verdict.get("state") == "UNKNOWN")
-a, out = run(Session(left=600.0), [mk(), say("Made it.")])
-check("no check when little time is left", len(requests) == 2)
-setg("CHECK_ROUNDS", 0)
-
 # --- named outputs across every dev instruction
 import glob
 found = {os.path.basename(os.path.dirname(f)): serve.named_outputs(open(f).read()) for f in glob.glob(f"{ROOT}/dev-task-briefs/tasks/*/instruction.md")}
@@ -336,9 +277,42 @@ if found:
 for k, v in sorted(found.items()):
   if v: print("     ", k[:28].ljust(28), v)
 
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_extra.py")).read())
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_mcp.py")).read())
-exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scenarios_audit.py")).read())
+# --- shared by the parts below
+def tx_agent(instruction="Write `output/a.csv`.", turns=30, size=8000):
+  setg("COMPACT_AT_TOKENS", 20000); setg("KEEP_RECENT_RESULTS", 12)
+  a = serve.Agent(Session(instruction))
+  a.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "i"}, {"role": "user", "content": "TASKSPEC " + "q" * 500}]
+  a.pinned = 3
+  for turn in range(turns):
+    a.messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": str(turn), "type": "function", "function": {"name": "bash", "arguments": "{}"}}]})
+    a.messages.append({"role": "tool", "tool_call_id": str(turn), "content": "y" * size})
+  a.prompt_tokens = a.estimate_prompt_tokens(); return a
+def tx(a, step):
+  script[:] = [step]; requests.clear(); n = len(a.messages)
+  got = asyncio.run(a.compact()); return got, n
+good_notes = "Task: write output/a.csv. " + "Found the limit in spec 3.2 (40 mm). " * 12
+from core import actions as _ac
+class FakeMCP:
+  def __init__(self): self.calls = []; self.behaviour = {}
+  async def call(self, name, args):
+    self.calls.append((name, args))
+    b = self.behaviour.get(name)
+    if b == "error": return "error: invalid recipient"
+    if b == "timeout": raise RuntimeError("MCPError: tools/call: the request timed out")
+    return f"{name} done {len(self.calls)}"
+def mcp_agent(**flags):
+  s = Session(); a = serve.Agent(s); fm = FakeMCP()
+  a.mcp = {"mail__send_mail": (fm, {"name": "send_mail"}), "mail__get_mail": (fm, {"name": "get_mail"}),
+           "mail__x": (fm, {"name": "x", "annotations": {"readOnlyHint": True}}), "mail__y": (fm, {"name": "show_y", "annotations": {"readOnlyHint": False}})}
+  return a, fm, s
+from core.gateway import recover_text_tool_call as _rec, Reply as _Reply
+def _try(text, allowed=("bash",)):
+  r = _Reply(); r.text = text; r.calls = {}
+  return _rec(r, set(allowed)), r
+go = lambda a, n, args: asyncio.run(a.run_tool(n, args))
+# SCENARIOS names the parts to run beside this file's own (all by default), so that they can run at the same time
+for part in os.environ.get("SCENARIOS", "extra more mcp finish").split():
+  exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f"scenarios_{part}.py")).read())
 print(f"\n{sum(results)}/{len(results)} passed")
 if os.environ.get("GOLDEN_OUT"):
   json.dump(GOLD, open(os.environ["GOLDEN_OUT"], "w"), indent=1, sort_keys=True)
