@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from typing import Any
 
 import clauses
@@ -73,8 +74,8 @@ def set_aside(table: str) -> str:
 
 
 def worst_first(points: list[str]) -> list[str]:
-  order = ("WRONG", "TIGHT", "DIFFERS")
-  return sorted(dict.fromkeys(points), key=lambda p: order.index(re.match(r"[A-Z]+", p)[0]))
+  order = ("WRONG", "TIGHT", "DIFFERS", "UNVERIFIED")
+  return sorted(dict.fromkeys(points), key=lambda p: order.index(re.match(r"[A-Z]+", p)[0]) if re.match(r"[A-Z]+", p) and re.match(r"[A-Z]+", p)[0] in order else len(order))
 
 
 class Recheck(Improve):
@@ -84,6 +85,11 @@ class Recheck(Improve):
   recheck_sent = 0  # times that its points went back
   checkers: list[tuple[Any, ...]] | tuple[()] = ()  # who looks again after the rework: (agent, the lines of its table)
   checked_files: dict[str, str] | None = None  # the delivered files that they saw, by their hashes
+  checked_prose: set[str] | tuple[str, ...] = ()  # prose basenames cited by checker findings
+  _using_recheck_store = False  # True while again_note preserves pre-recheck VERSION_DIR backup
+  _pending_recheck_version = False  # True when settle_version deferred overwriting VERSION_DIR
+  unverified_limits: list[str] | tuple[str, ...] = ()  # advisory OPEN limits left unsettled by checkers
+  overflow_limits: list[dict[str, Any]] | tuple[dict[str, Any], ...] = ()  # limits exceeding RECHECK_SLICES*RECHECK_SLICE
   clauses_listed = False  # the requirements list was made at the start (list_clauses)
   role = "worker"  # whose calls the log shows
   turn_words = (RECHECK_HALF, RECHECK_SOON, RECHECK_STOP)  # what a checker is told as its turns run out
@@ -131,14 +137,55 @@ class Recheck(Improve):
       return ""
     self.rechecked = True
     if not self.version and await self.version_tool("save", RECHECK_STORE) is None:
+      await self.session.log("independent check skipped: could not save backup copy to RECHECK_STORE")
       return ""  # nothing could put back what a checker changes
+    self.unverified_limits = []
+    self.overflow_limits = []
     slices = await self.limit_slices()
     points = await self.sliced_check(slices) if slices else await self.broad_check()
+    overflow_note = (
+        f"\n\nNote: {len(self.overflow_limits)} lower-priority limit(s) exceeded independent-check slice capacity"
+        " and were not independently re-measured; verify them against your governing calculation/register."
+        if self.overflow_limits else ""
+    )
     if not points:
       self.checkers = ()
+      await self._cleanup_recheck_store()
+      if self.unverified_limits:
+        advisory = "\n".join(f"- {u}" for u in self.unverified_limits[:6])
+        await self.session.log(f"independent check: {len(self.unverified_limits)} limit(s) left UNVERIFIED: "
+                               + "; ".join(self.unverified_limits[:6]))
+        return ("Before you finish: the independent check could not settle the limit(s) below (they are NOT confirmed"
+                " faults). Verify each one yourself against the governing documents, update files only if wrong, then"
+                f" reply with your complete final answer:\n{advisory}{overflow_note}")
       return ""
+    self.checked_prose = self._cited_prose(points)
     self.checked_files = self.measured_files()
-    return self.sent_back(RECHECK_NOTE, points[:RECHECK_SLICE_MAX if slices else RECHECK_MAX])
+    out_points = points[:RECHECK_SLICE_MAX if slices else RECHECK_MAX]
+    note = self.sent_back(RECHECK_NOTE, out_points)
+    if self.unverified_limits:
+      note += ("\n\nAlso verify these unsettled limit(s) yourself (the checker could not settle them; they are NOT"
+               " confirmed faults):\n" + "\n".join(f"- {u}" for u in self.unverified_limits[:6]))
+    return note + overflow_note
+
+  def _cited_prose(self, points: list[str]) -> set[str]:
+    """Relative paths of delivered prose files explicitly referenced by checker findings."""
+    hashes = (self.limits_report or {}).get("file_hashes") or {}
+    prose_paths = [p for p in hashes if p.lower().endswith(LIMITS_PROSE)]
+    base_counts: dict[str, int] = {}
+    for p in prose_paths:
+      b = p.rsplit("/", 1)[-1].lower()
+      base_counts[b] = base_counts.get(b, 0) + 1
+    joined = " ".join(points).lower()
+    cited: set[str] = set()
+    for p in prose_paths:
+      pl = p.lower()
+      base = pl.rsplit("/", 1)[-1]
+      if re.search(r"(?<![\w/.-])" + re.escape(pl) + r"(?![\w.-])", joined):
+        cited.add(pl)
+      elif base_counts[base] == 1 and re.search(r"(?<![\w/.-])" + re.escape(base) + r"(?![\w.-])", joined):
+        cited.add(pl)
+    return cited
 
   def sent_back(self, note: str, points: list[str]) -> str:
     self.recheck_sent += 1
@@ -146,8 +193,17 @@ class Recheck(Improve):
     return note.format(items="\n".join(f"- {p}" for p in points))
 
   def measured_files(self) -> dict[str, str]:
-    """The delivered files by their hashes; a written report holds nothing that a checker measures."""
-    return {p: h for p, h in ((self.limits_report or {}).get("file_hashes") or {}).items() if not p.lower().endswith(LIMITS_PROSE)}
+    """The delivered files by their hashes; prose files are included only when cited by checker findings."""
+    cited = set(getattr(self, "checked_prose", ()) or ())
+    return {p: h for p, h in ((self.limits_report or {}).get("file_hashes") or {}).items()
+            if not p.lower().endswith(LIMITS_PROSE) or p.lower() in cited}
+
+  async def _cleanup_recheck_store(self) -> None:
+    """Removes temporary RECHECK_STORE backup once no further checker undo needs it."""
+    try:
+      await self.session.exec(f"rm -rf {shlex.quote(RECHECK_STORE)}", 30)
+    except taskbridge.TaskError:
+      pass
 
   def delivered(self) -> str:
     """The paths of the delivered files without the written reports, one to a line."""
@@ -174,8 +230,10 @@ class Recheck(Improve):
   async def broad_check(self) -> list[str]:
     """The points of one second agent that looks at the whole delivery and reports what it finds."""
     peer = self.second_agent(RECHECK_PROMPT.format(limit=RECHECK_MAX, turns=RECHECK_TURNS, **self.check_words()), self.check_papers())
-    text, _ = await peer.heard(RECHECK_TURNS, self.check_ends())
-    await self.take_over(peer)
+    try:
+      text, _ = await peer.heard(RECHECK_TURNS, self.check_ends())
+    finally:
+      await self.take_over(peer)
     points = report_points(text)
     await self.session.log(f"independent check: {len(points)} point(s)" if text.strip() else "independent check: no report")
     return points
@@ -193,7 +251,9 @@ class Recheck(Improve):
     if len(items) < RECHECK_SLICE_LEAST:
       return []
     slices = verdicts.cut(items, RECHECK_SLICES, RECHECK_SLICE)
-    left_out = len(items) - sum(map(len, slices))
+    kept_objs = {id(i) for s in slices for i in s}
+    self.overflow_limits = [i for i in items if id(i) not in kept_objs]
+    left_out = len(self.overflow_limits)
     await self.session.log(f"independent check: {len(items)} limits on the list" + (f", the {left_out} least telling left out" if left_out else ""))
     return slices
 
@@ -225,23 +285,49 @@ class Recheck(Improve):
     What the worker left tight, or reports otherwise on purpose, is settled and does not go back again.
     """
     checkers, self.checkers = self.checkers, ()
-    if not self.version and await self.version_tool("save", RECHECK_STORE) is None:
+    self.unverified_limits = []
+    if await self.version_tool("save", RECHECK_STORE) is None:
+      self._pending_recheck_version = False
+      await self.session.log("independent check re-run skipped: could not save backup copy to RECHECK_STORE")
       return ""
-    ends, points = self.check_ends(), []
+    ends, points, all_clean = self.check_ends(), [], True
     reply = (getattr(self.session, "final_message", "") or "").strip()
     reply = reply if len(reply) <= RECHECK_REPLY else reply[:RECHECK_REPLY] + " ... (cut)"
-    for n, (peer, before) in enumerate(checkers, 1):
-      turns = RECHECK_AGAIN_TURNS + len(peer.items) // 8
-      self.hand_over(peer)
-      peer.messages.append({"role": "user", "content": RECHECK_AGAIN_ASK.format(
-          files=self.delivered(), reply=reply, table=peer.table, aside=set_aside(peer.table), turns=turns)})
-      found, _, goes_on = await self.hear(f"{n} of {len(checkers)}, after the rework", peer, turns,
-                                          self.share_ends(ends, len(checkers) - n + 1), before)
-      points += found
-      if not goes_on:
-        break
+    self._using_recheck_store = True
+    try:
+      for n, (peer, before) in enumerate(checkers, 1):
+        turns = RECHECK_AGAIN_TURNS + len(peer.items) // 8
+        self.hand_over(peer)
+        peer.messages.append({"role": "user", "content": RECHECK_AGAIN_ASK.format(
+            files=self.delivered(), reply=reply, table=peer.table, aside=set_aside(peer.table), turns=turns)})
+        found, rows, goes_on = await self.hear(f"{n} of {len(checkers)}, after the rework", peer, turns,
+                                               self.share_ends(ends, len(checkers) - n + 1), before)
+        points += found
+        if not goes_on or not rows or any(r["verdict"] == "OPEN" for r in rows):
+          all_clean = False
+        if not goes_on:
+          break
+    except BaseException:
+      await self.undo_changes(RECHECK_STORE)
+      raise
+    finally:
+      self._using_recheck_store = False
+      await self._cleanup_recheck_store()
     points = worst_first(points)[:RECHECK_SLICE_MAX]
-    return self.sent_back(RECHECK_AGAIN_NOTE, points) if points else ""
+    if not points:
+      if getattr(self, "_pending_recheck_version", False) and all_clean:
+        self._pending_recheck_version = False
+        await self.keep_version()
+      elif self.unverified_limits:
+        advisory = "\n".join(f"- {u}" for u in self.unverified_limits[:6])
+        return ("Before you finish: the re-check could not settle the limit(s) below (NOT confirmed faults)."
+                f" Verify each yourself, then reply with your complete final answer:\n{advisory}")
+      return ""
+    note = self.sent_back(RECHECK_AGAIN_NOTE, points)
+    if self.unverified_limits:
+      note += ("\n\nAlso verify these unsettled limit(s) yourself (NOT confirmed faults):\n"
+               + "\n".join(f"- {u}" for u in self.unverified_limits[:6]))
+    return note
 
   def share_ends(self, ends: float | None, checks: int) -> float | None:
     """The seconds left on the clock at which the next of so many checks has to be over."""
@@ -251,13 +337,22 @@ class Recheck(Improve):
   async def hear(self, which: str, peer: "Recheck", turns: int, stop_at: float | None,
                  before: list[dict[str, str]] | None = None) -> tuple[list[str], list[dict[str, str]], bool]:
     """Has one checker settle its slice: its points, the lines of its table, and whether another check can follow."""
-    rows, others, lacking, rounds, goes_on = await peer.settle(turns, stop_at, again=before is not None)
-    await self.take_over(peer)
+    try:
+      rows, others, lacking, rounds, goes_on = await peer.settle(turns, stop_at, again=before is not None)
+    finally:
+      await self.take_over(peer)
+    if not rows:
+      await self.session.log(f"independent check {which}: WARNING verdicts table is empty after {rounds} round(s)")
+    open_ids = {r["limit"] for r in rows if r["verdict"] == "OPEN"}
+    if open_ids:
+      unverified = [f"UNVERIFIED: {i['id']} ({i['source'][:80]}): {i['words'][:120]} remained OPEN"
+                    for i in peer.items if i["id"] in open_ids]
+      self.unverified_limits = list(getattr(self, "unverified_limits", ()) or ()) + unverified
     found = verdicts.findings(peer.items, rows, peer.table, before) + others
-    self.event("recheck_table", check=which, limits=len(peer.items), lines=len(rows), lacking=len(lacking), rounds=rounds, points=len(found),
-               broken=sum(p.startswith("WRONG") for p in found))
+    self.event("recheck_table", check=which, limits=len(peer.items), lines=len(rows), lacking=len(lacking),
+               open=len(open_ids), rounds=rounds, points=len(found), broken=sum(p.startswith("WRONG") for p in found))
     await self.session.log(f"independent check {which}: {len(peer.items)} limits, {len(rows)} lines, {len(lacking)} still open, "
-                           f"{len(found)} point(s)")
+                           f"{len(found)} point(s)" + (f", {len(open_ids)} UNVERIFIED" if open_ids else ""))
     return found, rows, goes_on
 
   async def settle(self, turns: int, stop_at: float | None, again: bool = False) -> tuple[Any, ...]:
@@ -321,15 +416,15 @@ class Recheck(Improve):
     peer.events = []  # it may be asked once more
     await self.undo_changes()
 
-  async def undo_changes(self) -> None:
+  async def undo_changes(self, store: str | None = None) -> None:
     """Puts back delivered files that a checker changed."""
-    store = VERSION_DIR if self.version else RECHECK_STORE
-    if await self.version_tool("same", store) == {"same": False} and await self.version_tool("swap", store):
+    use_store = store or (RECHECK_STORE if (not self.version or getattr(self, "_using_recheck_store", False)) else VERSION_DIR)
+    if await self.version_tool("same", use_store) == {"same": False} and await self.version_tool("swap", use_store):
       await self.session.log("independent check: it changed the delivered files; the saved ones are put back")
-      if self.version:
+      if use_store == VERSION_DIR:
         await self.keep_version()
       else:
-        await self.version_tool("save", store)
+        await self.version_tool("save", use_store)
 
   async def heard(self, turns: int, stop_at: float | None) -> tuple[str, bool]:
     """This agent's last message, "" when it failed, and whether the model and the clock allow another agent after it."""

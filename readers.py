@@ -692,6 +692,8 @@ class Word:
         self.levels, self.style_list, self.count = {}, {}, {}
         try:
             self.read_lists()
+        except TimeoutError:
+            raise
         except Exception:
             self.levels, self.style_list = {}, {}
 
@@ -1428,6 +1430,8 @@ def mail_text(raw, truncated_bytes=0):
         if data is None:
             try:
                 data = part.get_content().as_bytes()
+            except TimeoutError:
+                raise
             except Exception:
                 data = b""
         out.append(f"[{kind_tag}: {name}, {len(data):,} bytes]\n" + (inside(name, data) or "(no text)"))
@@ -1504,18 +1508,32 @@ def converted(path, to):
     if time.time() > SLOW_AFTER:
         return None
     out = tempfile.mkdtemp(prefix="ple_convert_")
+    profile = os.path.join(tempfile.gettempdir(), f"ple_office_{os.getpid()}")
+    proc = None
     try:
         # a profile of its own: two that share one get in each other's way
-        subprocess.run([office, "--headless", f"-env:UserInstallation=file://{tempfile.gettempdir()}/ple_office_{os.getpid()}", "--convert-to", to, "--outdir", out, path],
-                       capture_output=True, timeout=100)
+        proc = subprocess.Popen(
+            [office, "--headless", f"-env:UserInstallation=file://{profile}", "--convert-to", to, "--outdir", out, path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
+        proc.communicate(timeout=100)
         made = [os.path.join(out, f) for f in os.listdir(out)]
         return text_of(made[0], calculate=False) if made else None
     except TimeoutError:
+        if proc and proc.poll() is None:
+            import signal as _sig
+            try: os.killpg(proc.pid, _sig.SIGKILL)
+            except OSError: pass
         raise
     except Exception:
+        if proc and proc.poll() is None:
+            import signal as _sig
+            try: os.killpg(proc.pid, _sig.SIGKILL)
+            except OSError: pass
         return None
     finally:
         shutil.rmtree(out, ignore_errors=True)
+        shutil.rmtree(profile, ignore_errors=True)
 
 def inside(name, data, seconds=0):
     """The text of a file that is inside another one, or that only its bytes are at hand of."""
@@ -1542,7 +1560,7 @@ def archive_text(z):
         return "\n".join(lines)
     DEEP[0] += 1
     try:
-        room = 3_000_000
+        room, raw_left = 3_000_000, 100_000_000
         for i in items[:300]:
             if i.flag_bits & 1:
                 lines.append(f"[skipped {i.filename}: encrypted]")
@@ -1553,10 +1571,30 @@ def archive_text(z):
             if room <= 0:
                 lines.append("[stopped extracting archive contents: 3 MB text quota reached]")
                 break
+            if raw_left <= 0:
+                lines.append("[stopped extracting archive contents: 100 MB decompression quota reached]")
+                break
             if time.time() > SLOW_AFTER:
                 lines.append("[stopped extracting archive contents: time limit reached]")
                 break
-            text = inside(i.filename, z.read(i))
+            # Read bounded chunks instead of trusting central-directory file_size (zip-bomb guard).
+            cap_member = min(40_000_000, raw_left)
+            chunks, got, over = [], 0, False
+            with z.open(i) as fh:
+                while True:
+                    blk = fh.read(min(65536, cap_member - got + 1))
+                    if not blk:
+                        break
+                    got += len(blk)
+                    if got > cap_member:
+                        over = True
+                        break
+                    chunks.append(blk)
+            raw_left -= got
+            if over:
+                lines.append(f"[skipped {i.filename}: actual decompressed size exceeds limit]")
+                continue
+            text = inside(i.filename, b"".join(chunks))
             if text and text.strip():
                 cut = f"\n[truncated: {len(text) - room:,} more characters in {i.filename}]" if len(text) > room else ""
                 lines.append(f"\n=== {i.filename}\n{text[:room]}{cut}")
@@ -1565,6 +1603,57 @@ def archive_text(z):
             lines.append(f"[... {len(items) - 300} more archive entries not extracted]")
     finally:
         DEEP[0] -= 1
+    return "\n".join(lines)
+
+def tar_text(path):
+    """What a tar/tar.gz/tgz/tar.bz2/tar.xz archive holds, bounded identically to archive_text."""
+    import tarfile
+    with tarfile.open(path, "r:*") as tf:
+        items = [m for m in tf.getmembers() if m.isfile()]
+        lines = [f"Archive of {len(items)} files", cut_list([f"{m.name} ({m.size:,} bytes)" for m in items], 400, "files")]
+        if DEEP[0] >= 2:
+            lines.append("[nested archive contents not extracted: max depth 2 reached]")
+            return "\n".join(lines)
+        DEEP[0] += 1
+        try:
+            room, raw_left = 3_000_000, 100_000_000
+            for m in items[:300]:
+                if m.size > 40_000_000:
+                    lines.append(f"[skipped {m.name}: {m.size:,} bytes exceeds 40 MB limit]")
+                    continue
+                if room <= 0 or raw_left <= 0:
+                    lines.append("[stopped extracting archive contents: quota reached]")
+                    break
+                if time.time() > SLOW_AFTER:
+                    lines.append("[stopped extracting archive contents: time limit reached]")
+                    break
+                fh = tf.extractfile(m)
+                if fh is None:
+                    continue
+                cap_member = min(40_000_000, raw_left)
+                chunks, got, over = [], 0, False
+                while True:
+                    blk = fh.read(min(65536, cap_member - got + 1))
+                    if not blk:
+                        break
+                    got += len(blk)
+                    if got > cap_member:
+                        over = True
+                        break
+                    chunks.append(blk)
+                raw_left -= got
+                if over:
+                    lines.append(f"[skipped {m.name}: actual size exceeds limit]")
+                    continue
+                text = inside(m.name, b"".join(chunks))
+                if text and text.strip():
+                    cut = f"\n[truncated: {len(text) - room:,} more characters in {m.name}]" if len(text) > room else ""
+                    lines.append(f"\n=== {m.name}\n{text[:room]}{cut}")
+                    room -= len(text)
+            if len(items) > 300:
+                lines.append(f"[... {len(items) - 300} more archive entries not extracted]")
+        finally:
+            DEEP[0] -= 1
     return "\n".join(lines)
 
 FC_UNITS = {"0": "mm/kg/s/deg", "1": "MKS (m/kg/s)", "2": "US customary (in/lb)", "3": "Imperial decimal (in/lb)",
@@ -2035,7 +2124,7 @@ def ifc_places(named, raw_of, most=1500):
         out += ("\n" if out else "") + f"[note: {failed} element placement(s) could not be resolved]"
     return out
 
-def ifc_text(raw, cap=150_000):
+def ifc_text(raw, cap=1_500_000):
     """An IFC model as text: entity counts, units, the named elements with their places, and the property sets with their values."""
     counts, units, unit_map, conv_raw, mw_raw, named, props, prop_units, sets, uses, type_psets, type_insts, type_names, places, raw_of = {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, [], {}
     wanted = {"IFCLOCALPLACEMENT", "IFCAXIS2PLACEMENT3D", "IFCDIRECTION", "IFCPRODUCTDEFINITIONSHAPE", "IFCSHAPEREPRESENTATION", "IFCEXTRUDEDAREASOLID", "IFCSWEPTDISKSOLID",
@@ -2294,9 +2383,9 @@ def solid_text(raw, ext):
 # --- any file ------------------------------------------------------------------------------------
 def database_text(path):
     """The tables of an SQLite database (a GeoPackage is one): their columns, size and first rows."""
-    import sqlite3
+    import sqlite3, urllib.parse
     out = ["SQLite database"]
-    base = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    base = sqlite3.connect(f"file:{urllib.parse.quote(path, safe='/')}?mode=ro", uri=True)
     try:
         all_tables = base.execute("select name from sqlite_master where type='table' order by name").fetchall()
         for (name,) in all_tables[:80]:
@@ -2338,6 +2427,13 @@ def text_of(path, limit=5_000_001, calculate=True):
         return pdf_text(path)
     if re.search(r"\.(?:png|jpe?g|gif|bmp|tiff?|webp|ico|heic|mp4|mov|avi|mp3|wav|ttf|otf|woff2?|exe|dll|so|pyc)$", ext):
         return None
+    if re.search(r"\.(?:tar|tgz|tbz2?|txz)$", ext) or ext in (".gz", ".bz2", ".xz") and ".tar" in os.path.basename(path).lower():
+        try:
+            return tar_text(path)
+        except TimeoutError:
+            raise
+        except Exception:
+            return None
     if head[:4] == b"PK\x03\x04":
         with zipfile.ZipFile(path) as z:
             names = set(z.namelist())
@@ -2346,13 +2442,15 @@ def text_of(path, limit=5_000_001, calculate=True):
             if "xl/workbook.xml" in names:
                 blank = []
                 sheets = xlsx_sheets(z, blank)
-                slow_skip = blank and calculate and time.time() > SLOW_AFTER
-                made = converted(path, "xlsx") if blank and calculate else None
+                too_big = size > 15_000_000
+                slow_skip = blank and calculate and (time.time() > SLOW_AFTER or too_big)
+                made = converted(path, "xlsx") if blank and calculate and not too_big else None
                 if made:
                     return f"[the file holds no value for {len(blank)} formulas; LibreOffice calculated them for this text]\n{made}"
                 wb = workbook_text(sheets)
                 if slow_skip:
-                    wb = f"[warning: LibreOffice formula calculation skipped after time limit; {len(blank)} formulas uncached]\n" + wb
+                    why = "for large workbook (>15 MB)" if too_big else "after time limit"
+                    wb = f"[warning: LibreOffice formula calculation skipped {why}; {len(blank)} formulas uncached]\n" + wb
                 return wb
             if any(n.startswith("ppt/slides/") for n in names):
                 return pptx_text(z)

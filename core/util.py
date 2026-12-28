@@ -773,28 +773,6 @@ def _field(obj: Any, name: str, default: Any = None) -> Any:
   return getattr(obj, name, default)
 
 
-def reasoning_tokens(usage: Any) -> int:
-  """Extracts reasoning / thinking token count when reported by the endpoint."""
-  if usage is None:
-    return 0
-  extra = _field(usage, "model_extra", None) or {}
-  for attr in ("completion_tokens_details", "output_tokens_details"):
-    details = _field(usage, attr, None)
-    if details is None and isinstance(extra, dict):
-      details = extra.get(attr)
-    if details is not None:
-      val = _field(details, "reasoning_tokens", None)
-      if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        return int(val)
-  for key in ("thoughts_token_count", "reasoning_tokens"):
-    val = _field(usage, key, None)
-    if val is None and isinstance(extra, dict):
-      val = extra.get(key)
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-      return int(val)
-  return 0
-
-
 def usage_counts(usage: Any) -> tuple[int, int, int, int]:
   """Returns (prompt, cached, cache written, output) tokens of a reply's usage.
 

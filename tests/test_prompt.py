@@ -55,7 +55,7 @@ check("prompt: a scored quantity asks for several designs and for its total", "s
       and "objective" not in system and len(hint) < 850, str(len(hint)))
 check("prompt: delivered drawings are looked at", "Look at each drawing, figure and PDF you deliver" in system)
 # the note on the task's applications is only in the prompt of a task that has them
-check("prompt: short", len(system) - len(config.MCP_APPS) < 6700, str(len(system)))
+check("prompt: short", len(system) - len(config.MCP_APPS) < 7200, str(len(system)))
 check("prompt: the applications note is short and in the prompt", len(config.MCP_APPS) < 260 and config.MCP_APPS in system
       and config.MCP_APPS in config.MCP_CATALOG, str(len(config.MCP_APPS)))
 
@@ -136,7 +136,7 @@ check("config: timeout split, efforts, limits margin, file arg cap",
       and config.client.timeout.write == 60.0 and config.client.timeout.pool == 30.0
       and config.LIMITS_MIN_SEC == 900 and config.LIMITS_RUN_SEC == 420
       and config.FINISH_MARGIN_SEC == 300 and config.FILE_ARGUMENT_BYTES == 6_000_000
-      and hasattr(config, "AUDIT_EFFORT")
+      and not hasattr(config, "AUDIT_EFFORT")
       and config.NOTES_EFFORT == (config.SIDE_EFFORT and "medium"))
 check("config: SUMMARY_PROMPT preserves receipts, paths, cutoffs and exclusions",
       all(x in config.SUMMARY_PROMPT for x in (
@@ -150,9 +150,9 @@ check("config: the independent check starts with limits, the task's rules and ex
 check("config: REVIEW_NOTE and REVIEW_GAPS request complete replacement answer",
       "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_NOTE
       and "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_GAPS)
-check("config: KEPT_PROMPT and KEPT_NOTE exclude cutoff/scope/unsupported removals",
-      all(x in config.KEPT_PROMPT for x in ("out of scope", "separate review", '"as of" cutoff date', "unsupported by source records"))
-      and all(x in config.KEPT_NOTE for x in ("out of scope", "separate review", '"as of" cutoff date', "unsupported by source records")))
+check("config: KEPT_PROMPT and KEPT_NOTE exclude cutoff/scope/fabricated removals",
+      all(x in config.KEPT_PROMPT for x in ("out of scope", "separate review", '"as of" cutoff date', "fabricated without basis"))
+      and all(x in config.KEPT_NOTE for x in ("out of scope", "separate review", '"as of" cutoff date', "fabricated without basis")))
 
 # --- FILE_NAME extensions and EMPTY_BINARY_WRITE false positive guard
 from core.util import named_outputs

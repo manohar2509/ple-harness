@@ -162,6 +162,7 @@ class Context:
       r"|\[the image is saved at [^\n]*\]"
       r"|\[this exact call has given this same result [^\n]*\]"
       r"|\[\d+ minutes left\][^\n]*"
+      r"|\[call \d+[^\n]*\]"
       r"|\[basis[^\n]*\]"
       r"|Your reply hit the \d+-token output limit;[^\n]*)\Z"
   )
@@ -360,22 +361,34 @@ class Context:
       return
     held = [len(m["content"][n]["image_url"]["url"]) for m in self.messages for n in image_parts(m)]
     new = sum(len(url) for _, url in self.pending_images)
-    if held:
-      text_bytes = len(json.dumps(self.messages, ensure_ascii=False).encode("utf-8")) - sum(held)
-      tools_bytes = len(json.dumps(getattr(self, "tools", []), ensure_ascii=False).encode("utf-8"))
-      max_hold = IMAGE_HOLD
-      if self.context_window:
-        max_hold = max(1, min(IMAGE_HOLD, (self.compact_at() // 2) // max(1, IMAGE_TOKENS)))
-      room = max(0, min(IMAGE_HOLD_CHARS, getattr(self, "image_room", IMAGE_HOLD_CHARS), REQUEST_BYTES - (1 << 20) - text_bytes - tools_bytes))
-      if len(held) + len(self.pending_images) > max_hold or sum(held) + new > room:
-        keep, size = 0, new
-        half_count = max(1, max_hold // 2)
-        for chars in reversed(held):
-          size += chars
-          if size > room // 2 or keep + len(self.pending_images) >= half_count:
-            break
-          keep += 1
-        self.drop_old_images(max(keep, min(KEEP_IMAGES, half_count) if size <= room else 0))
+    text_bytes = len(json.dumps(self.messages, ensure_ascii=False).encode("utf-8")) - sum(held)
+    tools_bytes = len(json.dumps(getattr(self, "tools", []), ensure_ascii=False).encode("utf-8"))
+    max_hold = IMAGE_HOLD
+    if self.context_window:
+      max_hold = max(1, min(IMAGE_HOLD, (self.compact_at() // 2) // max(1, IMAGE_TOKENS)))
+    room = max(0, min(IMAGE_HOLD_CHARS, getattr(self, "image_room", IMAGE_HOLD_CHARS), REQUEST_BYTES - (1 << 20) - text_bytes - tools_bytes))
+    if held and (len(held) + len(self.pending_images) > max_hold or sum(held) + new > room):
+      keep, size = 0, new
+      half_count = max(1, max_hold // 2)
+      for chars in reversed(held):
+        size += chars
+        if size > room // 2 or keep + len(self.pending_images) >= half_count:
+          break
+        keep += 1
+      # Only floor at KEEP_IMAGES if those held images plus new images actually fit in room.
+      floor = min(KEEP_IMAGES, half_count)
+      if sum(held[-floor:]) + new > room if floor else True:
+        floor = keep
+      self.drop_old_images(max(keep, floor if size <= room else 0))
+    if new > room:
+      # Cap incoming batch so a single first batch cannot exceed REQUEST_BYTES.
+      kept_new, used_new = [], 0
+      for label, url in self.pending_images:
+        if kept_new and used_new + len(url) > room:
+          break
+        kept_new.append((label, url))
+        used_new += len(url)
+      self.pending_images = kept_new
     content = [{"type": "text", "text": "Images from view_image:"}]
     for label, url in self.pending_images:
       content.append({"type": "text", "text": label})
@@ -616,13 +629,28 @@ class Context:
 
     held = self.messages[:cut]
     notes, fault = None, ""
+    notes_prompt = held + [{"role": "user", "content": self.compaction_limits() + self.todo_note() + "\n\n" + SUMMARY_PROMPT
+                            + "\n\nReply directly in plain text with the notes only; do not call any tools."}]
     try:
       notes = await self.complete(
-          "none",
-          messages=held
-          + [{"role": "user", "content": self.compaction_limits() + self.todo_note() + "\n\n" + SUMMARY_PROMPT}],
+          "auto",
+          messages=notes_prompt,
           effort=NOTES_EFFORT or None,
       )
+      first_text = visible(notes.text) if notes else ""
+      first_fault = ("the notes called tools" if getattr(notes, "calls", None) else "") or self.notes_fault(notes.finish, first_text)
+      if first_fault and (getattr(notes, "calls", None) or not first_text):
+        # Fall back to tool_choice="none" so gateway plain_fallback/plain_nudge defenses run.
+        retry = await self.complete(
+            "none",
+            messages=notes_prompt,
+            effort=NOTES_EFFORT or None,
+        )
+        retry_text = visible(retry.text) if retry else ""
+        if retry_text and not self.notes_fault(retry.finish, retry_text):
+          notes = retry
+        elif not first_text:
+          notes = retry
     except (OutOfTime, CutOff):
       # the closing summary is next, and is quickest from the prompt as it stands
       await self.session.log("context: no time left for notes")
@@ -635,6 +663,8 @@ class Context:
     ) as exc:
       fault = f"the notes failed ({str(exc)[:200]})"
     text = visible(notes.text) if notes else ""
+    if getattr(notes, "calls", None) and not fault:
+      fault = "the notes called tools"
     fault = fault or self.notes_fault(notes.finish, text)
     calls: list[str] = []  # the calls since the model's last notes, when the code lists them
     if fault:
@@ -653,16 +683,37 @@ class Context:
     # Notes are an index of decisions, not the canonical source. Keep the exact
     # removed messages (call IDs, receipts, signed fields and image labels
     # included) in task scratch before replacing any of them.
+    prev_archive_bytes = getattr(self.session, "_context_archive_bytes", 0)
+    prev_archive_keys = set(getattr(self, "_evidence_archives", {}))
     history = await self.save_evidence(
         json.dumps(self.messages[self.pinned:cut], ensure_ascii=False), ".json"
     )
     if history is None:
       return await keep_turns("context: exact history could not be saved; keeping the turns")
+
+    async def rollback_history() -> None:
+      key = (history["sha256"], ".json")
+      if key in prev_archive_keys:
+        return
+      removed = False
+      try:
+        res = await self.session.exec(f"rm -f {json.dumps(history['path'])}", 15)
+        removed = not (isinstance(res, dict) and (res.get("ok") is False or res.get("exit_code", 0) or res.get("timed_out")))
+      except Exception:  # pylint: disable=broad-exception-caught
+        removed = False
+      if removed:
+        getattr(self, "_evidence_archives", {}).pop(key, None)
+        cur_bytes = getattr(self.session, "_context_archive_bytes", prev_archive_bytes)
+        self.session._context_archive_bytes = max(0, cur_bytes - int(history.get("bytes") or 0))
+        if getattr(self.session, "_context_archive_bytes", 0) < ARCHIVE_BYTES:
+          self.session._context_archive_quota_logged = False
+
     archives = list(getattr(self, "_history_archives", [])) + [history]
     index_path, notes_path = self._context_paths()
     try:
       await self.session.write_file(index_path, json.dumps(archives))
     except taskbridge.TaskError:
+      await rollback_history()
       return await keep_turns("context: history index could not be saved; keeping the turns")
     images_stripped = any(
         isinstance(m.get("content"), list)
@@ -718,6 +769,7 @@ class Context:
     if after >= before * 0.95:
       # a replacement that does not make the request smaller is not a compaction
       self.messages, self.notes_texts = backup, kept_notes
+      await rollback_history()
       return await keep_turns(f"context: the notes would not shrink the request ({before} to {after} tokens), so the turns are kept")
     try:
       await self.session.write_file(
@@ -774,7 +826,7 @@ class Context:
         record = self.view_of(text) or (await self.save_evidence(text) if len(text) > 200 else None)
         if text.startswith("[context evidence;"):
           text = text.split("\n", 1)[-1]  # an earlier cut: the pointer is given below
-        text = re.sub(r"\n\[\d+ minutes left\][^\n]*\Z", "", text)
+        text = re.sub(r"\n(?:\[\d+ minutes left\]|\[call \d+|\[?\d+% of the time is used)[^\n]*\Z", "", text)
         line = (f"- {called.get(m.get('tool_call_id'), 'a call')} -> {one_line(text, 160)}"
                 + (f" [all of it: {record['path']}]" if record else ""))
       else:

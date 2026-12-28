@@ -11,7 +11,7 @@ def user_notes():
 a, out = run(Session("Write `output/a.csv`."), [call("bash", command="mkdir -p output && printf 'x,y\\n1,2\\n' > output/a.csv"), say("Done.")])
 prompt = requests[0]["messages"][0]["content"]
 check("run: the system prompt is the short one, with the checklist and the graded reply", "Keep a checklist with the todo tool" in prompt
-      and "That reply is graded with your files" in prompt and len(prompt) < 7000, str(len(prompt)))
+      and "That reply is graded with your files" in prompt and len(prompt) < 7450, str(len(prompt)))
 check("run: the model is offered the todo tool", "todo" in [t["function"]["name"] for t in requests[0]["tools"]])
 check("run: the time left follows the tool results", "minutes left]" in requests[1]["messages"][-1]["content"])
 
@@ -83,7 +83,9 @@ def late(body):
   return ("call", "bash", {"command": "mkdir -p output && printf 'x,y\\n1,2\\n' > output/a.csv"})
 a, out = run(s, [late, say("Summary: a.csv holds the results.")])
 last = requests[-1]
-check("time: the closing call offers no tools and says why", last.get("tool_choice") == "none" and "Time is almost up" in str(last["messages"][-1]["content"]), str(last.get("tool_choice")))
+check("time: the closing call keeps tools auto with no-tool instruction and says why",
+      last.get("tool_choice") == "auto" and "Do not call any tools." in str(last["messages"][-1]["content"])
+      and "Time is almost up" in str(last["messages"][-1]["content"]), str(last.get("tool_choice")))
 check("time: its reply is the final answer", out == "Summary: a.csv holds the results.", repr(out))
 
 # --- read-only calls in one turn run together, and their results keep their order

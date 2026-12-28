@@ -179,12 +179,14 @@ for size, path in sorted(found, key=primary_key):
         full += f"\n[TRUNCATED at {COPY_LIMIT} characters: the original is longer]\n"
     whole = text
     text = text[:LIMIT]
-    if written + len(full) > quota:
+    full_bytes = len(full.encode("utf-8", "replace"))
+    if written + full_bytes > quota:
         room = max(quota - written, 0)
         marker = "\n[TRUNCATED: extraction quota reached; inspect the original]\n"
-        full = full[:max(0, room - len(marker))] + marker[:room]
+        full = full.encode("utf-8", "replace")[:max(0, room - len(marker))].decode("utf-8", "ignore") + marker[:room]
+        full_bytes = len(full.encode("utf-8", "replace"))
         cut = True
-    written += len(full)
+    written += full_bytes
     copy = os.path.join(out, rel + ".txt")
     try:
         os.makedirs(os.path.dirname(copy), exist_ok=True)

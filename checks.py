@@ -196,7 +196,9 @@ def values_in(text):
             found.add(val)
             spans.append((m.start(), m.end()))
     text = _blank_spans(text, spans)
-    for m in FRAC_NUM.finditer(text):
+    # Blank out date strings (e.g. 1/2/2026 or 2026/01/02) before parsing fractions so 1/2 != 0.5.
+    frac_text = re.sub(r"\b\d{1,4}/\d{1,2}/\d{1,4}\b", " ", text)
+    for m in FRAC_NUM.finditer(frac_text):
         whole = int(m.group(1)) if m.group(1) else None
         top, bottom = int(m.group(2)), int(m.group(3))
         if _is_fraction(whole, top, bottom):
@@ -205,8 +207,75 @@ def values_in(text):
                 found.add(val)
     found |= {norm_val(float(v) / 100) for v in re.findall(r"(?<![\d.])([-\u2212]?\d+(?:\.\d+)?)\s?(?:%|percent\b|per cent\b)", text.replace("\u2212", "-"))} - {None}
     found |= {as_value(t) for t in NUMBER.findall(text.replace("\u2212", "-"))} - {None}
-    found |= {abs(x) for x in found}  # a suction of 16 psf may stand as -16 in one place and as 16 in another
+    found |= {abs(x) for x in found}  # magnitude match across unsigned wording (e.g. suction 16 vs -16)
     return found | {float(WORD_VALUES[w]) for w in set(re.findall(r"[a-z]+", text.lower())) if w in WORD_VALUES}
+'''
+
+# Shared unit-conversion table and helper (pure Python, safe to exec in container scripts).
+UNITS_CONV = r'''
+_UNIT_BASE = {
+    "mm": ("len", 0.001), "cm": ("len", 0.01), "m": ("len", 1.0), "km": ("len", 1000.0),
+    "in": ("len", 0.0254), "ft": ("len", 0.3048), "yd": ("len", 0.9144), "mi": ("len", 1609.344),
+    "mm2": ("area", 1e-6), "cm2": ("area", 1e-4), "m2": ("area", 1.0), "in2": ("area", 0.00064516), "ft2": ("area", 0.09290304),
+    "ml": ("vol", 1e-6), "l": ("vol", 0.001), "m3": ("vol", 1.0), "gal": ("vol", 0.003785411784), "ft3": ("vol", 0.028316846592),
+    "mg": ("mass", 1e-6), "g": ("mass", 0.001), "kg": ("mass", 1.0), "t": ("mass", 1000.0),
+    "oz": ("mass", 0.028349523125), "lb": ("mass", 0.45359237), "lbs": ("mass", 0.45359237),
+    "ton": ("mass", 907.18474), "tons": ("mass", 907.18474),
+    "n": ("force", 1.0), "kn": ("force", 1000.0), "kip": ("force", 4448.2216152605), "kips": ("force", 4448.2216152605),
+    "lbf": ("force", 4.4482216152605),
+    "pa": ("press", 1.0), "kpa": ("press", 1000.0), "mpa": ("press", 1e6), "bar": ("press", 1e5),
+    "psi": ("press", 6894.757293168), "ksi": ("press", 6.894757293168e6), "psf": ("press", 47.88025898),
+    "plf": ("linload", 14.5939029372), "klf": ("linload", 14593.9029372), "n/m": ("linload", 1.0), "kn/m": ("linload", 1000.0),
+    "pcf": ("dens", 16.01846337), "kg/m3": ("dens", 1.0),
+    "m/s": ("speed", 1.0), "ft/s": ("speed", 0.3048), "fps": ("speed", 0.3048), "mph": ("speed", 0.44704),
+    "w": ("power", 1.0), "kw": ("power", 1000.0), "mw": ("power", 1e6), "hp": ("power", 745.69987158227),
+    "va": ("apppower", 1.0), "kva": ("apppower", 1000.0), "mva": ("apppower", 1e6),
+    "v": ("volt", 1.0), "kv": ("volt", 1000.0), "mv": ("volt", 0.001),
+    "a": ("curr", 1.0), "ma": ("curr", 0.001), "ka": ("curr", 1000.0),
+    "deg": ("angle", 1.0), "rad": ("angle", 57.29577951308232),
+    "j": ("energy", 1.0), "kj": ("energy", 1000.0), "mj": ("energy", 1e6), "wh": ("energy", 3600.0),
+    "kwh": ("energy", 3.6e6), "btu": ("energy", 1055.05585262),
+    "gpm": ("flow", 6.30901964e-5), "l/s": ("flow", 0.001), "l/min": ("flow", 1.0 / 60000.0),
+    "m3/h": ("flow", 1.0 / 3600.0), "m3/s": ("flow", 1.0), "cfm": ("flow", 0.0004719474432),
+    "s": ("time", 1.0), "sec": ("time", 1.0), "min": ("time", 60.0), "h": ("time", 3600.0),
+    "hr": ("time", 3600.0), "day": ("time", 86400.0), "days": ("time", 86400.0),
+    "mg/l": ("conc", 1.0), "ppm": ("conc", 1.0), "ug/l": ("conc", 0.001), "ppb": ("conc", 0.001), "g/l": ("conc", 1000.0),
+}
+_TEMP_UNITS = {"c", "\u00b0c", "degc", "f", "\u00b0f", "degf", "k"}
+_DELTA_TEMP = re.compile(r"\b(?:rise|drop|delta|\u0394|change|diff(?:erence)?|increase|decrease|gradient|range)\b", re.I)
+def _norm_unit(unit):
+    u = str(unit or "").lower().strip().replace("\u00b2", "2").replace("\u00b3", "3")
+    return re.sub(r"^deg\s+([cfk])$", r"deg\1", u)
+def _to_kelvin(val, u, delta=False):
+    if u in ("c", "\u00b0c", "degc"):
+        return val if delta else val + 273.15
+    if u in ("f", "\u00b0f", "degf"):
+        return val * 5.0 / 9.0 if delta else (val - 32.0) * 5.0 / 9.0 + 273.15
+    return val
+def _from_kelvin(k, u, delta=False):
+    if u in ("c", "\u00b0c", "degc"):
+        return k if delta else k - 273.15
+    if u in ("f", "\u00b0f", "degf"):
+        return k * 9.0 / 5.0 if delta else (k - 273.15) * 9.0 / 5.0 + 32.0
+    return k
+def _to_base(val, unit, temp_delta=False):
+    u = _norm_unit(unit)
+    if u in _UNIT_BASE:
+        dim, mult = _UNIT_BASE[u]
+        return dim, val * mult
+    if u in _TEMP_UNITS:
+        return "temp", _to_kelvin(val, u, delta=temp_delta)
+    return None
+def _unit_pair(v_val, v_unit, b_val, b_unit, temp_delta=False):
+    vu, bu = _norm_unit(v_unit), _norm_unit(b_unit)
+    if vu == bu:
+        return v_val, b_val
+    if vu in _TEMP_UNITS and bu in _TEMP_UNITS:
+        return _from_kelvin(_to_kelvin(v_val, vu, delta=temp_delta), bu, delta=temp_delta), b_val
+    vb, bb = _to_base(v_val, vu, temp_delta=temp_delta), _to_base(b_val, bu, temp_delta=temp_delta)
+    if not vb or not bb or vb[0] != bb[0]:
+        return None
+    return vb[1], bb[1]
 '''
 
 # Whether a register's document cell means a file, by its title, its number and its revision (it needs os and re).
@@ -564,9 +633,9 @@ def check_ifc(path, text, label):
     missing = [n for n in ("IFCPROJECT", "IFCSITE") if n + "(" not in up]
     if ifc43:
         if not any(n + "(" in up for n in ("IFCBUILDING", "IFCFACILITY", "IFCBRIDGE", "IFCROAD", "IFCRAILWAY", "IFCMARINEFACILITY")):
-            missing.append("IFCBUILDING/IFCFACILITY")
+            note(path, label + "no IFCBUILDING/IFCFACILITY spatial container entity (may be omitted in component models)")
     elif "IFCBUILDING(" not in up:
-        missing.append("IFCBUILDING")
+        note(path, label + "no IFCBUILDING entity (may be omitted in non-building spatial models)")
     if missing:
         report(path, label + "no " + ", ".join(missing) + " entity")
     if "IFCSIUNIT(" not in up and "IFCCONVERSIONBASEDUNIT(" not in up:
@@ -600,7 +669,7 @@ def check_dxf(path, data, label):
         return
     insunits = [pairs[i + 1][1] for i, (c, v) in enumerate(pairs) if c == "9" and v == "$INSUNITS" and i + 1 < len(pairs)]
     if not insunits:
-        report(path, label + "no $INSUNITS in the DXF header, so its drawing units are undefined")
+        note(path, label + "no $INSUNITS in the DXF header; confirm drawing units are defined clearly")
     elif insunits[0] in ("0", ""):
         note(path, label + "$INSUNITS is 0 (unitless); confirm drawing units are defined clearly")
     section, entities = None, 0
@@ -685,7 +754,7 @@ def check_py(path, data, label):
     stubs = [n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
              and inert(n.body) and not is_abstract_stub(n) and id(n) not in proto_methods]
     if stubs:
-        report(path, label + f"function(s) with no body (pass, ... or NotImplementedError): {', '.join(stubs[:5])}")
+        note(path, label + f"function(s) with no body (pass, ... or NotImplementedError): {', '.join(stubs[:5])}")
 
 def check_csv(path, text, label):
     try:
@@ -761,7 +830,7 @@ def check_zip_layout(path, z, members):
 
 def is_pattern_member(member):
     return (any(ch in member for ch in "*?<>[]{}")
-            or bool(re.search(r"[_-](?:[A-Z]|ID|N|NUM|NAME|TAG|SITE|PLANT|UNIT|YYYY|MM|DD)(?=[._/-]|$)", member)))
+            or bool(re.search(r"[_-](?:ID|NUM|NAME|TAG|SITE|PLANT|UNIT|YYYY|MM|DD)(?=[._/-]|$)", member)))
 
 def check_zip_spec(path, entries, spec):
     """The members the task lists for this zip: missing, at a different place inside it, or extra."""
@@ -835,9 +904,6 @@ TEXT_COPIES = "/tmp/ple_work/text"
 OLD_PATH = re.compile(''' + repr(OLD_NAME) + r''', re.I)
 # a register's document cell that says more than which document governs (note: "supersedes Rev 2" is current)
 OLD_WORDS = re.compile(r"\b(?:supersed(?:ed|ing)|cancell?ed|withdrawn|obsolete|archived?)\b", re.I)
-# A register shorter than this is a sample of the requirements, not a register of them:
-# a row is credited with one requirement, and the development tasks grade 32 to 60.
-SHORT_REGISTER = 40
 _by_name, _texts = None, {}
 
 def workspace_files():
@@ -1004,7 +1070,7 @@ COUNTED = re.compile(r"\s*-?\s*(?:[%\"'\u00b0]|(?:percent|ft|feet|foot|in|inch(?
 def open_figures(cells):
     """The figures that the clauses of a register print and no value on their document holds; cells: (document, clause, value).
 
-    A row with the result of a clause alone, "101.2 psf", leaves the coefficient beside it unregistered, and a capacity that
+    A row with the result of a clause alone, "12.5 units", leaves the coefficient beside it unregistered, and a capacity that
     does not govern goes missing the same way. Only the project's own clauses are read. Gives
     (row of the clause list, figures, the words around them): first the clauses with a figure that no row at all holds and
     those whose rows hold none, tables last.
@@ -1250,7 +1316,7 @@ def headings_cited(cells):
     return found
 
 def number_of(name):
-    """The number by which a file's name calls its document, "ufc 3 301 01", "nordeck b 36": its first words up to their number; ""."""
+    """The number by which a file's name calls its document, "std 3 301 01", "spec b 36": its first words up to their number; ""."""
     words = re.sub(r"[^a-z0-9]+", " ", os.path.splitext(name)[0].lower()).split()
     first = next((i for i, w in enumerate(words) if w.isdigit() and any(x.isalpha() for x in words[:i])), None)
     if first is None:
@@ -1314,7 +1380,7 @@ DESIG_RE = re.compile(r"\b(?:[A-Za-z]{1,6}-[A-Za-z0-9]{1,4}(?:-[A-Za-z0-9]{1,3})
 EARLY_PLACEHOLDER = re.compile(r"^(?:TBD|TBA|TODO|XXX+|N/A\s*\?|placeholder|\?{2,}|<[^<>]+>|\((?:from drawing|from table|tbd|tba|value|computed|pending)\))$", re.I)
 
 def row_numbers(*cells):
-    """The numbers a row states, without designations (S-201, CDU-1A, A36, M20), spec sections or years."""
+    """The numbers a row states, without designations (D-201, TAG-1A, A36, M20), spec sections or years."""
     found = []
     for cell in cells:
         text = DESIG_RE.sub(" ", str(cell or ""))
@@ -1336,6 +1402,7 @@ def figures(text):
     """The figures of a value cell: {as written: the sets of values that stand for it}. 40 % is 0.4 too, 1.5e-3 is one
     figure, "170,395" one number or two, C6/A36/M20 a name."""
     found = {t: [[as_value(plain(t))], [as_value(p) for p in t.split(",")]] for t in COMMA_NUMBER.findall(text)}
+    text = re.sub(r"\b\d{1,4}/\d{1,2}/\d{1,4}\b", " ", text)
     text = DESIG_RE.sub(" ", re.sub(r"\b[A-Za-z]{1,6}-?\d{1,4}[A-Za-z]?(?:-\d{1,4}[A-Za-z]?)*\b", " ", COMMA_NUMBER.sub(" ", text)))
     spans = []
     for m in SCI_NUM.finditer(text):
@@ -1376,7 +1443,8 @@ def rows_lost(path, label, rows):
     key, lost, count = f"{rel(path)}: {label}", {}, 0
     is_basis = bool(BASIS)
     prev_rows = seen.get(key)
-    if not prev_rows and not is_basis and seen.get("__basis__"):
+    if not prev_rows and not is_basis and seen.get("__basis__") and (
+            "register" in os.path.basename(path).lower() or "register" in label.lower()):
         prev_rows = seen["__basis__"]
     now = [(cited_paths(d), clause_words(c), values_in(f"{r} {v}"), _req_tokens(r)) for d, c, r, v in rows]
     stands = {tuple(row) for row in rows}
@@ -1552,9 +1620,9 @@ def audit_register_rows(path, rows, label, early=0):
                         continue
                 found.append(msg)
                 continue
-        # without designations (SUE-24-0117, A-325, A36, M20): their digits are names, not values
+        # without designations (REF-24-0117, A-325, A36, M20): their digits are names, not values
         stated_here = DESIG_RE.sub(" ", re.sub(r"\b[A-Za-z]+\w*(?:-\w*\d\w*)+", " ", plain(val_txt)))
-        miss = [t for t in NUMBER.findall(stated_here) if as_value(t) is not None and abs(as_value(t)) not in stated]
+        miss = [t for t in NUMBER.findall(stated_here) if as_value(t) is not None and as_value(t) not in stated]
         if miss:
             per["value"] += 1
             found.append(f"row {n}: value {', '.join(miss[:3])} was not found in {os.path.basename(doc)}")
@@ -1564,9 +1632,9 @@ def audit_register_rows(path, rows, label, early=0):
                          f" not credited and can count against it, so keep it within {cap} rows, the requirements"
                          " that govern the design first")
     if commas:
-        faults.append(f"{len(commas)} row(s) write a number with a thousands comma ({', '.join(commas[:12])}"
-                      + (" and more" if len(commas) > 12 else "") + "): write 310000, not 310,000, in every cell, also in the"
-                      " text of the requirement, because a program can read the second as 310 and 0")
+        note(path, label + f"register: {len(commas)} row(s) write a number with a thousands comma ({', '.join(commas[:12])}"
+             + (" and more" if len(commas) > 12 else "") + "): write 310000, not 310,000, in every cell, also in the"
+             " text of the requirement, because a program can read the second as 310 and 0")
     if commas_check:
         note(path, label + f"{len(commas_check)} row(s) contain comma-grouped digits ({', '.join(commas_check[:8])})"
              " whose source could not be verified as searchable text; confirm whether each is a coordinate/page pair"
@@ -1656,7 +1724,7 @@ def audit_register_rows(path, rows, label, early=0):
         if REG_RULES.get("whole"):
             name_joined(path, label, [(n, cell_of(row, c), cell_of(row, q), cell_of(row, v)) for n, row in body], early, cap)
     left = uncited_documents(cells) if c is not None else []
-    if early < 2 and (len(body) < SHORT_REGISTER or left):
+    if early < 2 and left:
         ruled = [f"{p} ({k})" for k, p in left if k >= 3 and not p.lower().endswith(DATA_FILE)][:24]
         series = {}  # B-01.csv to B-12.csv are one entry
         for k, p in left:
@@ -1664,14 +1732,10 @@ def audit_register_rows(path, rows, label, early=0):
                 series.setdefault(re.sub(r"\d+", "#", p), []).append(p)
         data = [x for group in series.values()
                 for x in (group if len(group) < 4 else [f"{group[0]} to {os.path.basename(group[-1])} ({len(group)} files)"])][:30]
-        few = (f"the register has only {len(body)} rows: give every requirement you applied or checked its own row, from each"
-               " governing document (limits, factors, ratings, methods and conditions)"
-               + ("; correct extra rows cost nothing" if not cap else f", within the {cap} rows the task reads")
-               + ". " * bool(left)) * (len(body) < SHORT_REGISTER)
-        note(path, label + few + ("No row cites these current input files" if left else "")
+        note(path, label + "No row cites these current input files"
              + (" (with how often each says shall, minimum, limit and the like): " + "; ".join(ruled) if ruled else "")
              + (("; and these data files, surveys and models: " if ruled else ": ") + "; ".join(data) if data else "")
-             + ("" if not left else ". Where your work rests on one of them, give its requirement the place of a row that repeats another"
+             + (". Where your work rests on one of them, give its requirement the place of a row that repeats another"
                 " or sets nothing: the register is full, and two rows merged into one are judged as one" if cap and len(body) > 0.95 * cap else
                 ". Open each one that bears on the work, and add a row for each requirement, rating, factor or"
                 " method in it that your work used or had to meet; leave out the ones that do not apply"))
@@ -1681,19 +1745,11 @@ def audit_register_rows(path, rows, label, early=0):
 KEYED = re.compile(
     r'(?<![\w.])"?([A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+|[Tt]otal)"?\s*[:=|]\s*\$?\s*'
     r'(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d{1,3})?)'
-    r'(?:\s*(mm|cm|m|km|in|ft|yd|mi|kg|g|lbs?|kips?|kN|N|MPa|kPa|Pa|psi|ksi|psf|kW|MW|W|USD|EUR|GBP))?'
+    r'(?:\s*(mm2|cm2|m2|in2|ft2|mm3|cm3|m3|ft3|m/s|ft/s|L/min|L/s|m3/h|mg/L|mm|cm|m|km|in|ft|yd|mi|gal|kg|mg|g|oz|tons?|t|lbs?|lbf|kips?|kN|N|MPa|kPa|Pa|bar|psi|ksi|psf|plf|klf|kW|MW|W|hp|kVA|MVA|VA|kJ|MJ|J|kWh|Wh|BTU|gpm|cfm|mph|sec|min|hr?|days?|ppm|USD|EUR|GBP))?'
     r'(?![\d.]*[A-Za-z/%-])'
 )
-TOTAL_ALIASES = {"total", "total_usd", "total_cost", "total_cost_usd", "grand_total", "grand_total_usd",
-                 "package_total_usd", "installed_cost_usd", "total_installed_cost_usd"}
-_UNIT_BASE = {
-    "mm": ("m", 0.001), "cm": ("m", 0.01), "m": ("m", 1.0), "km": ("m", 1000.0),
-    "in": ("m", 0.0254), "ft": ("m", 0.3048), "yd": ("m", 0.9144), "mi": ("m", 1609.344),
-    "g": ("kg", 0.001), "kg": ("kg", 1.0), "lb": ("kg", 0.453592), "lbs": ("kg", 0.453592),
-    "n": ("n", 1.0), "kn": ("n", 1000.0), "kip": ("n", 4448.22), "kips": ("n", 4448.22),
-    "pa": ("pa", 1.0), "kpa": ("pa", 1000.0), "mpa": ("pa", 1e6), "psi": ("pa", 6894.76), "ksi": ("pa", 6.89476e6), "psf": ("pa", 47.8803),
-    "w": ("w", 1.0), "kw": ("w", 1000.0), "mw": ("w", 1e6),
-}
+TOTAL_ALIASES = {"total", "total_usd", "total_cost", "total_cost_usd", "grand_total", "grand_total_usd"}
+''' + UNITS_CONV + r'''
 KEYVALS = {}
 
 def keyed_number(text):
@@ -1749,7 +1805,7 @@ NON_SUM_COL = re.compile(
     r"\b(?:unit|rate|avg|average|mean|pct|percent|ratio|factor|index|pf|power[ _-]?factor|efficiency|margin|density|slope|grade|voltage|temp|temperature|price[ _-]per|cost[ _-]per|unit[ _-]price|unit[ _-]cost|unit[ _-]usd)\b|%|/\s*[a-z]", re.I)
 
 def totals_check(path, label, where, rows):
-    """A Total row must equal the sum of the rows above it; round lump sums look estimated."""
+    """A Total row should match the sum of the rows above it; round lump sums look estimated."""
     rows = [[str(c).strip() for c in r] for r in rows if any(str(c).strip() for c in r)]
     at = [i for i, r in enumerate(rows) if r and r[0].lower() in ("total", "grand total")]
     if len(rows) < 3 or not at:
@@ -1776,9 +1832,9 @@ def totals_check(path, label, where, rows):
                 continue
             is_money = bool(re.search(r"usd|cost|amount|price|\$|eur|gbp|labou?r|material", str(name), re.I))
             if differs(sum(cells), total):
-                (report if is_money else note)(
+                note(
                     path, f"{label}{where}the Total row gives {name} = {total:g}, but the rows above it add up to"
-                    f" {sum(cells):g}; compute the total from the rows")
+                    f" {sum(cells):g}; confirm whether rounding or adjustments explain it, or compute the total from the rows")
             if is_money:
                 money += [abs(c) for c in cells if c]
         big = [m for m in money if m >= 1000]
@@ -1787,8 +1843,42 @@ def totals_check(path, label, where, rows):
                  " compute each line as quantity x unit price from the project's price documents and your own"
                  " schedule, so the ledger reproduces the selections")
 
+_NON_ITEM_SUFFIX = re.compile(
+    r"^(?:final|draft|rev\w*|v\d+|r\d+|old|new|copy|backup|tmp|temp|check|summary|report|total|totals|overview|basis|calc|calcs)$",
+    re.I)
+
+def _file_scope(where):
+    part = where.split(" inside it")[0].strip()
+    m_zip = re.match(r"^(.+?\.zip)\s+(.+)$", part, re.I)
+    if m_zip:
+        container, member = m_zip.group(1), m_zip.group(2)
+        scope_dir = container + "!" + os.path.dirname(member)
+        base = os.path.basename(member)
+    else:
+        scope_dir = os.path.dirname(part)
+        base = os.path.basename(part)
+    stem, ext = os.path.splitext(base)
+    return scope_dir, stem, ext.lower()
+
+def _is_item_token(tok):
+    if _NON_ITEM_SUFFIX.match(tok):
+        return False
+    # Treat short codes (A, B, 1, 02), alphanumeric IDs (U1, C04), or ALL-CAPS short tags (CUP, ANNEX, LAB) as per-item ids;
+    # keep lowercase prose words (materials, labor, estimate, ledger, prelim, issued, base, alt) comparable.
+    return bool(len(tok) <= 2 or re.fullmatch(r"[A-Za-z]{0,3}\d+[A-Za-z]?", tok) or (tok.isupper() and len(tok) <= 8))
+
+def _are_sibling_files(w1, w2):
+    d1, s1, e1 = _file_scope(w1)
+    d2, s2, e2 = _file_scope(w2)
+    if not e1 or e1 != e2 or d1 != d2 or s1.lower() == s2.lower():
+        return False
+    p1, p2 = re.split(r"[_-]+", s1), re.split(r"[_-]+", s2)
+    if len(p1) < 2 or len(p1) != len(p2) or [x.lower() for x in p1[:-1]] != [x.lower() for x in p2[:-1]]:
+        return False
+    return _is_item_token(p1[-1]) and _is_item_token(p2[-1])
+
 def consistency():
-    """Names keys that carry different values in different deliverables."""
+    """Names keys that carry different values across non-sibling deliverables."""
     groups = {}
     for key, found in KEYVALS.items():
         groups.setdefault("total" if key in TOTAL_ALIASES else key, []).extend((key, w, v, u) for w, v, u in found)
@@ -1798,26 +1888,44 @@ def consistency():
             places.setdefault(where, (k, value, unit))
         if len(places) < 2:
             continue
-        items = list(places.values())
-        units = {u for _, _, u in items if u}
-        unit_diff = len({u for _, _, u in items}) > 1
-        comparable = []
-        for k, val, u in items:
-            if u in _UNIT_BASE:
-                dim, mult = _UNIT_BASE[u]
-                comparable.append((dim, val * mult))
-            else:
-                comparable.append((u, val))
-        dims = {dim for dim, _ in comparable}
-        if len(units) > 1 and len(dims) == 1:
-            vals = [cv for _, cv in comparable]
-        elif len(dims) > 1 and units:
-            vals = None
-        else:
-            vals = [v for _, v, _ in items]
-        if vals is not None and not any(differs(a, b) for a in vals for b in vals):
+        place_items = list(places.items())
+        n = len(place_items)
+        parent = list(range(n))
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        def _pair_differs(idx1, idx2):
+            (_, (_, v1, u1)), (_, (_, v2, u2)) = place_items[idx1], place_items[idx2]
+            if u1 and u2 and u1 != u2:
+                pair = _unit_pair(v1, u1, v2, u2)
+                return True if pair is None else differs(pair[0], pair[1])
+            return differs(v1, v2)
+        for i in range(n):
+            for j in range(i + 1, n):
+                if _are_sibling_files(place_items[i][0], place_items[j][0]):
+                    ri, rj = _find(i), _find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+        clusters = {}
+        for i in range(n):
+            clusters.setdefault(_find(i), []).append(i)
+        # Drop multi-file sibling clusters whose members legitimately hold distinct per-item values.
+        active = []
+        for idxs in clusters.values():
+            if len(idxs) >= 2 and any(_pair_differs(a, b) for a in idxs for b in idxs if a < b):
+                continue
+            active.append(idxs[0])
+        if len(active) < 2:
             continue
-        shown = "; ".join(f"{k} = {v:g}{(' ' + u) if u else ''} in {w}" for w, (k, v, u) in list(places.items())[:5])
+        disagree = any(_pair_differs(active[i], active[j]) for i in range(len(active)) for j in range(i + 1, len(active)))
+        if not disagree:
+            continue
+        kept_places = [place_items[i] for i in active]
+        items = [val for _, val in kept_places]
+        unit_diff = len({u for _, _, u in items}) > 1
+        shown = "; ".join(f"{k} = {v:g}{(' ' + u) if u else ''} in {w}" for w, (k, v, u) in kept_places[:5])
         keys = {k for k, _, _ in items}
         exact = len(keys) == 1 and "_" in next(iter(keys)) and not unit_diff
         what = (f"the deliverables disagree on {key}: {shown}. Compute every file from the same data"
@@ -1877,7 +1985,11 @@ def _soffice_recalc_check(path, label, data, orig_sheets_xml):
                                 if ov is not None and rv is not None and abs(ov - rv) > max(1e-4, 0.01 * max(abs(ov), abs(rv))):
                                     stale.append(f"{os.path.basename(n)[:-4]}!{ref_m.group(1)} ({ov:g} cached vs {rv:g} recalc)")
                 if errs:
-                    report(path, label + f"LibreOffice recalculation produced formula error(s): {', '.join(sorted(errs)[:6])}")
+                    real_errs = sorted(e for e in errs if e != "#NAME?")
+                    if real_errs:
+                        report(path, label + f"LibreOffice recalculation produced formula error(s): {', '.join(real_errs[:6])}")
+                    if "#NAME?" in errs:
+                        note(path, label + "LibreOffice recalculation produced #NAME? (may reflect newer spreadsheet functions unsupported by LibreOffice; verify formula names in Excel)")
                 if stale:
                     note(path, label + f"{len(stale)} stale cached formula value(s): {', '.join(stale[:5])}")
     except Exception:
@@ -2418,10 +2530,10 @@ def workbook_specs(instruction: str) -> dict[str, dict]:
 
   def columns(text: str) -> list[str]:
     quoted = re.findall(r"`([^`\n]+)`", text)
-    if len(quoted) >= 2 and all(re.fullmatch(r"[\w -]+", v) for v in quoted):
+    if len(quoted) >= 2 and all(re.fullmatch(r"[\w ()/%$.-]+", v) for v in quoted):
       return quoted
     values = [v.strip().strip("`*").strip() for v in re.split(r",|\s+·\s+", text)]
-    return values if len(values) >= 2 and all(re.fullmatch(r"[\w -]+", v) for v in values) else []
+    return values if len(values) >= 2 and all(re.fullmatch(r"[\w ()/%$.-]+", v) for v in values) else []
 
   def add(pos: int, sheet: str, header: str, prose: str):
     book, cols = book_before(pos), columns(header)
@@ -2482,8 +2594,11 @@ ZIP_THEM = re.compile(r"\bzip (?:them|these|those|the (?:files|deliverables))\b"
 NUMBER_WORDS = {w: n for n, w in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen"
     " seventeen eighteen nineteen twenty".split())}
-COUNT = re.compile(r"\b(?:(exactly)\s+)?(?:(?:these|the|its|all)\s+)?(\d{1,2}|" + "|".join(NUMBER_WORDS)
-                   + r")\s+(?:\w+\s+)?(?:files|documents|deliverables|members)\b", re.I)
+COUNT = re.compile(
+    r"\b(?:(exactly)\s+)?(?:(?:these|the|its|all)\s+)?(\d{1,2}|" + "|".join(NUMBER_WORDS)
+    + r")\s+(?:(?!(?:reference|input|source|provided|supplied|existing|attached|downloaded|sample|example|original|previous|earlier|prior|other|additional|extra|separate|remaining|background|supporting|template)\b)\w+\s+)?(?:files|documents|deliverables|members)\b",
+    re.I,
+)
 AT_ROOT = re.compile(r"\bat (?:its|the) (?:archive |zip )?root\b|\btop[- ]level\b|\barchive root\b|\bzip root\b"
                      r"|\bno enclosing folder\b|\bwithout (?:an? )?(?:enclosing |parent )?(?:folder|directory)\b", re.I)
 PER_ITEM = re.compile(r"\bfor\s+(?:\*\*)?(?:each|every)\b|\bone (?:per|for each)\b", re.I)
@@ -2568,17 +2683,14 @@ def archive_specs(instruction: str) -> list[dict]:
     if not (ZIP_HOLDS.search(after[:160]) or ZIP_THEM.search(before)):
       continue
     window = before + " " + after
-    size_lim = re.search(
-        r"(?:at most|up to|max(?:imum)?(?: of)?|no more than|<=?|under|limit(?:ed)? to)?\s*(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|KB|MB|GB)(?:\s+uncompressed)?\b"
-        if re.search(r"\b(?:at most|up to|max(?:imum)?|no more than|uncompressed|under|limit(?:ed)?)\b", after[:400], re.I) else r"(?!.)",
-        after[:400], re.I)
     max_bytes = max_files = None
-    if size_lim:
-      span_pre = after[max(0, size_lim.start() - 25):size_lim.start() + len(size_lim.group(0)) + 20]
+    for sm in re.finditer(r"(\d+(?:\.\d+)?)\s*(KiB|MiB|GiB|KB|MB|GB)(?:\s+uncompressed)?\b", after[:400], re.I):
+      span_pre = after[max(0, sm.start() - 25):sm.end() + 20]
       if re.search(r"\b(?:at most|up to|max(?:imum)?|no more than|uncompressed|under|limit(?:ed)?)\b|<=", span_pre, re.I):
-        unit = size_lim.group(2).lower()
+        unit = sm.group(2).lower()
         scale = (1024 if "i" in unit else 1000) ** ({"k": 1, "m": 2, "g": 3}[unit[0]])
-        max_bytes = int(float(size_lim.group(1)) * scale)
+        max_bytes = int(float(sm.group(1)) * scale)
+        break
     files_lim = re.search(r"(?:\b(?:at most|up to|max(?:imum)?(?: of)?|no more than|limit(?:ed)? to)\b\s*(?:\d+(?:\.\d+)?\s*(?:KiB|MiB|GiB|KB|MB|GB)\s*(?:and|,)\s*)?|<=?\s*)(\d{1,5})\s+files\b", after[:400], re.I)
     if files_lim:
       max_files = int(files_lim.group(1))

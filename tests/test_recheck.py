@@ -508,7 +508,9 @@ class FromTheRegister(unittest.TestCase):
     self.assertIn("L02 | the task | A feeder shall not exceed 90 m\n", told)
     self.assertIn("| Standard.pdf, 4.2 | Supports at most 3 m apart | 3 m\n    clause: Feeders are supported every 3 m or less.", told)
     self.assertIn("No feeder in the plant room", told)
-    self.assertNotIn("Labor rate", told)
+    listed = recheck.verdicts.limit_list(self.agent.limits_report, [], base.TASK)
+    by_word = {i["words"]: i["worth"] for i in listed}
+    self.assertLess(by_word["Labor rate, minimum"], by_word["No feeder in the plant room"])  # money ranks below physical limits
 
 
 if __name__ == "__main__":

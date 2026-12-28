@@ -66,7 +66,9 @@ left_out = set(json.loads(left_out))
 SHOWN, SHOWN_MORE = (int(n) for n in (sys.argv[7] if len(sys.argv) > 7 else "220,220").split(","))
 LONG = 60000    # characters: longer reference documents hold few clauses that matter
 MAX_OWN = 150000  # above this, treat as reference material even without standard keywords
-REF_STD = re.compile(r"(?:^|[/._ -])(?:ufc|ufgs|cfr|ecfr|asce|nfpa|ibc|imc|ipc|ashrae|ieee|faa|ansi|aisc|aci|astm|asme|awwa|osha|api|std|big)(?:$|[/._ -]|\d)", re.I)
+REF_STD = re.compile(
+    r"(?:^|[/._ -])(?:ufc|ufgs|cfr|ecfr|asce|nfpa|ibc|imc|ipc|ashrae|ieee|faa|ansi|aisc|aci|astm|asme|awwa|osha|api|std"
+    r"|iso|iec|en|bs|eurocode|csa|ul|fm|smacna|aashto|sdi|sji|aisi|aws)(?:$|[/._ -]|\d)", re.I)
 REF_DIR = re.compile(r"(^|/)(?:ref(?:erence)?s?|standards?|std|codes?|rules?|regulations?|statutes?)(/|$)", re.I)
 CLOSEST = 60    # clauses taken from each long document by the task's words
 READ = 6_000_000
@@ -500,7 +502,7 @@ for doc in sorted(long_ones):
             whole[doc] |= set(re.findall(PART + r",? (?:of|to|in) (?:the )?$", before_span))
     ids = {clause for clause, _ in held[doc]}
     ruled = 3 * sum(bool(re.match(r"\d+\.\d+\(", c)) for c in ids) > len(ids)
-    if ruled:  # a regulation is cited by its own numbers, 29 CFR 1926.754(e)(3), whatever its file is called
+    if ruled:  # a regulation cited by its own structured numbering, whatever its file is called
         near = {n for n in re.findall(r"(?<![\d.])\d{1,4}\.\d{1,4}(?:\([A-Za-z0-9]{1,4}\))+", papers)
                 + re.findall(r"(?:C\.?F\.?R\.?|\u00a7)\s*(?:Part\s*)?(\d{1,4}\.\d{1,4})(?![\d(])", papers) if n in ids}
     fullest = {}

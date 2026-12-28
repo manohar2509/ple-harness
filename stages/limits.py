@@ -38,7 +38,7 @@ from core.util import unwrap
 # may take, where the report goes, the folder of text copies, the prose extensions (JSON), the task text.
 LIMITS_SCRIPT = r'''
 import ast, csv, hashlib, html, io, json, os, re, signal, subprocess, sys, tokenize, zipfile
-OLD_NAME = ''' + repr(OLD_NAME) + '\n' + checks.XLSX_ROWS + checks.NUMBERS + checks.CLAUSES + checks.WORDED + r'''
+OLD_NAME = ''' + repr(OLD_NAME) + '\n' + checks.XLSX_ROWS + checks.NUMBERS + checks.UNITS_CONV + checks.CLAUSES + checks.WORDED + r'''
 root, mark, checker, seconds, report_path, text_dir, prose, instruction = sys.argv[1:9]
 manifest_path = sys.argv[9] if len(sys.argv) > 9 else ""
 basis_path = sys.argv[10] if len(sys.argv) > 10 else ""
@@ -104,20 +104,45 @@ inside = {os.path.basename(m) for held in members.values() for m in held}
 def own_tool(n):
     return kind(n) in {".py", ".sh", ".ipynb", ".js", ".log", ".tmp", ".pyc"} and not re.search(
         r"(?<![\w.-])" + re.escape(n) + r"(?![\w.-])", instruction)
-named = [n for n in (os.path.basename(p) for p in files if p not in members) if not own_tool(n)] + sorted(inside)
+loose_files = [p for p in files if p not in members and not own_tool(os.path.basename(p))]
+loose_counts, zip_counts, mem_paths_by_bn = {}, {}, {}
+for p in loose_files:
+    bn = os.path.basename(p)
+    loose_counts[bn] = loose_counts.get(bn, 0) + 1
+for p in members:
+    bn = os.path.basename(p)
+    zip_counts[bn] = zip_counts.get(bn, 0) + 1
+for held in members.values():
+    for m in held:
+        mem_paths_by_bn.setdefault(os.path.basename(m), set()).add(m)
+colliding_bn = ({bn for bn, c in loose_counts.items() if c > 1}
+                | {bn for bn, ps in mem_paths_by_bn.items() if len(ps) > 1})
+colliding_zip = {bn for bn, c in zip_counts.items() if c > 1}
+def file_id(p):
+    bn = os.path.basename(p)
+    return os.path.relpath(p, root) if bn in colliding_bn else bn
+def zip_id(p):
+    bn = os.path.basename(p)
+    return os.path.relpath(p, root) if bn in colliding_zip else bn
+def member_id(z, m):
+    bn = os.path.basename(m)
+    return f"{zip_id(z)}!{m}" if bn in colliding_bn else bn
+loose_ids = [file_id(p) for p in loose_files]
+member_ids = [member_id(z, m) for z, held in members.items() for m in held]
+named = loose_ids + sorted(set(member_ids))
 measured = sorted({n for n in named if kind(n) and kind(n) not in PROSE})
+measured_set = set(measured)
 report["files"] = measured[:12]
 # where each of them is: keyed by full relative path to avoid basename collisions, emitted cleanly
 where = {}
 for z, held in members.items():
     rz = os.path.relpath(z, root)
     for m in held:
-        where[f"{rz}!{m}"] = (os.path.basename(m), f"{rz}, member {m}")
-for p in files:
-    if p not in members:
-        rp = os.path.relpath(p, root)
-        where[rp] = (os.path.basename(p), rp)
-seen_paths = [desc for _, (bn, desc) in sorted(where.items()) if bn in set(measured)]
+        where[f"{rz}!{m}"] = (member_id(z, m), f"{rz}, member {m}")
+for p in loose_files:
+    rp = os.path.relpath(p, root)
+    where[rp] = (file_id(p), rp)
+seen_paths = [desc for _, (ident, desc) in sorted(where.items()) if ident in measured_set]
 report["paths"] = seen_paths[:40]
 for p in files:
     try:
@@ -169,7 +194,7 @@ clean_source, code_literals = _code_without_comments_or_docstrings(source)
 # a library, a command it starts); a folder of the same name elsewhere does not count
 WRAP = r"""
 import json, os, runpy, sys
-real_map, names = json.loads(os.environ.pop('LIMITS_REALPATHS')), json.loads(os.environ.pop('LIMITS_NAMES'))
+real_map, names, full_ids = json.loads(os.environ.pop('LIMITS_REALPATHS')), json.loads(os.environ.pop('LIMITS_NAMES')), json.loads(os.environ.pop('LIMITS_IDS'))
 seen = set()
 out = os.open(os.environ.pop('LIMITS_SEEN'), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
 def mark(name):
@@ -188,13 +213,16 @@ def hook(event, args):
             if real in real_map:
                 mark(real_map[real])
             elif os.path.basename(path) in names:
-                mark(os.path.basename(path))  # the same file, unpacked or copied to a scratch folder
+                mark(os.path.basename(path))  # unique file, unpacked or copied to a scratch folder
             elif '.cpython' in path:
                 for n in names:
                     if n.endswith('.py') and n[:-3] + '.cpython' in path:
                         mark(n)
         elif event in ('subprocess.Popen', 'os.system'):
             text = str(args[:2])
+            for ident in full_ids:
+                if ident in text:
+                    mark(ident)
             for n in names:
                 if n in text:
                     mark(n)
@@ -213,11 +241,17 @@ state = lambda p: (os.path.getmtime(p), os.path.getsize(p)) if os.path.exists(p)
 before = {p: state(p) for p in files}
 real_map = {}
 for p in files:
-    bn = os.path.basename(p)
-    if bn in measured or p in members:
-        real_map[os.path.realpath(p)] = bn
+    if p in members:
+        real_map[os.path.realpath(p)] = zip_id(p)
+    else:
+        ident = file_id(p)
+        if ident in measured_set:
+            real_map[os.path.realpath(p)] = ident
+everything_ids = sorted(measured_set | {zip_id(p) for p in members})
+unique_names = sorted(n for n in everything_ids if "/" not in n and "!" not in n and n not in colliding_bn and n not in colliding_zip)
+full_ids = sorted(n for n in everything_ids if "/" in n or "!" in n)
 env = dict(os.environ, LIMITS_SEEN=seen_path, PYTHONDONTWRITEBYTECODE="1",
-           LIMITS_REALPATHS=json.dumps(real_map), LIMITS_NAMES=json.dumps(sorted(set(measured) | {os.path.basename(p) for p in members})))
+           LIMITS_REALPATHS=json.dumps(real_map), LIMITS_NAMES=json.dumps(unique_names), LIMITS_IDS=json.dumps(full_ids))
 with open(out_path, "wb") as out, open(err_path, "wb") as err:
     run = subprocess.Popen(["python3", "-c", WRAP, checker], cwd=root, env=env, stdin=subprocess.DEVNULL,
                            stdout=out, stderr=err, start_new_session=True)
@@ -358,20 +392,62 @@ ALLOWS = re.compile(r"\b(?:may|might|can|could|allow\w*|permit\w*|permissible|ex
 # which side of its number a limit's words allow; "" when they are not clear
 UPPER = re.compile(r"\bnot (?:to )?exceed|\b(?:not?|nor) (?:more|greater|larger|longer|higher|wider|over)\b|\bat most\b|\bmax(?:imum)?\b|\bup to\b|\u2264|<=", re.I)
 LOWER = re.compile(r"\b(?:not?|nor) (?:less|fewer|smaller|lower|under|closer)\b|\bat least\b|\bmin(?:imum)?\b|\u2265|>=", re.I)
-AGAINST = re.compile(r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*(?:%|[A-Za-z\u00b0\u00b2\u00b3/]{1,10})?\s*(?:against|vs\.?|versus|compared (?:to|with)|[<>]=?|\u2264|\u2265)"
-                     r"\s*(?:the |a |its |limit |bound |of |min(?:imum)? |max(?:imum)? )*(-?\d+(?:\.\d+)?)(?![\w.]*\d)", re.I)
-def worst_pair(worst):
-    """The value and the bound that a line prints for its worst item, or None."""
-    found = [(worst.get("value"), worst.get("bound"))] if isinstance(worst, dict) else AGAINST.findall(plain(short(worst, 400)))
-    pair = [as_value(str(x).replace(",", "")) for x in found[0]] if len(found) == 1 else [None]
-    return None if None in pair else pair
+_VAL_NUM = r"-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?"
+_VAL_UNIT = r"(%|deg\s?[CFK]|\u00b0\s?[CFK]|[A-Za-z\u00b0\u00b2\u00b3/]{1,10}(?:[23\u00b2\u00b3](?:/[A-Za-z]+)?)?|[A-Za-z]+[23\u00b2\u00b3](?:/[A-Za-z]+)?)"
+AGAINST = re.compile(rf"(?<![\w.])({_VAL_NUM})\s*{_VAL_UNIT}?\s*(?:against|vs\.?|versus|compared (?:to|with)|[<>]=?|\u2264|\u2265)"
+                     rf"\s*(?:the |a |its |limit |bound |of |min(?:imum)? |max(?:imum)? )*(?:[<>]=?|\u2264|\u2265)?\s*({_VAL_NUM})\s*{_VAL_UNIT}?(?![\w.]*\d)", re.I)
+_ONE_QTY = re.compile(rf"({_VAL_NUM})\s*{_VAL_UNIT}?", re.I)
+def _raw_pair(worst):
+    if isinstance(worst, dict):
+        vm = _ONE_QTY.search(plain(str(worst.get("value", ""))).replace(",", ""))
+        bm = _ONE_QTY.search(plain(str(worst.get("bound", ""))).replace(",", ""))
+        if not vm or not bm:
+            return None
+        return (vm.group(1), vm.group(2) or "", bm.group(1), bm.group(2) or "")
+    found = AGAINST.findall(plain(short(worst, 400)))
+    return found[0] if len(found) == 1 else None
+def worst_pair(worst, limit=""):
+    """The value and the bound that a line prints for its worst item (converted to matching units if given), or None."""
+    pair_raw = _raw_pair(worst)
+    if not pair_raw:
+        return None
+    v, b = as_value(str(pair_raw[0]).replace(",", "")), as_value(str(pair_raw[2]).replace(",", ""))
+    if v is None or b is None:
+        return None
+    vu, bu = (pair_raw[1] or "").strip(), (pair_raw[3] or "").strip()
+    if vu and bu and _norm_unit(vu) != _norm_unit(bu):
+        conv = _unit_pair(v, vu, b, bu, temp_delta=bool(_DELTA_TEMP.search(limit)))
+        if conv is None:
+            return None
+        return list(conv)
+    return [v, b]
+def _worst_pair_raw_bound(worst):
+    pair_raw = _raw_pair(worst)
+    if not pair_raw:
+        return None
+    return as_value(str(pair_raw[2]).replace(",", "")), (pair_raw[3] or "").strip()
 def side_of(limit):
     """1 where the limit's words set a greatest value, -1 a least one, 0 where they are not clear."""
     return bool(UPPER.search(limit)) - bool(LOWER.search(limit))
 def beyond(limit, worst):
     """Whether the worst item, as the checker prints it, stands on the wrong side of the limit's own number."""
-    side, pair = side_of(limit), worst_pair(worst)
-    if not side or not pair or abs(pair[1]) not in values_in(limit):
+    side, pair = side_of(limit), worst_pair(worst, limit)
+    rb = _worst_pair_raw_bound(worst)
+    if not side or not pair or not rb:
+        return False
+    raw_bound, raw_bu = rb
+    in_lim = values_in(limit)
+    matched = raw_bound in in_lim or abs(raw_bound) in in_lim
+    if not matched and raw_bu:
+        is_delta = bool(_DELTA_TEMP.search(limit))
+        for lv, lu in _ONE_QTY.findall(plain(limit).replace(",", "")):
+            lv_f = as_value(lv)
+            if lv_f is not None and lu:
+                conv = _unit_pair(raw_bound, raw_bu, lv_f, lu, temp_delta=is_delta)
+                if conv is not None and abs(conv[0] - conv[1]) <= 0.01 * max(1.0, abs(conv[1])):
+                    matched = True
+                    break
+    if not matched:
         return False
     return (pair[0] - pair[1]) * side > 1e-6 * (abs(pair[1]) or 1.0)
 LENGTH = re.compile(
@@ -542,14 +618,16 @@ if code > 0 and not report["fails"]:
 # --- the delivered files it never opened (compiled formats credited only from executable code/literals, not comments/docstrings)
 COMPILED = {".ifc", ".ifczip", ".dwg", ".step", ".stp", ".stl", ".h5", ".hdf5", ".nc", ".db", ".sqlite", ".sqlite3", ".parquet", ".feather",
             ".gpkg", ".shp", ".geojson", ".xml", ".gltf", ".glb"}
-events, everything = set(read(seen_path, 100_000).split("\n")), set(measured) | {os.path.basename(p) for p in members}
+events, everything = set(read(seen_path, 100_000).split("\n")), set(everything_ids)
 lit_text = " ".join(code_literals).lower()
 opened = {n for n in everything if n in events or (kind(n) in COMPILED and (n.lower() in lit_text or kind(n) in lit_text))}
 known = opened | {n for n in everything if n in clean_source}
 unpacks = re.search(r"\b(?:extract(?:all)?|namelist|infolist|unpack_archive|filelist)\b", clean_source)
 for p, held in members.items():
-    if os.path.basename(p) in opened:
-        opened |= {os.path.basename(m) for m in held if unpacks or os.path.basename(m) in clean_source}
+    if zip_id(p) in opened:
+        opened |= {member_id(p, m) for m in held
+                   if unpacks or member_id(p, m) in clean_source
+                   or (os.path.basename(m) not in colliding_bn and os.path.basename(m) in clean_source)}
 report["unread"] = [n for n in measured if n not in opened and "register" not in n.lower() and not none_apply][:10]
 report["blind"] = not known and not none_apply
 
@@ -595,17 +673,18 @@ def on_a_line(doc, every, clauses, numbers, words):
 def parts():
     """The delivered tables, drawings and models, a workbook by its sheets; not the registers, nor a copy beside its zip."""
     found = {}
-    for z, held in [(None, [p for p in files if p not in members])] + list(members.items()):
+    for z, held in [(None, loose_files)] + list(members.items()):
         for name in held:
+            ident = file_id(name) if z is None else member_id(z, name)
             base = os.path.basename(name)
-            if base not in measured or "register" in base.lower():
+            if ident not in measured_set or "register" in base.lower():
                 continue
-            found.setdefault(base, [base])
-            if kind(base) == ".xlsx" and len(found[base]) == 1:
+            found.setdefault(ident, [ident])
+            if kind(base) == ".xlsx" and len(found[ident]) == 1:
                 try:
                     data = open(name, "rb").read() if z is None else zipfile.ZipFile(z).read(name)
                     sheets = [s for s, table in xlsx_rows(zipfile.ZipFile(io.BytesIO(data))).items() if len(table) > 1 and "register" not in s.lower()]
-                    found[base] = [f"{base} {s}" for s in sheets] or [base]
+                    found[ident] = [f"{ident} {s}" for s in sheets] or [ident]
                 except Exception:
                     pass
     return [part for held in found.values() for part in held]
@@ -874,12 +953,37 @@ class Limits:
   def weaker_tests(self, report: dict[str, Any]) -> list[str]:
     """What the checker tested before and tests no longer, or against an easier bound: worth one look."""
     now, before = report.get("limits_summary") or {}, self.limits_history or {}
-    gone = [old["limit"] for key, old in before.items() if key not in now and old["tested"]]
-    weaker = [f"no line any more: {limit[:120]}" for limit in gone] if len(now) < len(before) else []  # else only reworded
-    for key, new in now.items():
-      old = before.get(key)
-      if not old:
+    _syn = {"maximum": "max", "minimum": "min", "feet": "ft", "foot": "ft", "inches": "in", "inch": "in",
+            "meters": "m", "metres": "m", "meter": "m", "metre": "m", "pounds": "lb", "lbs": "lb"}
+    def _toks(text: str) -> set[str]:
+      return {_syn.get(t, t) for t in re.findall(r"[a-z]{2,}", (text or "").lower())
+              if t not in {"the", "and", "for", "per", "not", "all", "are", "with", "that", "from", "must", "shall"}}
+    added = [(k, v, _toks(v.get("limit") or "")) for k, v in now.items() if k not in before]
+    used_added: set[str] = set()
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    gone: list[str] = []
+    for key, old in before.items():
+      if key in now:
+        pairs.append((old, now[key]))
         continue
+      if not old.get("tested"):
+        continue
+      old_tok = _toks(old.get("limit") or "")
+      best = None
+      if old_tok:
+        for ak, av, atok in added:
+          if ak in used_added or not atok:
+            continue
+          j = len(old_tok & atok) / len(old_tok | atok)
+          if j >= 0.6 and (best is None or j > best[0]):
+            best = (j, ak, av)
+      if best is not None:
+        used_added.add(best[1])
+        pairs.append((old, best[2]))  # still check coverage/bound regressions on reworded match
+      else:
+        gone.append(old["limit"])
+    weaker = [f"no line any more: {limit[:120]}" for limit in gone]
+    for old, new in pairs:
       if new["tested"] < 0.5 * old["tested"]:
         weaker.append(f"{new['limit'][:90]}: tested on {new['tested']:g} items, {old['tested']:g} before")
       if old["side"] and len(old["bounds"]) == len(new["bounds"]) == 1 and (new["bounds"][0] - old["bounds"][0]) * old["side"] > 0:

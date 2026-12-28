@@ -210,7 +210,33 @@ def shown(path, given=()):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def supplied(root, since):
+def _moved_in(p, root, manifest):
+    if not manifest:
+        return False
+    files = manifest.get("files", {}) if isinstance(manifest, dict) else {}
+    try:
+        sz = os.path.getsize(p)
+        if sz > 20_000_000:
+            return False
+        rel = os.path.relpath(p, root)
+        if rel.startswith(".."):
+            return False
+        was = files.get(rel)
+        if was is None:
+            return bool(manifest.get("complete"))
+        if was[0] != sz:
+            return True
+        import hashlib
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        return was[1] != h.hexdigest()
+    except OSError:
+        return False
+
+
+def supplied(root, since, manifest=None):
     """The GlobalIds of the parts in the models the task supplied: how they meet is not the worker's doing."""
     ids = set()
     input_dirs = {"input", "inputs", "supplied", "reference", "existing", "source", "sources"}
@@ -224,7 +250,8 @@ def supplied(root, since):
             rel_parts = [seg.lower() for seg in os.path.relpath(p, root).split(os.sep)[:-1]]
             in_input = any(seg in input_dirs for seg in rel_parts) and not any(seg in output_dirs for seg in rel_parts)
             try:
-                if (os.path.getmtime(p) <= since or in_input) and os.path.getsize(p) < 300_000_000:
+                is_new = os.path.getmtime(p) > since or _moved_in(p, root, manifest)
+                if (not is_new or in_input) and os.path.getsize(p) < 300_000_000:
                     with open(p, encoding="latin-1") as f:
                         ids.update(re.findall(r"=\s*IFC\w+\s*\(\s*'([0-9A-Za-z_$]{22})'", f.read(), re.I))
             except OSError:
@@ -232,7 +259,7 @@ def supplied(root, since):
     return ids
 
 
-def delivered(root, mark, instruction, limit=None):
+def delivered(root, mark, instruction, limit=None, manifest=None):
     """The models the task wrote, and the scripts it names as deliverables that write one."""
     since = os.path.getmtime(mark) if os.path.exists(mark) else 0
     models, scripts = [], []
@@ -240,7 +267,7 @@ def delivered(root, mark, instruction, limit=None):
         dirs[:] = sorted(d for d in dirs if d not in {".git", "node_modules", "__pycache__", ".venv", "venv"})
         for n in sorted(names):
             p = os.path.join(folder, n)
-            if os.path.islink(p) or os.path.getmtime(p) <= since:
+            if os.path.islink(p) or (os.path.getmtime(p) <= since and not _moved_in(p, root, manifest)):
                 continue
             if n.lower().endswith(".ifc"):
                 models.append(p)
@@ -264,18 +291,25 @@ def main(argv):
         return 0
     if argv[:1] == ["--report"]:
         out, root, mark, instruction = argv[1:5]
+        manifest = None
+        if len(argv) > 5 and argv[5]:
+            try:
+                with open(argv[5]) as f:
+                    manifest = json.load(f)
+            except (OSError, ValueError):
+                manifest = None
         report = {"state": "ran", "models": []}
         try:
             import ifcopenshell, ifcopenshell.geom  # noqa: F401
         except Exception as exc:
             report["state"] = f"no ifcopenshell here ({type(exc).__name__})"
         else:
-            all_files = delivered(root, mark, instruction)
+            all_files = delivered(root, mark, instruction, manifest=manifest)
             files = all_files[:MAX_MODELS]
             if len(all_files) > MAX_MODELS:
                 report["skipped"] = [os.path.relpath(p, root) for p in all_files[MAX_MODELS:]]
                 report["warning"] = f"{len(all_files) - MAX_MODELS} model(s) skipped after limit of {MAX_MODELS}"
-            given = supplied(root, os.path.getmtime(mark)) if files and os.path.exists(mark) else set()
+            given = supplied(root, os.path.getmtime(mark), manifest=manifest) if files and os.path.exists(mark) else set()
             for p in files:
                 held = {"file": os.path.relpath(p, root)}
                 try:
@@ -317,7 +351,7 @@ if __name__ == "__main__":
 '''
 
 
-def report_command(root: str, mark: str, instruction: str) -> str:
+def report_command(root: str, mark: str, instruction: str, manifest_path: str = "/tmp/ple_work/start_manifest.json") -> str:
   """The shell command that tests the delivered models and writes the report to REPORT_PATH."""
-  args = " ".join(shlex.quote(a) for a in (REPORT_PATH, root, mark, (instruction or "")[:60000]))
+  args = " ".join(shlex.quote(a) for a in (REPORT_PATH, root, mark, (instruction or "")[:60000], manifest_path))
   return f"rm -f {REPORT_PATH}; CONTACTS_BUILD_SEC={MODEL_RUN_SEC} python3 {TOOL_PATH} --report {args}"

@@ -140,8 +140,7 @@ class Intake:
     except taskbridge.TaskError as exc:
       await self.session.log(f"preflight skipped: {exc}")
       return
-    byte_header = re.match(r"^\d+ bytes\n", task_text)
-    body = task_text[byte_header.end():] if byte_header else task_text
+    body = task_text
     if not task_text.startswith("error"):
       self.__dict__.setdefault("preflight_shown", set()).add(task_file)
       self.brief_text = getattr(self, "brief_text", "") + "\n" + body[:24_000]

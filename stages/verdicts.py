@@ -35,10 +35,11 @@ from typing import Any
 import checks
 from config import LIMITS_AGREE
 
-# numbers, clause numbers and document names are read as the scripts in the task container read them
+# numbers, clause numbers, units and document names are read as the scripts in the task container read them
 _shared: dict[str, Any] = {"re": re, "os": os}
-exec(checks.NUMBERS + checks.CLAUSES + checks.DOC_NAMES + checks.WORDED, _shared)  # noqa: S102 - constants of this repository
-values_in, as_value, plain = _shared["values_in"], _shared["as_value"], _shared["plain"]
+exec(checks.NUMBERS + checks.UNITS_CONV + checks.CLAUSES + checks.DOC_NAMES + checks.WORDED, _shared)  # noqa: S102 - constants of this repository
+values_in, as_value, plain, _unit_pair, _DELTA_TEMP = (
+    _shared["values_in"], _shared["as_value"], _shared["plain"], _shared["_unit_pair"], _shared["_DELTA_TEMP"])
 clause_words, same_clause, stands_for = _shared["clause_words"], _shared["same_clause"], _shared["stands_for"]
 worded_rule, all_names, cites = (_shared[n] for n in ("worded_rule", "all_names", "cites"))
 
@@ -59,7 +60,7 @@ METHOD = re.compile(
 # what is about money or working time says nothing of what is built
 MONEY = re.compile(
     r"\$|\b(?:usd|dollars?|costs?|pric(?:e|es|ed|ing)|mark-?ups?|profit|surety|bond (?:rates?|premium)|escalation|overhead (?:rate|percent)|wages?|labou?r|fringe"
-    r"|tax(?:es)?|mobili[sz]ation|surcharges?|crews?|man-?hours?|(?-i:MH)|contingency|rental|invoices?|subcontract\w*|payroll)\b", re.I)
+    r"|tax(?:es)?|mobili[sz]ation|surcharges?|crews?|man-?hours?|(?-i:MH)(?!-?\d)|contingency|rental|invoices?|subcontract\w*|payroll)\b", re.I)
 PRICES = re.compile(r"\b(?:wages?|cost estimat\w*|fuel prices?|price lists?|pricing|rate schedule)\b", re.I)  # titles of papers on nothing else
 # what a line of the worker's checker says of the papers themselves is the file check's business
 PAPERS = re.compile(r"\b(?:files?|sheets?|columns?|headers?|rows?|register|workbook|formulas?|zip|reports?|template)\b", re.I)
@@ -143,8 +144,14 @@ def limit_list(report: dict[str, Any], clauses: list[dict[str, Any]], instructio
   for row in clauses:
     if isinstance(row, dict) and row.get("doc") and row.get("clause"):
       listed.setdefault(row["doc"], []).append(row)
-  found = [{"source": "the task", "words": flat(rule), "figures": "", "clause": "", "worth": 9.0} for rule in report.get("task_rules", [])
-           if not MONEY.search(rule) or values_in(rule) - {0.0} and (BOUNDS.search(rule) or FORBIDS.search(rule))]
+  found = []
+  for rule in report.get("task_rules", []):
+    is_money = bool(MONEY.search(rule))
+    has_bound = bool(values_in(rule) - {0.0} and (BOUNDS.search(rule) or FORBIDS.search(rule)))
+    if not is_money:
+      found.append({"source": "the task", "words": flat(rule), "figures": "", "clause": "", "worth": 9.0})
+    elif has_bound:
+      found.append({"source": "the task", "words": flat(rule), "figures": "", "clause": "", "worth": 5.0})
   tasked, held, asked, parts = [word_set(f["words"]) for f in found], [], word_set(instruction), set(ITEMS.findall(instruction))
   for doc, clause, words, value in report.get("register", []):
     own, figures = flat(f"{words} {value}"), values_in(value) - {0.0}
@@ -152,22 +159,27 @@ def limit_list(report: dict[str, Any], clauses: list[dict[str, Any]], instructio
     if not why and FILE.search(doc) and not _papers(doc, listed):
       why = "project"  # a file of the task without numbered clauses, such as a log of questions and answers
     held.append((doc, clause_words(clause)))
-    if not about_money(own, text) and not PRICES.search(doc) and binds(own, text, figures):
-      said, forbids = word_set(own), bool(FORBIDS.search(own) or worded_rule(own))
-      limits = bool(figures and BOUNDS.search(own) or METHOD.search(own))
-      worth = (2 * (limits or forbids) + (limits and forbids) / 2 + (why in ("project", "cited")) + len(said & asked) / max(1, len(said))
-               + bool(parts & set(ITEMS.findall(own))) / 2)
+    if not PRICES.search(doc) and binds(own, text, figures):
+      if about_money(own, text):
+        # Cost and labor bounds rank below physical/safety limits so they never crowd them out,
+        # while still getting checked on cost- or resource-focused tasks.
+        worth = 0.5
+      else:
+        said, forbids = word_set(own), bool(FORBIDS.search(own) or worded_rule(own))
+        limits = bool(figures and BOUNDS.search(own) or METHOD.search(own))
+        worth = (2 * (limits or forbids) + (limits and forbids) / 2 + (why in ("project", "cited")) + len(said & asked) / max(1, len(said))
+                 + bool(parts & set(ITEMS.findall(own))) / 2)
       found.append({"source": flat(f"{doc}, {clause}"), "words": flat(words), "figures": flat(value), "clause": excerpt(text, figures), "worth": worth})
   every = all_names(r[0] for r in report.get("register", []))
   for line in (report.get("limits_summary") or {}).values():
     source, words = re.sub(r"(?i)^(?:the )?task(?:\.md)?$", "the task", flat(line.get("source"))), flat(line.get("limit"))
     said = word_set(words)
-    if (MONEY.search(words) or PAPERS.search(words) or not line.get("tested") or not (BOUNDS.search(words) or FORBIDS.search(words))
+    if (PAPERS.search(words) or not line.get("tested") or not (BOUNDS.search(words) or FORBIDS.search(words))
         or any(cites(source, doc, own, every) for doc, own in held)):
       continue
     if any(2 * len(said & t) >= len(said) for t in tasked):
       continue  # a rule of the task that is on the list already
-    found.append({"source": source or "the task", "words": words, "figures": "", "clause": "", "worth": 3.0})
+    found.append({"source": source or "the task", "words": words, "figures": "", "clause": "", "worth": 0.5 if MONEY.search(words) else 3.0})
   if found:
     found.append(dict(AGREE))
   once: list[dict[str, Any]] = []
@@ -183,11 +195,7 @@ def limit_list(report: dict[str, Any], clauses: list[dict[str, Any]], instructio
 
 
 def about_money(own: str, clause: str) -> bool:
-  """Whether a requirement is about prices and working time: by its own words, or by those of its clause.
-
-  A register can put "bottom-up estimate with the local quotes" for a clause on wages, markups and profit.
-  One such row sent the check on Gemini through the wage and price papers for half of its reading.
-  """
+  """Whether a requirement is mainly about prices, labor or working time rather than physical limits."""
   return bool(MONEY.search(own)) or len({m[0].lower().rstrip("s") for m in MONEY.finditer(clause)}) > 3
 
 
@@ -225,9 +233,9 @@ SAID_AS = {"MEET": "MEETS", "MET": "MEETS", "PASS": "MEETS", "PASSES": "MEETS", 
            "DIFFER": "DIFFERS", "N/A": "NONE", "NA": "NONE", "NOT": "NONE", "UNKNOWN": "OPEN", "UNCLEAR": "OPEN"}
 CLOSE = 0.03  # less room than this share of the bound is tight
 _NUMBER = r"(?:(?:\d+[ -])?\d+/\d+|\d+(?:\.\d+)?)\s*[a-z%]*(?:/[a-z\d.]+)*"
-# figures that set no bound themselves: "0.006 lb/cmil x 2", "36 x 24 in", and "h / 400", whose value the checker works out
+# figures that set no bound themselves: "0.006 units/m x 2", "36 x 24 in", and "h / 400", whose value the checker works out
 WORKED_OUT = re.compile(rf"(?<![\w.]){_NUMBER}(?:\s*(?:[x\u00d7*]|times)\s*(?:{_NUMBER}|(?=[(a-z])))+|\b[a-z]\s*/\s*\d+\b", re.I)
-# numbers that name a place in a document, "listed in 1.4" or "see PWS 5.1", or a standard, "UFS 3-701-01"
+# numbers that name a place in a document, "listed in 1.4" or "see SEC 5.1", or a standard, "STD 3-701-01"
 REFERS = re.compile(
     r"\b(?:in|of|see|per|clause|section|sec\.?|table|note|rfp)\s+(?:(?-i:[A-Z][A-Z0-9-]{1,11})\s+){0,2}\d+(?:\.\d+)+"
     r"(?![\d%]|\s*(?:%|percent|ft|feet|in|inch\w*|[kcm]?m|kips?|k|lbs?|[pk]s[fi]|plf|k?N|[kMG]?Pa|h|min|s|days?)\b)"
@@ -239,7 +247,7 @@ CASE = re.compile(r"\b(?:where|when|if|then|unless|needs?|requires?)\b", re.I)  
 # sizes whose number falls as the thing gets thicker, "8 AWG" or "22 gage", and "#8", which is a wire or a bar: they do not compare as numbers
 GAUGE = re.compile(r"\d\s*-?\s*(?:awg|ga(?:u?ge)?)\b|#\s*\d|\bawg\s*#?\s*\d", re.I)
 UNITS = {"feet": "ft", "foot": "ft", "'": "ft", "inches": "in", "inch": "in", '"': "in", "degrees": "deg", "degree": "deg", "\u00b0": "deg",
-         "percent": "%", "pct": "%", "pounds": "lb", "lbs": "lb", "lbf": "lb", "metres": "m", "meters": "m", "metre": "m", "meter": "m",
+         "percent": "%", "pct": "%", "pounds": "lb", "lbs": "lb", "metres": "m", "meters": "m", "metre": "m", "meter": "m",
          "amps": "a", "amperes": "a", "kips": "kip", "millimetres": "mm", "millimeters": "mm"}
 
 
@@ -305,7 +313,7 @@ def quantity(cell: str) -> tuple[str, float, str] | None:
   if len(found) != 1 or GAUGE.search(text) or re.search(r"\d\s*[/:x^]\s*\d|\de[-+]?\d", text, re.I):
     return None
   before, _, after = text.partition(found[0])
-  unit = re.match(r"\s*(?!m(?:in|ax)imum)([a-z%\u00b0'\"]+(?:/[a-z]+)?)", after.lower())  # 90 min is a time, 36 in min a bound
+  unit = re.match(r"\s*(?!m(?:in|ax)imum)(deg\s?[cfk]|[a-z%\u00b0'\"]+[23\u00b2\u00b3]?(?:/[a-z0-9]+)?)", after.lower())  # 90 min is a time, 36 in min a bound
   low = f" {before} {after[unit.end():] if unit else after} ".lower()
   if re.search(r"<|\u2264|\bmax|at most|(?:not|no) (?:more|exceed|over|greater|longer|above)|up to|within", low):
     sign = "<="
@@ -313,16 +321,22 @@ def quantity(cell: str) -> tuple[str, float, str] | None:
     sign = ">="
   else:
     sign = "=" if "=" in before or "exactly" in low else ""
-  name = unit[1] if unit else ""
+  name = (unit[1].replace("\u00b2", "2").replace("\u00b3", "3") if unit else "")
+  name = re.sub(r"^deg\s+([cfk])$", r"deg\1", name)
   return sign, float(found[0]), UNITS.get(name, name)
 
 
 def room(row: dict[str, str]) -> float | None:
   """The share of the bound that a line's own numbers leave free, below 0 where they break it; None where they do not compare."""
   value, bound = quantity(row["value"]), quantity(row["bound"])
-  if not value or not bound or not bound[0] or value[2] != bound[2] or not bound[1] or CASE.search(row["bound"]):
+  if not value or not bound or not bound[0] or CASE.search(row["bound"]):
     return None
-  over = (value[1] - bound[1]) / abs(bound[1])
+  is_delta = bool(_DELTA_TEMP.search(f"{row.get('bound', '')} {row.get('why', '')} {row.get('item', '')}"))
+  pair = _unit_pair(value[1], value[2], bound[1], bound[2], temp_delta=is_delta)
+  if pair is None or not pair[1]:
+    return None
+  v_num, b_num = pair
+  over = (v_num - b_num) / abs(b_num)
   if abs(over) < 1e-3:
     return 0.0  # the bound itself, as far as a rounded value tells
   return -over if bound[0] == "<=" else over if bound[0] == ">=" else -abs(over)
@@ -386,7 +400,7 @@ def _cited(source: str) -> str:
 
 
 def _names(item: str) -> Any:
-  """The marks that an item goes by, "P3" and "C07-2" in "pull C07-2 up to P3"; without one, its words."""
+  """The marks that an item goes by, "P3" and "A07-2" in "connect A07-2 to P3"; without one, its words."""
   return frozenset(w for w in re.findall(r"(?<![\w.])[A-Za-z][\w-]*", item) if re.search(r"\d", w)) or item
 
 
@@ -400,9 +414,9 @@ def _line(row: dict[str, str], why: bool = False) -> str:
 def _kind(row: dict[str, str]) -> str:
   """What a line asks of the worker: WRONG, TIGHT, DIFFERS, or "" where there is nothing to settle."""
   free = room(row)
-  if row["verdict"] == "BREAKS":
+  if row["verdict"] == "BREAKS" or row["verdict"] == "MEETS" and free is not None and free < 0:
     return "WRONG"
-  if row["verdict"] == "TIGHT" or row["verdict"] == "MEETS" and free is not None and (free < 0 or 0 < free < CLOSE):
+  if row["verdict"] == "TIGHT" or row["verdict"] == "MEETS" and free is not None and 0 < free < CLOSE:
     return "TIGHT"
   return "DIFFERS" if row["verdict"] == "DIFFERS" else ""
 

@@ -25,7 +25,7 @@ import taskbridge
 from typing import Any
 from config import (CONTEXT_TOKENS, CONTINUE_ROUNDS, EFFORT, EFFORT_ORDER, EMPTY_PERSIST, EMPTY_TIME_SHARE,
                     FINISH_CHECK_MIN_SEC, FINISH_MARGIN_SEC, FOLDER_NOTE, LENGTH_EFFORTS, LIMITS_CHECK, MAX_IMAGES, MAX_OUTPUT_TOKENS, MODEL,
-                    NARRATE_ROUNDS, OBJECTIVE_HINT, RESPONSES_MODELS, SETUP, SOLIDS_HINT, SYSTEM, TURN_RESULT_CHARS, UNREAD_KEEP, VIEW_IMAGES, VISION_HINT)
+                    NARRATE_ROUNDS, OBJECTIVE_HINT, RESPONSES_MODELS, SETUP, SOLIDS_HINT, SYSTEM, TOKEN_BUDGET, TURN_RESULT_CHARS, UNREAD_KEEP, VIEW_IMAGES, VISION_HINT)
 from core.actions import Actions, is_read_only
 from core.actions import text_calls_on
 from core.budget import Budget
@@ -304,6 +304,14 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
             "That reply says what you will do next. Do it now by calling your tools; answer only when the"
             " deliverables exist, and then give your complete final answer.")})
         continue
+      limit = EMPTY_PERSIST if left is not None and self.time_total and left > EMPTY_TIME_SHARE * self.time_total else 2
+      if reply.finish == "malformed_function_call" and empty < limit:
+        empty += 1
+        await self.session.log("model returned malformed_function_call; asking for smaller valid tool call")
+        self.messages.append({"role": "user", "content": (
+            "Your last tool call was malformed and did not execute. Retry with valid JSON arguments"
+            " (write large payloads in smaller chunks or via a short script).")})
+        continue
       if text:
         empty = 0
         narration_fallback = ""
@@ -314,7 +322,6 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
           continue
         return await self._exit(self.session.final_message)
       # an empty reply: the run ends on one that follows `limit` empty replies in a row
-      limit = EMPTY_PERSIST if left is not None and self.time_total and left > EMPTY_TIME_SHARE * self.time_total else 2
       if empty >= limit:
         # the model has stopped answering: the finish check gets one look before the run ends
         if visible(head):
@@ -463,8 +470,14 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       turn_chars += len(result)
       self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     left = self.session.time_left()
+    meta_parts = [f"call {self.tool_calls_run}"]
+    if TOKEN_BUDGET and getattr(self, "tokens_used", 0):
+      meta_parts.append(f"{self.tokens_used / 1e6:.1f}/{TOKEN_BUDGET / 1e6:.0f}M tok")
+    meta = f" [{' | '.join(meta_parts)}]"
     if left is not None:
-      self.add_to_last(f"\n[{int(left // 60)} minutes left]" + self.tokens_word() + await self.draft_reminder())
+      self.add_to_last(f"\n[{int(left // 60)} minutes left]{meta}" + self.tokens_word() + await self.draft_reminder())
+    else:
+      self.add_to_last(f"\n{meta.strip()}" + self.tokens_word() + await self.draft_reminder())
     word = await self.basis_word(arguments)
     if word:
       self.add_to_last(word)

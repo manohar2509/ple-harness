@@ -96,25 +96,26 @@ def add(label, name, data):
     first = seen.setdefault(json.dumps(held), label)
     parts.append([label, held, ''] if first == label else [label, None, f'(the same content as {first})'])
 
-for d, dirs, names in os.walk(root):
-    dirs[:] = sorted(x for x in dirs if x not in {'.git', 'node_modules', '__pycache__', '.venv'} and not os.path.join(d, x).startswith(scratch))
-    # a file on its own comes before the zip that holds a copy of it
-    for n in sorted(names, key=lambda n: (n.lower().endswith('.zip'), n)):
-        p = os.path.join(d, n)
-        if os.path.islink(p) or os.path.getmtime(p) <= since or os.path.getsize(p) > 50_000_000:
-            continue
-        label = os.path.relpath(p, root)
-        try:
-            data = open(p, 'rb').read()
-            if n.lower().endswith('.zip'):
-                z = zipfile.ZipFile(p)
-                for i in z.infolist()[:200]:
-                    if not i.is_dir() and i.file_size < 20_000_000:
-                        add(label + '!' + i.filename, i.filename, z.read(i))
-            else:
-                add(label, n, data)
-        except Exception:
-            continue
+for root_arg in [r for r in sys.argv[1].split(os.pathsep) if r]:
+    for d, dirs, names in os.walk(root_arg):
+        dirs[:] = sorted(x for x in dirs if x not in {'.git', 'node_modules', '__pycache__', '.venv'} and not os.path.join(d, x).startswith(scratch))
+        # a file on its own comes before the zip that holds a copy of it
+        for n in sorted(names, key=lambda n: (n.lower().endswith('.zip'), n)):
+            p = os.path.join(d, n)
+            if os.path.islink(p) or os.path.getmtime(p) <= since or os.path.getsize(p) > 50_000_000:
+                continue
+            label = os.path.relpath(p, root) if p.startswith(os.path.abspath(root) + os.sep) else p
+            try:
+                data = open(p, 'rb').read()
+                if n.lower().endswith('.zip'):
+                    z = zipfile.ZipFile(p)
+                    for i in z.infolist()[:200]:
+                        if not i.is_dir() and i.file_size < 20_000_000:
+                            add(label + '!' + i.filename, i.filename, z.read(i))
+                else:
+                    add(label, n, data)
+            except Exception:
+                continue
 
 shown = [b for _, held, _ in parts for b in held or []]
 room = cap - sum(len(label) + len(note) + 12 for label, _, note in parts) - 80 * len(shown)
@@ -371,11 +372,14 @@ class Quality(Recheck):
 
     `user` is a text, or message parts (text and pictures). `effort` "" is the worker's own level.
     """
+    self._last_side_timeout = False
     try:
       reply = await self.complete(
           "none", messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
           effort=effort or None)
     except (OutOfTime, openai.APIError, StreamBadRequest, StreamCut, asyncio.TimeoutError) as exc:
+      if isinstance(exc, (OutOfTime, asyncio.TimeoutError)):
+        self._last_side_timeout = True
       await self.session.log(f"side call failed: {str(exc)[:200] or 'out of time'}")
       return ""
     text = visible(reply.text or "")
@@ -399,7 +403,7 @@ class Quality(Recheck):
         continue
       m = re.match(r"\s*(?:\d{1,3}[.)]|[-*])\s+(.+)", line)
       if m and len(m.group(1).strip()) > 3:
-        asks.append(" ".join(m.group(1).split())[:300])
+        asks.append(" ".join(m.group(1).split())[:600])
     self.asks = asks[:ASK_MAX] if len(asks) > 1 else []
     note = ASKS_NOTE + "\n".join(f"{i}. {a}" for i, a in enumerate(self.asks, 1)) if self.asks else ""
     if stands_in(said, instruction) and not self.scored_words():
@@ -416,10 +420,13 @@ class Quality(Recheck):
 
   async def delivered_text(self, cap: int) -> str:
     """The text of the files the task wrote or changed, cut to `cap` characters; "" when it cannot be read."""
+    roots = [self.root()]
+    if "/app/output" not in roots and self.root() != "/app/output":
+      roots.append("/app/output")
     try:
       result = await self.session.exec(
           f"rm -f {DELIVERED_PATH}; python3 -c " + shlex.quote(DELIVERED_TEXT) + " " + " ".join(shlex.quote(a) for a in (
-              self.root(), START_MARK, SCRATCH_DIR, str(cap), DELIVERED_PATH))
+              ":".join(roots), START_MARK, SCRATCH_DIR, str(cap), DELIVERED_PATH))
           + " 2>/dev/null", self.gate_timeout(120))  # a library's warnings would come back inside the text
       if result.get("timed_out"):
         return ""
@@ -515,7 +522,11 @@ class Quality(Recheck):
     instruction = (self.session.instruction or "")[:budget // 4]
     asks = "\n".join(f"{i}. {a}" for i, a in enumerate(getattr(self, "asks", []), 1))[:3000]
     done = [a for a in getattr(self, "actions", {}).values() if a.get("status") in ("ok", "unknown")]
-    acts = "\n".join(f"- {a.get('tool')} ({a.get('status')}): {str(a.get('result', ''))[:200]}" for a in done[-30:])[:4000]
+    def _fmt_act(a: dict[str, Any], arg_cap: int = 160, res_cap: int = 200) -> str:
+      st = "unknown - may NOT have committed" if a.get("status") == "unknown" else a.get("status")
+      arg_s = f" args={str(a.get('args', ''))[:arg_cap]}" if a.get("args") else ""
+      return f"- {a.get('tool')} ({st}){arg_s}: {str(a.get('result', ''))[:res_cap]}"
+    acts = "\n".join(_fmt_act(a, 140, 180) for a in done[-30:])[:4000]
     unopened = self.unopened_documents()
     listing = "\n".join(f"- {u}" for u in unopened)[:2500]
     reply = answer[:budget // 8]
@@ -532,7 +543,11 @@ class Quality(Recheck):
     pictures = self.review_pictures()
     text = ""
     # should the request fail, a smaller one: no pictures, and half of the documents
-    for look, sources in ((pictures, sources), ([], sources[:len(sources) // 2])) if pictures or sources else (([], ""),):
+    for attempt, (look, sources) in enumerate(((pictures, sources), ([], sources[:len(sources) // 2])) if pictures or sources else (([], ""),)):
+      if attempt:
+        left = self.session.time_left()
+        if getattr(self, "_last_side_timeout", False) or (left is not None and left < 120):
+          break
       system = REVIEW_PROMPT.format(
           limit=REVIEW_MAX, quote=REVIEW_QUOTE if sources or look else "", sources=REVIEW_SOURCES if sources or look else "",
           seen=(REVIEW_SEEN if sources else REVIEW_DRAWN if look else REVIEW_BLIND).format(pictures=REVIEW_PICTURES if look else ""))
@@ -554,11 +569,57 @@ class Quality(Recheck):
         break
     self.reviewed = True  # one look, whatever it finds
     doubts, gaps = [], []
+    cur_kind, cur_parts, in_item, has_basis = "", [], False, False
+
+    def _flush_review_item() -> None:
+      nonlocal cur_kind, cur_parts, in_item, has_basis
+      if cur_parts:
+        joined = " ".join(" ".join(cur_parts).split())
+        if re.search(r"\b(?:CHECK|BASIS):", joined, re.I) and len(joined) >= 12:
+          (gaps if cur_kind.startswith("MISS") else doubts).append(joined[:600])
+      cur_kind, cur_parts, in_item, has_basis = "", [], False, False
+
+    item_start = re.compile(r"^\s*(?:\d{1,2}[.)]\s*|[-*]\s*)?[*_]*([A-Za-z]{3,10})[*_]*:[*_]*\s*(.*)$")
     for line in text.splitlines():
-      # a doubt is a line that names what to check, a gap one that names its basis; a mistyped label ("CONCENG:") still counts
-      m = re.match(r"\s*(?:\d{1,2}[.)]\s*|[-*]\s*)?(?:[*_]*([A-Za-z]{5,10}):[*_]*\s*)?(.{10,}?\b(?:CHECK|BASIS):.*)", line, re.I)
+      stripped = line.strip()
+      if stripped.startswith("#"):
+        _flush_review_item()
+        continue
+      m = item_start.match(line)
       if m:
-        (gaps if (m[1] or "").upper().startswith("MIS") else doubts).append(" ".join(m[2].split())[:600])
+        raw_label = m[1]
+        label_up = raw_label.upper()
+        body = m[2].strip()
+        if label_up in ("CHECK", "BASIS", "WHY") and raw_label.isupper() and in_item:
+          cur_parts.append(f"{label_up}: {body}" if body else f"{label_up}:")
+          if label_up in ("CHECK", "BASIS"):
+            has_basis = True
+          continue
+        if raw_label.isupper() and (label_up.startswith(("CONCE", "MISS")) or (label_up.startswith("CONC") and len(label_up) <= 8)):
+          _flush_review_item()
+          cur_kind, in_item = label_up, True
+          if body:
+            cur_parts.append(body)
+            has_basis = bool(re.search(r"\b(?:CHECK|BASIS):", body, re.I))
+          continue
+        if re.search(r"\b(?:CHECK|BASIS):", body):
+          _flush_review_item()
+          cur_kind, cur_parts, in_item, has_basis = label_up, [body], True, True
+          continue
+      if in_item:
+        if not stripped:
+          if has_basis:
+            _flush_review_item()
+        elif re.match(r"^(?:NONE|DONE)\W*$", stripped, re.I):
+          _flush_review_item()
+        elif has_basis and not re.match(r"^\s{2,}\S", line):
+          _flush_review_item()
+        else:
+          cur_parts.append(stripped)
+      elif re.search(r"^(?:\d{1,2}[.)]\s*|[-*]\s*)?[*_]*(?:CHECK|BASIS):|(?:CONC|MISS)[A-Z]*[*_]*:.*\b(?:CHECK|BASIS):", stripped) and len(stripped) >= 12:
+        cur_kind, cur_parts, in_item, has_basis = "", [re.sub(r"^\s*(?:\d{1,2}[.)]\s*|[-*]\s*)", "", stripped)], True, True
+        _flush_review_item()
+    _flush_review_item()
     doubts, gaps = doubts[:REVIEW_MAX], gaps[:REVIEW_MAX]
     await self.session.log(
         (f"second look: {len(doubts)} doubt(s) and {len(gaps)} gap(s) raised, {len(unopened)} unopened document(s)" if text.strip()
@@ -592,22 +653,40 @@ class Quality(Recheck):
     version = lambda v: f"FILES:\n{v[0][:KEPT_CHARS] or '(none readable)'}\n\nFINAL ANSWER:\n{v[1][:20000]}"
     text = await self.side_text(KEPT_PROMPT, f"REQUESTS:\n{asks}\n\n===== BEFORE =====\n{version(before)}\n\n===== AFTER =====\n{version(now)}")
     asked = dict(enumerate(getattr(self, "asks", []), 1))
-    gone = [(f'on "{asked[int(m[1])][:160]}": ' if int(m[1]) in asked else "") + " ".join(m[2].split())[:400]
-            for m in (re.match(r"\s*(?:[-*]\s*)?(\d{1,3})\s*[:.)]\s*(\S.*)", l) for l in text.splitlines()) if m][:8]
+    gone = []
+    for l in text.splitlines():
+      m = re.match(r"\s*(?:[-*]\s*)?(\d{1,3})\s*[:.)]\s*(\S.*)", l)
+      if not m:
+        continue
+      idx = int(m[1])
+      if asked and idx not in asked:
+        continue
+      gone.append((f'on "{asked[idx][:160]}": ' if idx in asked else "") + " ".join(m[2].split())[:400])
+    gone = gone[:8]
     await self.session.log(f"answers kept: {len(gone)} direct answer(s) lost in the rework of the review" if text.strip()
                            else "answers kept: the comparison gave no answer")
-    return KEPT_NOTE.format(items="\n".join(f"- {g}" for g in gone)) if gone else ""
+    if gone:
+      self.kept_sent = True
+      return KEPT_NOTE.format(items="\n".join(f"- {g}" for g in gone))
+    return ""
 
   async def unanswered_asks(self, answer: str) -> list[str]:
     """The requests the delivered files and the answer leave unanswered, by a check with no other context."""
     asks = getattr(self, "asks", [])
     if not asks or getattr(self, "asks_checked", False):
       return []
+    if getattr(self, "missing_left", ()):
+      return []  # wait until required deliverables exist before spending the one-shot check
     self.asks_checked = True
     files = await self.delivered_text(COVER_CHARS)
     numbered = "\n".join(f"{i}. {a}" for i, a in enumerate(asks, 1))
     done = [a for a in getattr(self, "actions", {}).values() if a.get("status") in ("ok", "unknown")]
-    acts = "\n".join(f"- {a.get('tool')} ({a.get('status')}): {str(a.get('result', ''))[:300]}" for a in done[-40:])
+    acts = "\n".join(
+        f"- {a.get('tool')} ({'unknown - may NOT have committed' if a.get('status') == 'unknown' else a.get('status')})"
+        + (f" args={str(a.get('args', ''))[:160]}" if a.get("args") else "")
+        + f": {str(a.get('result', ''))[:240]}"
+        for a in done[-40:]
+    )
     text = await self.side_text(COVERAGE_PROMPT, (
         f"REQUESTS:\n{numbered}\n\nSUBMITTED FILES:\n{files or '(none readable)'}\n\n"
         f"ACTIONS TAKEN IN THE TASK'S APPLICATIONS:\n{acts or '(none)'}\n\nFINAL ANSWER:\n{answer[:20000]}"))
@@ -686,8 +765,8 @@ class Quality(Recheck):
     kept = [f for f in found if self.faults_told[f] >= FAULT_ROUNDS]
     self.file_faults = self.output_lines(missing) + found
     self.takebacks = min(2, self.takebacks + any(checks.LOST in f for f in self.file_faults))
-    rounds = (FINISH_ROUNDS + bool(self.limits_sent) + self.recheck_sent + bool(self.review_sent) + self.improve_rounds
-              + self.takebacks)
+    rounds = (FINISH_ROUNDS + bool(self.limits_sent) + self.recheck_sent + bool(self.review_sent)
+              + bool(getattr(self, "kept_sent", False)) + self.improve_rounds + self.takebacks)
     items += [f for f in self.file_faults if f not in kept]
     claimed = await self.claimed_missing(text, missing)
     if claimed:

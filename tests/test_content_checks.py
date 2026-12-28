@@ -493,8 +493,8 @@ check("register: a document cell that says 'superseded' is a note",
       any("row 7: the document cell says 'superseded'" in x for x in notes_), str(notes_)[:500])
 check("register: no finding asks to delete a row except for a superseded file",
       not any(checks.re.search(r"\b(delete|remove)\b", x) for x in r) and all("drop" not in x for x in notes_), str(r)[:300])
-check("register: a short register gets a note to register more",
-      any("the register has only 6 rows" in x for x in notes_))
+check("register: a short register gets no arbitrary row-count note",
+      not any("the register has only" in x for x in notes_))
 
 many = ["R%d,EDS-26_rev4.txt,5.3.2,earth ambient,3,K\n" % i for i in range(1, 41)]
 many[0] = "R1,EDS-26_rev4.txt,5.3.2; 5.3.3; 5.4; 5.5,earth ambient,3,K\n"
@@ -543,7 +543,7 @@ check("register: a missing file inside brackets is named alone", "row 7: 'ghost.
 check("register: the digits of a designation are not a value", "row 8" not in audit, audit[:500])
 check("register: a value the document does not hold is still noted", "row 9: value 415000" in audit, audit[:500])
 check("register: the note says it can be wrong and how to write a value", "leave it as it is" in audit and "310000, not $310,000" in audit)
-more = next((x for x in r if "the register has only 8 rows" in x), "")
+more = next((x for x in r if "No row cites" in x), "")
 check("register: current input files no row cites are listed, standards with their requirement words first",
       "project/specs/UFC_3-501-01_2024.txt (" in more and "project/survey/SUE-24-0117_Survey.txt" in more, more[:900])
 check("register: cited and superseded files are not listed", "OBD_basis" not in more and "SUPERSEDED" not in more and "loads.csv" not in more, more[:900])

@@ -20,7 +20,7 @@ from typing import Any
 
 import openai
 import taskbridge
-from config import SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
+from config import LIMITS_RUN_SEC, SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
 from core.gateway import CutOff, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut
 from core.util import drop_tool_markup, usage_counts, visible
 
@@ -105,9 +105,12 @@ class Budget:
       The final summary text, falling back to `self.session.final_message`.
     """
     left = self.session.time_left()
-    # Avoid invoking last_version() -> passes() -> limits.py once inside the
-    # closing margin, where it can consume the remaining time needed to summarize.
-    if left is None or left > max(240.0, getattr(self, "finish_margin", 0.0) + 60.0):
+    # Avoid invoking last_version() -> passes() -> limits.py when it could eat
+    # the time remaining for the closing summary.
+    if left is None or (
+        left > max(240.0, getattr(self, "finish_margin", 0.0) + min(LIMITS_RUN_SEC, 420.0) + 60.0)
+        and "not answering" not in why
+    ):
       try:
         if await self.last_version():  # the files are the last ones that passed, and their answer is complete
           return self.session.final_message
@@ -120,7 +123,7 @@ class Budget:
         "content": (
             f"{why} Stop working now and answer with your final summary: the"
             " direct answers and key results, each deliverable and where it is,"
-            " and anything left unfinished."
+            " and anything left unfinished. Do not call any tools."
         ),
     })
     self.closing = True
@@ -131,18 +134,37 @@ class Budget:
         0 if left is None else max(0.0, left - max(5.0, taskbridge.time_share(left, 30)))
     )
     try:
-      text = drop_tool_markup(visible(
-          (
-              await self.complete(
-                  tool_choice="none",
-                  reserve=reserve,
-                  head="",
-                  effort=SIDE_EFFORT or None,
-              )
-          ).text
-      ))
+      # Keep tool_choice="auto" to preserve the cached prompt prefix; fall back
+      # to "none" only if the model emits tool calls or no visible summary text.
+      reply = await self.complete(
+          tool_choice="auto",
+          reserve=reserve,
+          head="",
+          effort=SIDE_EFFORT or None,
+      )
+      first_text = drop_tool_markup(visible(reply.text))
+      text = first_text
+      left = self.session.time_left()
+      if (getattr(reply, "calls", None) or not first_text) and (left is None or left > 8.0):
+        reserve = (
+            0 if left is None else max(0.0, left - max(5.0, taskbridge.time_share(left, 30)))
+        )
+        try:
+          retry = await self.complete(
+              tool_choice="none",
+              reserve=reserve,
+              head="",
+              effort=SIDE_EFFORT or None,
+          )
+          retry_text = drop_tool_markup(visible(retry.text))
+          if retry_text:
+            text = retry_text
+        except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
+          pass
     except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
       text = ""
+    finally:
+      self.closing = False
     if not text:
       self.termination_reason = "the closing summary could not be completed before stopping"
     return text or self.session.final_message

@@ -158,9 +158,10 @@ class TokenBudget(unittest.TestCase):
     async def stream(messages, tool_choice, *args, **kwargs):
       size = a.message_tokens(messages)
       sizes.append(size)
-      if tool_choice == "none":
-        closing = "token limit" in str(messages[-1]["content"])
-        return said("Closing summary." if closing else "NOTES: the feeder is 350 kcmil, 310 A at 75 C (NEC 310.16). " * 12, used(size, 900))
+      if "token limit" in str(messages[-1]["content"]) and "Stop working now" in str(messages[-1]["content"]):
+        return said("Closing summary.", used(size, 900))
+      if "Reply directly in plain text with the notes only" in str(messages[-1]["content"]):
+        return said("NOTES: the feeder is 350 kcmil, 310 A at 75 C (NEC 310.16). " * 12, used(size, 900))
       n = len(sizes)
       return said("", used(size, 2500), {0: {"id": f"c{n}", "name": "bash", "arguments": '{"command": "echo %d"}' % n}})
 

@@ -43,7 +43,6 @@ MCP_START_WAITS = (3, 6, 12, 24, 48)  # seconds between the attempts to start a 
 _CALL_TIMEOUT: contextvars.ContextVar[int | None] = contextvars.ContextVar("mcp_call_timeout", default=None)
 _READ_RANGE_BYTES = 75_000  # safely below the evaluator's 100 KB exec output cap
 _BASH_SPILL_THRESHOLD = 90_000
-_BASH_READBACK_MAX = 2_000_000
 _BINARY_WRITE_EXTS = frozenset({
     ".xlsx", ".xlsm", ".xls", ".pdf", ".docx", ".docm", ".doc",
     ".pptx", ".pptm", ".ppt", ".ods", ".odt", ".odp",
@@ -162,7 +161,8 @@ TOOLS = [
         timeout_sec={
             "type": "integer",
             "description": (
-                "Stop the command after this many seconds (default 120)."
+                "Stop the command after this many seconds (default 120, up to 600)."
+                " For slow computations, time a small test first or pass a larger timeout."
             ),
         },
     ),
@@ -865,9 +865,70 @@ class Tools:
           "    rm -f \"$__ple_out\"\n"
           "  else\n"
           "    printf '__PLE_SPILL__:%s:%s\\n' \"$__ple_out\" \"${__ple_sz:-0}\"\n"
-          "    head -c 30000 \"$__ple_out\"\n"
-          "    printf '\\n[... spilled %s bytes to %s ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
-          "    tail -c 30000 \"$__ple_out\"\n"
+          "    if command -v python3 >/dev/null 2>&1; then\n"
+          "      python3 - \"$__ple_out\" <<'__PLE_CLIP__'\n"
+          "import glob, os, sys\n"
+          "path = sys.argv[1]\n"
+          "sz = os.path.getsize(path)\n"
+          f"budget = {max(4000, min(TOOL_RESULT_CHARS - 1000, 56000))}\n"
+          "byte_cap = min(80000, budget * 3)\n"
+          "if sz > 20_000_000:\n"
+          "    half_b = max(2000, min(budget // 2, byte_cap // 2))\n"
+          "    with open(path, 'rb') as f:\n"
+          "        h = f.read(half_b).decode('utf-8', 'replace')\n"
+          "        f.seek(max(0, sz - half_b))\n"
+          "        t = f.read(half_b).decode('utf-8', 'replace')\n"
+          "    sys.stdout.write(f'{h}\\n[... {sz} bytes total; full output saved to {path} ...]\\n{t}')\n"
+          "else:\n"
+          "    data = open(path, 'rb').read()\n"
+          "    text = data.decode('utf-8', 'replace').replace('\\r\\n', '\\n')\n"
+          "    if len(text) <= budget and len(data) <= 85000:\n"
+          "        sys.stdout.write(text)\n"
+          "    else:\n"
+          "        lines = text.split('\\n')\n"
+          "        if len(lines) <= 2 or max((len(l) for l in lines), default=0) > budget // 2:\n"
+          "            half_c = budget // 2\n"
+          "            while half_c > 1000 and len(text[:half_c].encode('utf-8')) > byte_cap // 2: half_c = int(half_c * 0.8)\n"
+          "            tail_c = budget - half_c\n"
+          "            while tail_c > 1000 and len(text[-tail_c:].encode('utf-8')) > byte_cap - len(text[:half_c].encode('utf-8')): tail_c = int(tail_c * 0.8)\n"
+          "            h, t = text[:half_c], text[-tail_c:]\n"
+          "            cut = max(0, len(text) - len(h) - len(t))\n"
+          "            sys.stdout.write(f'{h}\\n[... {cut} characters cut; full output saved to {path} ...]\\n{t}')\n"
+          "        else:\n"
+          "            head, used_h, used_hb = [], 0, 0\n"
+          "            for l in lines:\n"
+          "                lb = len(l.encode('utf-8')) + 1\n"
+          "                if head and (used_h + len(l) + 1 > budget // 2 or used_hb + lb > byte_cap // 2): break\n"
+          "                head.append(l); used_h += len(l) + 1; used_hb += lb\n"
+          "            tail, used_t, used_tb = [], 0, 0\n"
+          "            for l in reversed(lines[len(head):]):\n"
+          "                lb = len(l.encode('utf-8')) + 1\n"
+          "                if tail and (used_t + len(l) + 1 > budget - used_h or used_tb + lb > byte_cap - used_hb): break\n"
+          "                tail.append(l); used_t += len(l) + 1; used_tb += lb\n"
+          "            tail.reverse()\n"
+          "            first, last = len(head) + 1, len(lines) - len(tail)\n"
+          "            sys.stdout.write('\\n'.join(head))\n"
+          "            if first <= last:\n"
+          "                sys.stdout.write(f'\\n[... lines {first}-{last} are not shown here ({len(data)} bytes total); read with read_file(path=\"{path}\", start_line={first}) ...]\\n')\n"
+          "            elif tail:\n"
+          "                sys.stdout.write('\\n')\n"
+          "            if tail:\n"
+          "                sys.stdout.write('\\n'.join(tail))\n"
+          "# Prune oldest spilled cmd_*.txt files if cumulative size exceeds 100 MB.\n"
+          "try:\n"
+          "    cmds = sorted(((os.path.getmtime(p), os.path.getsize(p), p) for p in glob.glob(os.path.join(os.path.dirname(path), 'cmd_*.txt')) if p != path))\n"
+          "    total = sz + sum(s for _, s, _ in cmds)\n"
+          "    for _, s, p in cmds:\n"
+          "        if total <= 100_000_000: break\n"
+          "        os.remove(p); total -= s\n"
+          "except OSError:\n"
+          "    pass\n"
+          "__PLE_CLIP__\n"
+          "    else\n"
+          f"      head -c {max(2000, min((TOOL_RESULT_CHARS - 1000) // 2, 28000))} \"$__ple_out\"\n"
+          "      printf '\\n[... %s bytes cut; full output saved to %s ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
+          f"      tail -c {max(2000, min((TOOL_RESULT_CHARS - 1000) // 2, 28000))} \"$__ple_out\"\n"
+          "    fi\n"
           "  fi\n"
           "  exit $__ple_rc\n"
           "fi\n"
@@ -884,37 +945,23 @@ class Tools:
         else ""
     )
     raw_output = result.get("output") or ""
-    spill_match = re.match(r"^__PLE_SPILL__:(\S+):(\d+)\n", raw_output)
+    spill_match = re.match(r"^__PLE_SPILL__:([^:\n]+):(\d+)\n", raw_output)
     if spill_match:
-      path, sz = spill_match.group(1), int(spill_match.group(2))
-      if 0 < sz <= _BASH_READBACK_MAX:
-        try:
-          data = await self.session.read_file(path)
-          raw_output = _decode_text(data)[0]
-          try:
-            await self.session.exec(f"rm -f {shlex.quote(path)}", 15)
-          except taskbridge.TaskError:
-            pass
-          return (
-              "exit code"
-              f" {result['exit_code']}{note}\n{raw_output or '(no output)'}"
-          )
-        except taskbridge.TaskError:
-          pass
       body = raw_output[spill_match.end():]
-      pointer = (
-          f"\n[full output ({sz} bytes) saved to {path}; inspect with"
-          f' read_file(path="{path}", start_line=1) or grep/head/tail]'
+      cut = (
+          f"\n{INCOMPLETE}: the evaluator cut the output; the rest was never received. Narrow the command (grep, head, sed -n) to see it]"
+          if result.get("truncated") else ""
       )
-      return f"exit code {result['exit_code']}{note}\n{body}{pointer}"
-    if result.get("timed_out") and not raw_output:
+      return f"exit code {result['exit_code']}{note}\n{body}{cut}"
+    if result.get("timed_out"):
       try:
+        cmd_tail = f"if [ -s {shlex.quote(spill_out)} ]; then tail -c 40000 {shlex.quote(spill_out)}; fi; " if not raw_output else ""
         partial = await self.session.exec(
-            f"if [ -s {shlex.quote(spill_out)} ]; then tail -c 40000 {shlex.quote(spill_out)}; fi;"
-            f" rm -f {shlex.quote(spill_out)} {shlex.quote(spill_cmd)}",
+            f"{cmd_tail}rm -f {shlex.quote(spill_out)} {shlex.quote(spill_cmd)}",
             15,
         )
-        raw_output = partial.get("output") or ""
+        if not raw_output:
+          raw_output = partial.get("output") or ""
       except taskbridge.TaskError:
         pass
     cut = (
@@ -1193,11 +1240,6 @@ class Tools:
       raise taskbridge.TaskError(f"{path} could not be read whole ({len(data)} of {size} bytes)")
     return data
 
-  async def show_mcp_images(self, name: str, server: Any, result: Any = None) -> list[str]:
-    """Saves the images an MCP result carried and queues them for the model to see."""
-    paths, _, _ = await self._show_mcp_images(name, server, result)
-    return paths
-
   async def _show_mcp_images(self, name: str, server: Any, result: Any = None) -> tuple[list[str], int, list[str]]:
     """Saves MCP images, queues viewable ones, and returns `(paths, shown_count, warnings)`."""
     images = getattr(result, "images", getattr(server, "images", []))
@@ -1294,12 +1336,33 @@ class Tools:
           "st = os.stat(sys.argv[1])\n"
           "open(sys.argv[2] + '.key', 'w').write(f'{st.st_size}:{st.st_mtime_ns}:{st.st_ino}')\n"
       )
+      prune_script = (
+          "import os, sys\n"
+          "d, keep, cap = sys.argv[1], os.path.basename(sys.argv[2]), 100_000_000\n"
+          "groups = {}\n"
+          "for n in os.listdir(d):\n"
+          "    if not n.startswith('drawn_'): continue\n"
+          "    stem, p = n.split('.', 1)[0], os.path.join(d, n)\n"
+          "    if not os.path.isfile(p): continue\n"
+          "    st = os.stat(p)\n"
+          "    t, s, ps = groups.get(stem, (0, 0, []))\n"
+          "    groups[stem] = (max(t, st.st_mtime), s + st.st_size, ps + [p])\n"
+          "total = sum(v[1] for v in groups.values())\n"
+          "for stem, (_, s, ps) in sorted(groups.items(), key=lambda kv: kv[1][0]):\n"
+          "    if total <= cap: break\n"
+          "    if stem == keep: continue\n"
+          "    for p in ps:\n"
+          "        try: os.remove(p)\n"
+          "        except OSError: pass\n"
+          "    total -= s\n"
+      )
       async with lock:
         result = await self.session.exec(
             f"mkdir -p {OUTPUT_DIR} && cd /tmp && if python3 -c {shlex.quote(check_script)} {shlex.quote(source_path)} {shlex.quote(made)}; then :; "
             f"else rm -f {shlex.quote(made)}.*; "
             f"python3 -c {shlex.quote(DRAWING)} {shlex.quote(full)} {shlex.quote(made)} > {shlex.quote(made)}.said 2> {shlex.quote(made)}.err "
             f"&& python3 -c {shlex.quote(save_key_script)} {shlex.quote(source_path)} {shlex.quote(made)} "
+            f"&& python3 -c {shlex.quote(prune_script)} {shlex.quote(OUTPUT_DIR)} {shlex.quote(made)} "
             f"|| {{ python3 -c {shlex.quote(err_script)} {shlex.quote(made)}.err; rm -f {shlex.quote(made)}.said {shlex.quote(made)}.key; exit 1; }}; "
             f"cat {shlex.quote(made)}.said; fi",
             240,

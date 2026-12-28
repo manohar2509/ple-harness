@@ -167,7 +167,8 @@ note = asyncio.run(k.answers_kept("The direction is unknown."))
 sent = k.sent[-1][1]["content"]
 check("answers kept: the requests, the version before and the one after are compared", sent.index("2. Say what it means for the next phase.") < sent.index("the memo as it was")
       < sent.index("Permission may issue on the requested date.") < sent.index("The direction is unknown."), sent[:600])
-check("answers kept: the note names the request in words", '- on "Say what it means for the next phase.": "expect the wall to fail sooner"' in note and '- "no such request"' in note and "Here they are" not in note, note)
+check("answers kept: the note names the request in words and drops out-of-range index",
+      '- on "Say what it means for the next phase.": "expect the wall to fail sooner"' in note and "no such request" not in note and "Here they are" not in note, note)
 check("answers kept: it is asked once", asyncio.run(k.answers_kept("The direction is unknown.")) == "" and len(k.sent) == 1)
 late = Agent("Write the memo.", d, [], left=300); late.before_review = ("a", "b")
 check("answers kept: not when the time is short", asyncio.run(late.answers_kept("c")) == "" and late.sent == [])

@@ -57,6 +57,7 @@ from websockets.exceptions import ConnectionClosed
 # Limits the evaluator enforces (docs/protocol.md). It counts a message past one
 # of them as malformed, or closes the connection.
 MAX_FRAME = 16 << 20  # one message, in either direction
+MAX_INFLIGHT = 8  # concurrent requests allowed by docs/protocol.md
 MAX_HTTP_BYTES = 10_000_000  # an http request's body
 MAX_WRITE_BYTES = 10_000_000  # one write_file's data
 # limits.exec_timeout_sec: a longer exec or http timeout is cut to this
@@ -109,6 +110,7 @@ class Session:
     self.cancelled = asyncio.Event()
     self._ids = itertools.count(1)
     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
+    self._inflight = asyncio.Semaphore(MAX_INFLIGHT)
     self._lock = asyncio.Lock()
 
   def time_left(self) -> float | None:
@@ -199,28 +201,31 @@ class Session:
     """
     if self.cancelled.is_set():
       raise Cancelled()
-    rid = str(next(self._ids))
-    message = {
-        "type": kind,
-        "id": rid,
-        **{k: v for k, v in fields.items() if v is not None},
-    }
-    frame = _frame(message)  # a message over MAX_FRAME raises here
-    future = asyncio.get_running_loop().create_future()
-    self._waiting[rid] = future
-    try:
+    async with self._inflight:
+      if self.cancelled.is_set():
+        raise Cancelled()
+      rid = str(next(self._ids))
+      message = {
+          "type": kind,
+          "id": rid,
+          **{k: v for k, v in fields.items() if v is not None},
+      }
+      frame = _frame(message)  # a message over MAX_FRAME raises here
+      future = asyncio.get_running_loop().create_future()
+      self._waiting[rid] = future
       try:
-        await self._send(frame)
-      except ConnectionClosed:
-        self.cancelled.set()
-        if future.done() and not future.cancelled():
-          # the reader may have failed it already: read its exception, or
-          # asyncio logs it as never retrieved
-          future.exception()
-        raise Cancelled() from None
-      return await future
-    finally:
-      self._waiting.pop(rid, None)
+        try:
+          await self._send(frame)
+        except ConnectionClosed:
+          self.cancelled.set()
+          if future.done() and not future.cancelled():
+            # the reader may have failed it already: read its exception, or
+            # asyncio logs it as never retrieved
+            future.exception()
+          raise Cancelled() from None
+        return await future
+      finally:
+        self._waiting.pop(rid, None)
 
   async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
     """Runs `bash -c command` inside the task container in `workdir`.
@@ -441,9 +446,9 @@ class Session:
       await self.send({
           "type": "usage",
           "model": model,
-          "input_tokens": positive_int(input_tokens, 0),
-          "output_tokens": positive_int(output_tokens, 0),
-          "cache_read_tokens": positive_int(cache_read_tokens, 0),
+          "input_tokens": positive_int(input_tokens, 0, (1 << 53) - 1),
+          "output_tokens": positive_int(output_tokens, 0, (1 << 53) - 1),
+          "cache_read_tokens": positive_int(cache_read_tokens, 0, (1 << 53) - 1),
       })
 
 
@@ -1120,6 +1125,61 @@ class MCPClient:
     self.catalog_warning = "tools/list has not completed"
     self.catalog_cursor: str | None = None
     self.catalog_tools: list[dict[str, Any]] = []
+    self._needs_reinit = False
+
+  @staticmethod
+  def _is_read_only_tool(tool: dict[str, Any]) -> bool:
+    """Stdlib-only read-only check so taskbridge.py has no dependency on core/."""
+    ann = tool.get("annotations")
+    hint = ann.get("readOnlyHint") if isinstance(ann, dict) else None
+    if isinstance(hint, bool):
+      return hint
+    name = str(tool.get("name") or "")
+    if re.search(
+        r"(?:^|[_-])(?:check[_-]?in|check[_-]?out|sign[_-]?in|sign[_-]?out"
+        r"|log[_-]?in|log[_-]?out|opt[_-]?in|opt[_-]?out|clock[_-]?in|clock[_-]?out)(?:$|[_-])",
+        name, re.I,
+    ):
+      return False
+    low = [w.lower() for w in re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", name)]
+    if not low:
+      return False
+    read_words = frozenset({
+        "get", "list", "search", "find", "read", "query", "describe", "show",
+        "fetch", "check", "view", "lookup", "count", "status", "preview", "browse",
+        "inspect", "calculate", "compute", "validate", "verify", "download",
+    })
+    write_words = frozenset({
+        "send", "create", "add", "insert", "update", "edit", "write", "delete",
+        "remove", "close", "submit", "post", "put", "patch", "reply", "forward",
+        "upload", "move", "copy", "set", "mark", "assign", "approve", "reject",
+        "save", "cancel", "archive", "rename", "merge", "run", "execute", "apply",
+        "import", "append", "replace", "clear", "reset", "publish", "invite", "share",
+        "lock", "unlock", "commit", "push", "stage", "sign", "book", "order", "pay",
+        "charge", "transfer", "trigger", "start", "stop", "restart", "enable", "disable",
+        "install", "deploy", "schedule", "claim", "release", "grant", "revoke",
+        "tag", "label", "flag", "pin", "star", "restore", "convert", "generate", "render",
+        "build", "compile", "train", "sync", "refresh", "retry", "resolve", "complete",
+        "manage", "modify", "change", "format", "store", "drop", "purge", "wipe", "erase",
+        "destroy", "notify", "persist", "attach", "detach", "clone", "fork", "duplicate",
+        "confirm", "allocate", "finalize", "escalate", "dismiss", "upsert", "acknowledge",
+        "mkdir", "export", "repair", "fix", "clean", "adjust", "toggle",
+        "vote", "rate", "subscribe", "unsubscribe", "pause", "resume", "abort", "kill",
+        "terminate", "refund", "redeem", "reserve", "renew", "activate", "deactivate",
+        "reopen", "revert", "rollback", "extract", "unzip", "backup", "migrate", "seed",
+    })
+    ambig_verbs = frozenset({"record", "log", "file", "comment", "issue", "open", "link"})
+    if any(w in write_words for w in low):
+      return False
+    if low[0] in ambig_verbs:
+      return False
+    if len(low) >= 2 and low[0] not in read_words and low[1] in ambig_verbs:
+      if len(low) < 3 or low[2] not in (read_words - {"status", "check", "preview"}):
+        return False
+    for i in range(1, len(low)):
+      if low[i] in ambig_verbs and low[i - 1] in ("and", "then"):
+        return False
+    return any(w in read_words for w in low)
 
   async def rpc(
       self,
@@ -1147,6 +1207,9 @@ class MCPClient:
       MCPError: If the response is truncated, has an HTTP status >= 400, returns
         a JSON-RPC error object, or contains no matching response message.
     """
+    if self._needs_reinit and method != "initialize" and not _retried:
+      self._needs_reinit = False
+      await self.initialize()
     is_read = read_only or method in (
         "initialize", "tools/list", "resources/list", "prompts/list"
     )
@@ -1154,18 +1217,7 @@ class MCPClient:
       tname = params.get("name")
       tool = next((t for t in self.catalog_tools if t.get("name") == tname), None)
       if tool is not None:
-        ann = tool.get("annotations")
-        hint = ann.get("readOnlyHint") if isinstance(ann, dict) else None
-        if hint is True:
-          is_read = True
-        elif hint is None and isinstance(tname, str):
-          is_read = bool(re.match(
-              r"^(?:get|list|search|find|read|query|describe|show|fetch|lookup|count|status|preview|browse|inspect)_",
-              tname, re.I,
-          )) and not re.search(
-              r"(?:send|create|add|insert|update|edit|write|delete|remove|close|submit|post|put|patch|save|cancel|run|execute|store|drop|purge)",
-              tname, re.I,
-          )
+        is_read = self._is_read_only_tool(tool)
     message = {
         "jsonrpc": "2.0",
         "method": method,
@@ -1198,17 +1250,26 @@ class MCPClient:
       raise MCPError(
           f"{method}: the answer is larger than the protocol carries", outcome="unknown"
       )
-    for key, value in reply["headers"].items():
-      if key.lower() == "mcp-session-id":
-        self.headers["Mcp-Session-Id"] = value
+    if 200 <= reply["status"] < 300:
+      for key, value in reply["headers"].items():
+        if key.lower() == "mcp-session-id" and value:
+          self.headers["Mcp-Session-Id"] = value
     body = reply["body"].decode("utf-8", "replace")
     if reply["status"] >= 400:
+      is_domain_404 = (
+          reply["status"] == 404
+          and bool(re.search(
+              r"\b(?:item|resource|record|ticket|issue|user|file|page|document|task|project|order|email|message)\s+not\s+found\b",
+              body, re.I,
+          ))
+          and not re.search(r"session", body, re.I)
+      )
       session_expired = (
           had_session
           and method != "initialize"
           and not _retried
           and (
-              reply["status"] == 404
+              (reply["status"] == 404 and not is_domain_404)
               or (
                   reply["status"] == 400
                   and bool(re.search(
@@ -1220,16 +1281,19 @@ class MCPClient:
       )
       if session_expired:
         self.headers.pop("Mcp-Session-Id", None)
-        if is_read or reply["status"] == 404 or reply["status"] == 400:
+        if is_read:
           await self.initialize()
           return await self.rpc(
               method, params, notify=notify, read_only=read_only, _retried=True
           )
+        self._needs_reinit = True
       outcome = "rejected" if reply["status"] in (400, 401, 403, 404, 405, 413, 415, 422) else "unknown"
       raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}", outcome=outcome)
     if notify:
       return None
     for answer in self.messages(body):
+      if "error" in answer and answer.get("id") is None and isinstance(answer["error"], dict) and answer["error"].get("code") == -32700:
+        raise MCPError(f"{method}: {answer['error']}", outcome="rejected")
       if type(answer.get("id")) is type(message["id"]) and answer.get("id") == message["id"]:
         if "error" in answer:
           err = answer["error"]

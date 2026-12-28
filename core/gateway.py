@@ -477,7 +477,7 @@ class Gateway:
     if messages is None and self.next_tokens() > self.compact_at():
       # This also covers startup/preflight injections, which did not follow a
       # tool turn and therefore never reached the loop's post-tool trigger.
-      if tool_choice != "none":
+      if tool_choice != "none" and not getattr(self, "closing", False):
         await self.compact()
       elif (room := self.room()) is not None and room < CLOSING_TOKENS:
         await self.compact(mechanical_only=True)
@@ -587,13 +587,17 @@ class Gateway:
             no_tools = plain_fallback = True
             continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+          if exc.status_code == 402:
+            await self.session.log(f"model call stopped by HTTP 402 (spend/credit cap): {str(exc)[:200]}")
           raise
         failure = exc
       except StreamBadRequest as exc:
         if adjustments < _MAX_ADJUSTMENTS:
-          if messages is None and BODY_FULL.search(str(exc)) and await self.shrink_request():
-            adjustments += 1
-            continue
+          if messages is None and BODY_FULL.search(str(exc)):
+            self._last_body_local = "local byte budget" in str(exc)
+            if await self.shrink_request():
+              adjustments += 1
+              continue
           if not apart and self.drop_images(str(exc)) or await self.remedy(
               str(exc), messages is not None
           ):
@@ -642,15 +646,17 @@ class Gateway:
       await asyncio.sleep(wait)
 
   async def shrink_request(self) -> bool:
-    """Makes the conversation smaller after a 413 (the request body was too big).
+    """Makes the conversation smaller after a 413 or local byte-budget rejection.
 
     Returns:
       True if something was dropped, so the call can be retried.
     """
-    await self.session.log("the endpoint refused the request as too large (413); shrinking it")
+    local = getattr(self, "_last_body_local", False)
+    self._last_body_local = False
+    await self.session.log("the request body was too large; shrinking it" if local else "the endpoint refused the request as too large (413); shrinking it")
     pictures = sum(len(p["image_url"]["url"]) for m in self.messages if isinstance(m.get("content"), list)
                    for p in m["content"] if p.get("type") == "image_url")
-    if pictures:
+    if pictures and not local:
       self.image_room = max(1 << 20, pictures // 2)  # this endpoint takes less: hold fewer from here on
     seen = max(
         (n for n, m in enumerate(self.messages) if m.get("role") == "assistant"),
@@ -702,7 +708,7 @@ class Gateway:
       ):
         return True
       return bool(
-          await self.compact(force=True)
+          await self.compact(force=True, mechanical_only=getattr(self, "closing", False))
           or (not measured and self.output_limit() < sent)
           or await self.cut_unread()
       )

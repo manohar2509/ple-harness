@@ -130,8 +130,9 @@ def reported_failure(result: dict[str, Any], reads: bool = False) -> str:
   if not isinstance(body, dict):
     return ""
   flags = [body[k] for k in ("success", "ok") if isinstance(body.get(k), bool)]
-  if reads and not flags and len(body) > 2:
-    return ""  # a record that was read, such as a job that failed: its status is content
+  error_envelope = set(body.keys()) <= {"error", "error_message", "errors", "message", "code", "status", "detail", "details", "type"}
+  if reads and not flags and not error_envelope:
+    return ""  # a record that was read, such as a job or row with an error field: its status is content
   bad = False in flags or str(body.get("status", "")).lower() in ("error", "failed", "failure")
   said = body.get("error") or body.get("error_message")
   if bad or (said and not flags):

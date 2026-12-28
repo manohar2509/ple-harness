@@ -48,27 +48,36 @@ class TheList(unittest.TestCase):
     rows = [("Design_Standard_Rev3.pdf", "4.2", "Trays", "300 mm"), ("General_Spec.pdf", "7.1", "Labels", "20 mm")]
     self.assertEqual(["Labels"], [i["words"] for i in listed(report(rows, rules=()), CLAUSES, TASK)])
 
-  def test_a_prohibition_counts_without_a_figure_and_money_does_not_count(self):
+  def test_a_prohibition_counts_without_a_figure_and_money_ranks_below_physical(self):
     items = listed(report([
         ("S-1", "10.5", "No deck over framed openings", "deck not placed over framed openings"),
         ("S-1", "10.6", "Thermal effects excluded", "excluded"),
         ("Rates.xlsx", "B2", "Bond rate, minimum", "$25 per 1000"), ("Rates.xlsx", "B3", "Labor units shall not exceed the table", "1.5 MH"),
         ("S-1", "1.1", "Steel strength", "Fy = 40 ksi")], rules=()), [], TASK)
-    self.assertEqual({"10.5", "10.6"}, {i["source"].split(", ")[1] for i in items})
+    top = [i for i in items if i["worth"] >= 1.0]
+    low = [i for i in items if i["worth"] < 1.0]
+    self.assertEqual({"10.5", "10.6"}, {i["source"].split(", ")[1] for i in top})
+    self.assertEqual({"B2", "B3"}, {i["source"].split(", ")[1] for i in low})
+    self.assertEqual(["10.5", "10.6"], [i["source"].split(", ")[1] for i in items[:2]])
 
-  def test_a_row_on_prices_is_known_by_its_clause_too(self):
+  def test_a_row_on_prices_ranks_below_physical_limits(self):
     papers = [
         {"doc": "S-1.pdf", "clause": "3.1", "why": "project", "text": "Estimates follow the cost guide: labor, subcontracts, overhead, profit, bond and "
          "escalation. They are priced with the local wage determination."},
         {"doc": "S-1.pdf", "clause": "3.2", "why": "project", "text": "Trays are supported every 3 m. The cost of further supports is part of the price of the tray."}]
     rows = [("S-1.pdf", "3.1", "Bottom-up estimate, location factors only as the guide permits", "only as permitted"),
             ("S-1.pdf", "3.2", "Trays supported every 3 m", "3 m"), ("S-1.pdf", "3.3", "Every type must be priced, even if not permitted", "every type")]
-    self.assertEqual(["S-1.pdf, 3.2"], [i["source"] for i in listed(report(rows, rules=()), papers, TASK)])
+    items = listed(report(rows, rules=()), papers, TASK)
+    self.assertEqual("S-1.pdf, 3.2", items[0]["source"])
+    self.assertGreater(items[0]["worth"], items[-1]["worth"])
+    self.assertTrue(all(i["worth"] < 1.0 for i in items[1:]))
 
-  def test_a_rule_of_the_task_that_speaks_of_money_counts_where_it_sets_a_bound(self):
+  def test_a_rule_of_the_task_that_speaks_of_money_ranks_by_bound(self):
     bound = ["The feeders carry no crew loads above 2 kN.", "At least 2 crews work 30 ft apart."]
     others = ["For each item (RFP 1.4) the labor and the estimate roll-up to total project cost.", "The bid must be priced."]
-    self.assertEqual(bound, [i["words"] for i in listed(report(rules=bound + others), [], TASK)])
+    items = listed(report(rules=bound + others), [], TASK)
+    self.assertEqual(bound, [i["words"] for i in items])
+    self.assertTrue(all(2.0 < i["worth"] < 9.0 for i in items))
 
   def test_a_rule_on_how_things_are_arranged_counts_without_a_figure_or_a_shall(self):
     rows = [("S-1", "1.3", "Feeders leave at the stub-outs and enter the plant perpendicular to the wall", "within the entry zone"),
@@ -204,7 +213,8 @@ WRONG: F9 is off the list"""
 
   def test_the_room_that_a_line_leaves(self):
     for value, bound, want in (("81 m", "<= 90 m", 0.1), ("95.4 m", "<= 90 m", -0.06), ("5.5 m", ">= 5 m", 0.1), ("90.01 m", "<= 90 m", 0.0),
-                               ("4", "= 3", -1 / 3), ("80 ft", "<= 90 m", None), ("80 m", "90 m", None), ("open", "<= 90 m", None),
+                               ("4", "= 3", -1 / 3), ("80 ft", "<= 90 m", (90.0 - 80.0 * 0.3048) / 90.0), ("80 ft", "<= 90 kg", None),
+                               ("12 in", "<= 1 ft", 0.0), ("100 C", "<= 212 F", 0.0), ("80 m", "90 m", None), ("open", "<= 90 m", None),
                                ("0 deg", "guy where > 5 deg", None), ("12 %", "> 25 % needs a derating", None), ("80 m", "<= 90 m without a calculation", 1 / 9)):
       got = verdicts.room(row(value=value, bound=bound))
       self.assertEqual(want is None, got is None, (value, bound))
@@ -250,7 +260,7 @@ WRONG: F9 is off the list"""
     points = verdicts.findings(self.items(), [row(value="96 m", why="allowed by 4.9"), row(item="F2", value="90 m"), row(item="F3", value="50 m", stated="50.4 m"),
                                               row("L02", verdict="OPEN", value="-"), row("L02", verdict="NONE", value="-")])
     self.assertEqual(1, len(points))
-    self.assertTrue(points[0].startswith("TIGHT: ") and "96 m" in points[0] and points[0].endswith("WHY: allowed by 4.9"), points[0])
+    self.assertTrue(points[0].startswith("WRONG: ") and "96 m" in points[0] and points[0].endswith("WHY: allowed by 4.9"), points[0])
 
   def test_the_same_shortfall_under_two_documents_is_one_point(self):
     items = [{"id": f"L0{n}", "source": source, "words": "Bearing", "figures": "50 mm", "clause": ""} for n, source in ((1, "A.pdf, 4.2"), (2, "B.pdf, 7"))]

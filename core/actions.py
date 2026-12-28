@@ -53,6 +53,10 @@ WRITE_WORDS = frozenset({
     "attach", "detach", "clone", "fork", "duplicate",
     "confirm", "allocate", "finalize", "escalate", "dismiss", "upsert",
     "acknowledge", "mkdir",
+    "repair", "fix", "clean", "adjust", "toggle", "vote", "rate",
+    "subscribe", "unsubscribe", "pause", "resume", "abort", "kill", "terminate",
+    "refund", "redeem", "reserve", "renew", "activate", "deactivate",
+    "reopen", "revert", "rollback", "extract", "unzip", "backup", "migrate", "seed",
 })
 # Words that are nouns after a read verb (get_file, read_log, list_open_tickets)
 # but mutate when used as the leading verb or after "and"/"then" (view_and_log).
@@ -97,6 +101,9 @@ def is_read_only(tool: dict[str, Any]) -> bool:
     return False
   if low[0] in VERB_OR_NOUN_WRITES:
     return False
+  if len(low) >= 2 and low[0] not in READ_WORDS and low[1] in VERB_OR_NOUN_WRITES:
+    if len(low) < 3 or low[2] not in (READ_WORDS - {"status", "check", "preview"}):
+      return False
   for i in range(1, len(low)):
     if low[i] in VERB_OR_NOUN_WRITES and low[i - 1] in ("and", "then"):
       return False
@@ -128,6 +135,21 @@ def text_calls_on() -> bool:
   base = os.environ.get("MODEL_BASE_URL") or ""
   # the kit passes a `localhost` address into the container as `host.docker.internal`
   return bool(re.match(r"https?://(?:localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0|host\.docker\.internal)(?=[:/]|$)", base))
+
+
+_APP_SYNONYMS = (
+    frozenset({"mail", "email", "inbox", "mailbox"}),
+    frozenset({"ticket", "tickets", "issue", "issues", "workitem", "workitems"}),
+    frozenset({"doc", "docs", "file", "files", "document", "documents"}),
+    frozenset({"msg", "msgs", "message", "messages", "chat"}),
+)
+
+
+def _app_keys(app: str) -> tuple[str, ...]:
+  for group in _APP_SYNONYMS:
+    if app in group:
+      return tuple(sorted(group))
+  return (app,)
 
 
 class Actions:
@@ -180,17 +202,17 @@ class Actions:
         sid = id(server)
         self._mcp_observations[sid] = self._mcp_observations.get(sid, 0) + 1
         app = _app_prefix(tool.get("name", ""))
+        if not hasattr(self, "_mcp_app_observations"):
+          self._mcp_app_observations = {}
         if app:
-          if not hasattr(self, "_mcp_app_observations"):
-            self._mcp_app_observations = {}
-          self._mcp_app_observations[(sid, app)] = self._mcp_app_observations.get((sid, app), 0) + 1
+          canon = _app_keys(app)[0]
+          self._mcp_app_observations[(sid, canon)] = self._mcp_app_observations.get((sid, canon), 0) + 1
         else:
           # Bare verb readers may name the target app later (e.g. list_openproject_items).
-          if not hasattr(self, "_mcp_app_observations"):
-            self._mcp_app_observations = {}
           for word in set(_name_words(tool.get("name", ""))):
             if word not in READ_WORDS and word not in WRITE_WORDS and len(word) >= 3:
-              self._mcp_app_observations[(sid, word)] = self._mcp_app_observations.get((sid, word), 0) + 1
+              canon = _app_keys(word)[0]
+              self._mcp_app_observations[(sid, canon)] = self._mcp_app_observations.get((sid, canon), 0) + 1
       return result
     key = hashlib.sha1(
         json.dumps([name, args], sort_keys=True, default=str).encode()
@@ -198,9 +220,11 @@ class Actions:
     last = self.actions.get(key)
     sid = id(server)
     app = _app_prefix(tool.get("name", ""))
+    app_obs = getattr(self, "_mcp_app_observations", {})
+    app_serial = sum(app_obs.get((sid, k), 0) for k in _app_keys(app)) if app else 0
     if last and last["status"] in ("unknown", "pending"):
       if app:
-        observed = getattr(self, "_mcp_app_observations", {}).get((sid, app), 0) > last.get("app_observation_serial", 0)
+        observed = app_serial > last.get("app_observation_serial", 0)
       else:
         observed = getattr(self, "_mcp_observations", {}).get(sid, 0) > last.get("observation_serial", 0)
       if last["status"] == "pending" or not (retry_after_observation and observed):
@@ -220,22 +244,21 @@ class Actions:
         )
     if last and last["status"] == "ok" and not last["warned"] and not runs_again(tool, args):
       last["warned"] = True
-      if last["status"] == "ok":
-        return (
-            f"already done at turn {last['turn']}: the identical call to"
-            f" {name} went through and was not run again. Its result was:\n"
-            f"{last['result']}"
-            + (f"\nExact returned evidence: {last['result_ref']}" if last.get("result_ref") else "")
-            + "\nIf you need it repeated on purpose, call it"
-            " again with the same arguments."
-        )
+      return (
+          f"already done at turn {last['turn']}: the identical call to"
+          f" {name} went through and was not run again. Its result was:\n"
+          f"{last['result']}"
+          + (f"\nExact returned evidence: {last['result_ref']}" if last.get("result_ref") else "")
+          + "\nIf you need it repeated on purpose, call it"
+          " again with the same arguments."
+      )
     args_summary = clip(json.dumps(args, sort_keys=True, default=str), 800)
     # recorded before it is sent, so a call that never reports back counts
     self.actions[key] = {
         "turn": self.calls_made, "tool": name, "key": key,
         "status": "pending", "result": "", "args": args_summary, "warned": False,
         "observation_serial": getattr(self, "_mcp_observations", {}).get(sid, 0),
-        "app_observation_serial": getattr(self, "_mcp_app_observations", {}).get((sid, app), 0) if app else 0,
+        "app_observation_serial": app_serial,
     }
     try:
       result = await server.call(tool["name"], args)
@@ -276,6 +299,8 @@ class Actions:
     """Records a call in memory and in the log file in the task container."""
     sid = id(server)
     app = _app_prefix(name.split("__", 1)[-1] if "__" in name else name)
+    app_obs = getattr(self, "_mcp_app_observations", {})
+    app_serial = sum(app_obs.get((sid, k), 0) for k in _app_keys(app)) if app else 0
     args_summary = clip(json.dumps(args, sort_keys=True, default=str), 800)
     entry = {
         "turn": self.calls_made,
@@ -286,7 +311,7 @@ class Actions:
         "args": args_summary,
         "warned": False,
         "observation_serial": getattr(self, "_mcp_observations", {}).get(sid, 0),
-        "app_observation_serial": getattr(self, "_mcp_app_observations", {}).get((sid, app), 0) if app else 0,
+        "app_observation_serial": app_serial,
     }
     self.actions[key] = entry
     line = json.dumps({**{k: v for k, v in entry.items() if k != "warned"},

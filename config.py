@@ -61,8 +61,6 @@ EFFORT = (
 # The closing summary needs little thinking. Claude keeps its own effort: a changed
 # effort can make its prompt cache miss.
 SIDE_EFFORT = "" if "claude" in MODEL.lower() else "low"
-# Audit / review calls benefit from moderate reasoning without slowing down closing summaries.
-AUDIT_EFFORT = "" if "claude" in MODEL.lower() else "medium"
 # The notes replace all that was read, and are written once in a long run.
 NOTES_EFFORT = SIDE_EFFORT and "medium"
 # A reply cut off at the output limit before it wrote anything (all of it went to
@@ -271,7 +269,7 @@ KEEP_IMAGES = 8 if WIDE else 3
 # messages, so the prompt cache misses from there on, and the worker loses its drawings:
 # keep both high. A request also carries its text, below REQUEST_BYTES in all.
 IMAGE_HOLD = 90 if WIDE else 24
-IMAGE_HOLD_CHARS = 10 << 20
+IMAGE_HOLD_CHARS = (14 << 20) if WIDE else (10 << 20)
 MAX_VIEW_BYTES = 60_000_000
 IMAGE_GONE = "[image removed to save context; call view_image again if needed]"
 # an endpoint's error that says it cannot take the images
@@ -486,9 +484,10 @@ FULL_ANSWER_NOTE = (
 # minimum cover") or an aim without a quantity ("minimise disruption") is not one.
 _QUANTITY = (r"(?:costs?|prices?|weight|tonnage|mass|lengths?|routes?|paths?|quantity|quantities|volume|footprint|energy"
              r"|savings?|cables?|pipes?|piping|steel|concrete|materials?)")
+_OPT_QUANTITY = (r"(?:" + _QUANTITY[3:-1] + r"|life[- ]?cycle|npv|lcoe|emissions?|fuel|waste|downtime|throughput|yield)")
 _SAME_SENTENCE = r"(?:[^.;\n]|\.(?=\d))"
 OBJECTIVE = re.compile(
-    rf"\b(?:minimi[sz]|maximi[sz])(?:e|es|ing)\b{_SAME_SENTENCE}{{0,90}}?\b{_QUANTITY}\b"
+    rf"\b(?:minimi[sz]|maximi[sz])(?:e|es|ing)\b{_SAME_SENTENCE}{{0,90}}?\b{_OPT_QUANTITY}\b"
     r"|\bas (?:short|light|cheap|low|small|compact|economical|few)(?:ly)? as (?:is )?(?:practica\w+|possible|reasonabl\w+)"
     rf"|\b(?:lowest|least|cheapest|smallest|shortest|highest|greatest)[- ](?:[\w*-]+ ){{0,3}}?\**{_QUANTITY}\b"
     rf"|\b(?:cheap|light|short|small|low|high)(?:er|est)\b(?! bound){_SAME_SENTENCE}{{0,90}}\b(?:scores?|wins?|prefer\w*|credit\w*|better|best)\b"
@@ -515,6 +514,8 @@ and its governing documents, and the steps left.
 - Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
 checked. Where the task, or else they, give the method for a result (a model, a formula, the parts it counts), report \
 what it gives, with nothing added or left out: an effect that you think it misses is a second number, named as yours. \
+Do not invent clauses or tables from standards not in the workspace; project-printed item figures override recalled tables. \
+Time a sample before slow scripts (timeout_sec<=600). \
 Never invent a value or leave a placeholder, TODO or blank in a deliverable.
 - Write each deliverable early, exactly where and in the format the task asks (for a zip, its member names and \
 folders too), then improve it. Build files with code; write computed values into spreadsheet cells, not only \
@@ -527,17 +528,17 @@ scored family, hard constraint, column, section and file) an item on your checkl
 since one missed hard item can forfeit most of the score.
 - Where the task asks for a register, matrix or compliance list, give each row one requirement: its governing \
 document, and no other in that cell (named as the task asks, or else its printed title and revision, then the file \
-name in brackets), the clause as that document numbers it, and its value (or the figure of the drawing or table it \
-points to), every number of it, in plain digits (310000, not $310,000), as the document states it, never a result you computed. \
-A clause that sets several requirements gets a row for each. Register every requirement you applied or \
-checked, and what fixed your inputs (drawing notes, catalogue tables, surveys, prices, model properties \
-with the file's values): a limit met but not registered usually counts as missed. Stay within any limit the task sets \
-(rows read, clauses or numbers in a row), and do not cite superseded documents as governing.
-- Answer every question and request in the task explicitly, each in its own sentence or section; an implied answer is \
-not credited. Say of each finding and each decision what is the case (value, source), the rule or limit behind it \
-(clause), why it is so, what follows (for the decision and all other work it reaches, done or planned) and who has to \
-do what. Where the record supports an answer without proving it, give it first, then its basis and what could change \
-it; "cannot be verified" settles nothing.
+name in brackets), the clause as that document numbers it, and its value (or the referenced drawing/table figure), \
+every number of it, in plain digits (310000, not $310,000), as the document states it, never a result you computed. \
+A clause that sets several requirements gets a row for each. Register every requirement applied or checked and what \
+fixed your inputs (drawing notes, catalogue tables, surveys, prices, model properties with the file's values): a limit \
+met but not registered usually counts as missed. Stay within any limit the task sets (rows read, clauses or numbers in \
+a row), and do not cite superseded documents as governing.
+- Answer every question and request explicitly, each in its own sentence or section; an implied answer is not \
+credited. Say of each finding and each decision what is the case (value, source), the rule or limit behind it \
+(clause), why it is so, what follows (for the decision and all other work it reaches, done or planned), and what has to \
+be done and by whom. Where the record supports an answer without proving it, give it first, then its basis and what \
+could change it; "cannot be verified" settles nothing.
 - Produce all deliverables from one script and one set of computed data, so every number agrees across files, and \
 compute declared totals from the line items and the selections, never as estimates.
 - Before you conclude that something is absent, search for it (the file list, /tmp/ple_work/text, the task's tools) \
@@ -555,7 +556,8 @@ the source's exact words that allow it). The rules in the task's own text count 
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
 where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
 that very thing there. Where a limit can be read two ways, meet the stricter reading, and keep clear of the bound itself: a \
-value exactly at its limit, or solids whose faces touch, can fail in another tool. Change the design until nothing fails.
+value exactly at its limit, or solids whose faces touch, can fail in another tool. Check every stage/state and all \
+governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
 - You have about {minutes} minutes; tool results show the time left.
@@ -583,10 +585,10 @@ the way the task asks.
 # for a task that scores a quantity on top of its limits (scored_quantity in stages/improve.py)
 OBJECTIVE_HINT = """- The task scores a quantity on top of its limits: {quote} The layout decides most of that total, and \
 the first one that works is rarely the best. Before you build, compare several clearly different designs with a script \
-that applies every limit to each (parts that are shared or left out, other positions, spacings, spans, sizes, products \
-or sequences), work out their totals as the task counts them, and build the best of those that keep clear of every \
-limit and need no exception: one broken limit usually costs more than any saving. The limits checker also prints \
-the total of the delivered design, as one JSON line: """ + OBJECTIVE_LINE + """.
+that applies every limit to each (shared/omitted parts, positions, spacings, spans, sizes, products or sequences), \
+work out their totals as the task counts them, and build the best that keeps clear of every limit and needs no exception: \
+one broken limit costs more than any saving. Refine top feasible options and near-misses within 5 % of passing, or worse \
+than a stated baseline, before finalizing. Print the total as one JSON line: """ + OBJECTIVE_LINE + """.
 """
 
 
@@ -649,9 +651,10 @@ ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed 
 COVERAGE_PROMPT = """You check a submission against the task's list of requests. Below are the numbered requests, \
 then the text of the submitted files and the final answer. For each request that the submission does not answer \
 explicitly and specifically (an answer that is only implied, generic, missing a number or unit the request asks \
-for, or missing altogether), output one line: "N: what is missing" (at most 25 words). Judge only presence and \
-explicitness, not engineering correctness. A request met by an action in the task's applications (listed under \
-ACTIONS) counts as answered. A part marked as cut to fit, as the same content or as not shown here is delivered in \
+for a number or unit the request asks for, or missing altogether), output one line: "N: what is missing" (at most 25 words). \
+Judge only presence and explicitness, not engineering correctness. A request met by a confirmed (ok) action in the task's \
+applications (listed under ACTIONS) counts as answered; an action marked unknown may not have committed and does NOT count \
+until verified. A part marked as cut to fit, as the same content or as not shown here is delivered in \
 full: do not report it as missing. Output nothing else; if every request is answered, output "NONE"."""
 COVER_CHARS = 90000  # text of the delivered files sent to the coverage check
 
@@ -805,6 +808,8 @@ that this method does not name, whoever added it, gets a number of its own in th
 table that is not among them, keep the documents' figure and the result that it gives, however often the point comes back, \
 and name the other in the design basis.
 - Where they are wrong, keep your result and give the reason, with the clause, in the design basis.
+- Where a point is marked UNVERIFIED, the checker could not settle it; it is NOT a confirmed fault. Verify it yourself \
+against the governing documents and update the files only if wrong.
 Then reply with your complete final answer: it replaces the earlier one."""
 
 # The check settles a list that code makes: the task's rules, the rows of the register that limit or
@@ -848,14 +853,15 @@ How to settle a limit:
 and definitions that it points to.{clauses} The short form on the list is the other engineer's own: it may be wrong, or \
 leave out a condition, an exception or a second bound.
 2. Take from the delivery only its choices (types, routes, positions, sizes, spacings, counts), and measure each of them \
-with your own script for every item that the clause covers, not for a sample. What the delivery says of itself, in a note, \
+with your own script for every item that the clause covers, not for a sample. Test limits at every workflow stage or \
+operating state, and confirm each chosen value satisfies all governing bands simultaneously. What the delivery says of itself, in a note, \
 a check or a result column, is no measurement.
 3. Where several parts of the delivery describe one thing (a line and the points or supports listed along it, an outline \
 and its area, a drawing and its schedule), measure each part as if it were the only one handed over, and give each a line \
 of its own. A fault in one of them is enough: an outline that covers what must stay free BREAKS the limit, whatever a \
 note, a quantity or another file takes out again.
 4. Test what the clause asks for beyond the item itself: at its ends, edges, bends, crossings and supports, beside the \
-things that it names, and where nothing may stand. Where it has something provided (a valve within 30 m of every tank), \
+things that it names, and where nothing may stand. Where it has something provided (an ancillary item within the required distance of every protected unit), \
 look for that very thing at each such place: an end or a part of another kind is none, and a place without it BREAKS the \
 limit. An exception counts only where the delivery shows that each of its conditions is met.
 5. Where the words allow two readings (each item or its group, gross or net, face or centre, before or after a factor, \
@@ -882,7 +888,7 @@ equals its bound MEETS it); DIFFERS (it holds, but for this very quantity the de
 what the method of the documents gives); NONE (the delivery has nothing that the bound applies to; why says what you looked for); OPEN (you could not \
 settle it; why says what is missing).
 - why: for BREAKS and TIGHT the words of the clause that decide, and for TIGHT what the stricter reading asks for, and where.
-For example: L07\tpost B-14\tframe.csv, nodes 14 and 15\t9.42 m\t<= 9.0 m\t8.95 m\tBREAKS\t"the free length shall not \
+For example: L07\titem B-14\tmodel.csv, rows 14 and 15\t9.42 m\t<= 9.0 m\t8.95 m\tBREAKS\t"the free length shall not \
 exceed 9.0 m"
 
 You have {turns} turns, and one turn can hold a whole script for several limits. Work in portions, the limits on what is \
@@ -1022,7 +1028,8 @@ quantity for which a plainly better design exists;
 How the task's own text says that a result is modelled, calculated, counted or checked is settled, and what it lists there \
 is the whole of it, also where it points to a document that says more. Ask whether the work follows it, never for another \
 or a finer method, or for a part that only the document adds: that is at most a remark to put beside the result (MISSING), \
-no CONCERN.
+no CONCERN. Where a project document prints a specific figure for an item, that figure governs over a generic table recalled \
+from memory; do not raise a CONCERN solely from a standard that is not provided in the workspace. Keep each item concise (at most two sentences).
 Judge substance only, not format or style. Do not praise. Do not repeat a doubt the delivered work already \
 answers with evidence. The work has to settle what the task asks, so do not ask for an answer to be withdrawn or \
 softened because the record does not prove it: name what is wrong in it, the answer that the record supports better, \
@@ -1091,7 +1098,8 @@ what to expect) that BEFORE gives and that AFTER no longer gives: it is gone, or
 "cannot be verified". An answer that a different direct answer has replaced, or that now has a condition beside it, still \
 stands. A figure that the review had corrected, a design that was not chosen and a remark that answers no request are no \
 loss either: leave them all out. Do NOT flag answers removed because they are out of scope, under separate review, after \
-an "as of" cutoff date, or unsupported by source records. A part marked as cut to fit, as the same content or as not \
+an "as of" cutoff date, fabricated without basis, or contradicted by source records (keep reasoned engineering judgements \
+the task asks for). A part marked as cut to fit, as the same content or as not \
 shown here is delivered in full: what may stand in it is no loss. One line for each, the most important first, at most 8 lines:
 N: "the words of BEFORE that gave the answer" (at most 40 words, N being the number of the request)
 Output nothing else; if no answer is gone, output "NONE"."""
@@ -1101,5 +1109,6 @@ task asks for, stood there and are gone now:
 Put each one back where it stood, first on its point: as a finding if the record carries it, or else named as your \
 engineering judgement. Its condition comes after it, and nothing beside it may take it back ("unknown", "untested"). \
 Leave one out if the record shows it to be wrong (and give the right answer instead of none), OR if it is out of scope, \
-under separate review, after an "as of" cutoff date, or unsupported by source records. Keep everything \
+under separate review, after an "as of" cutoff date, or fabricated without basis (keep reasoned engineering judgements \
+the task asks for). Keep everything \
 else the review improved. Then reply with your complete final answer: it replaces the earlier one."""

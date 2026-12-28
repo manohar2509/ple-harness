@@ -183,12 +183,11 @@ class GatewayBudget(unittest.TestCase):
   def test_util_fixes_usage_merged_thinking_clip_image_and_schema(self):
     from PIL import Image
     import io
-    from core.util import clip, drop_thinking, encode_image, merged, reasoning_tokens, schema_problems, usage_counts
+    from core.util import clip, drop_thinking, encode_image, merged, schema_problems, usage_counts
     # Anthropic native input_tokens >= cached + written
     u = SimpleNamespace(input_tokens=500, output_tokens=20, cache_read_input_tokens=200, cache_creation_input_tokens=100,
                         completion_tokens_details=SimpleNamespace(reasoning_tokens=17))
     self.assertEqual(usage_counts(u), (800, 200, 100, 20))
-    self.assertEqual(reasoning_tokens(u), 17)
     self.assertEqual(merged(["a", "b"], ["b", "c"]), ["a", "b", "c"])
     msg = {"role": "assistant", "thinking_blocks": [{"thinking": "unsigned"}],
            "provider_specific_fields": {"thinking_blocks": [{"thinking": "unsigned"}], "other": 1}}

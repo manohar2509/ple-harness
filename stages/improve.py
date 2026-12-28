@@ -97,8 +97,9 @@ def put(source, goal):
 def save(goal):
     files, scripts = tree(root, True), tree(scratch, False)
     size = sum(files.values())
-    if size > MOST or shutil.disk_usage(own).free < 3 * size:
-        sys.exit(f"no room for a copy of {size:,} bytes")
+    free = shutil.disk_usage(own).free
+    if size > MOST or free < 3 * size or free - size < 50_000_000:
+        sys.exit(f"no room for a copy of {size:,} bytes (free {free:,})")
     scripts_saved = sum(scripts.values()) <= MOST // 3
     if not scripts_saved:
         scripts = {}
@@ -271,8 +272,12 @@ class Improve(Limits):
       if trying:
         await self.session.log("versions: the improvement round changed no file")
       return
-    if passed and not trying:  # a correction stands, whatever it costs
-      await self.keep_version()
+    if passed and not trying:  # a correction stands, whatever it costs; keep pre-recheck backup until recheck confirms it
+      if getattr(self, "again_due", lambda: False)():
+        self._pending_recheck_version = True
+      else:
+        self._pending_recheck_version = False
+        await self.keep_version()
       return
     if any(a.get("status") in ("ok", "unknown") for a in (getattr(self, "actions", None) or {}).values()):
       await self.session.log("versions: skipping rollback because application actions were already committed")
