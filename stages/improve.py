@@ -182,9 +182,9 @@ class Improve(Limits):
   missing_left: list[str] | tuple[str, ...] = ()  # required files that the last file check did not find
   file_faults: list[str] | tuple[str, ...] = ()  # what that check found wrong with the files
 
-  async def version_tool(self, action: str) -> dict[str, Any] | None:
+  async def version_tool(self, action: str, store: str = VERSION_DIR) -> dict[str, Any] | None:
     """Saves, compares or swaps the delivered files (VERSION_SCRIPT); None when it did not work."""
-    args = (action, self.root(), START_MARK, SCRATCH_DIR, VERSION_DIR, checks.START_MANIFEST, self.session.workdir)
+    args = (action, self.root(), START_MARK, SCRATCH_DIR, store, checks.START_MANIFEST, self.session.workdir)
     try:
       result = await self.session.exec("python3 - " + " ".join(shlex.quote(a) for a in args)
                                        + f" <<'PLE_VERSION'\n{VERSION_SCRIPT}\nPLE_VERSION", self.gate_timeout(300))

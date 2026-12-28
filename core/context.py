@@ -27,7 +27,8 @@ import openai
 import taskbridge
 from config import (BASIS_PATH, COMPACT_AT_TOKENS, COMPACT_LOW_SHARE, CONTEXT_FULL, CONTEXT_MARGIN, IMAGE_ERROR, IMAGE_GONE, IMAGE_HOLD,
                     IMAGE_HOLD_CHARS, IMAGE_TOKENS, INCOMPLETE, KEEP_IMAGES, KEEP_NOTES, KEEP_RECENT_RESULTS, LIMITS_PATH, MIN_OUTPUT, NOTES_CHARS,
-                    NOTES_EFFORT, NOTES_HEAD, NOTES_PATH, OUTPUT_DIR, PIN_SHARE, READ_CHARS, SUMMARY_PROMPT, UNREAD_KEEP)
+                    NOTES_EFFORT, NOTES_HEAD, NOTES_PATH, OUTPUT_DIR, PIN_SHARE, READ_CHARS, SUMMARY_PROMPT, TOKEN_CALLS,
+                    UNREAD_KEEP)
 # bytes of saved tool results and history one task may keep (its /tmp holds 1 GB)
 ARCHIVE_BYTES = 256 << 20
 from core.gateway import CutOff, OutOfTime, REQUEST_BYTES, StreamBadRequest, StreamCut
@@ -341,15 +342,17 @@ class Context:
 
     Returns:
       `COMPACT_AT_TOKENS`, or a lower threshold when the known context window
-      requires more room for output.
+      requires more room for output, or when the token budget has no room left
+      for `TOKEN_CALLS` more calls of that size.
     """
-    if not self.context_window:
-      return COMPACT_AT_TOKENS
-    room = min(self.output_ceiling, self.context_window // 2)
-    return max(
-        self.context_window // 4,
-        min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
-    )
+    if self.context_window:
+      room = min(self.output_ceiling, self.context_window // 2)
+      least = self.context_window // 4
+      at = max(least, min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN))
+    else:
+      at, least = COMPACT_AT_TOKENS, COMPACT_AT_TOKENS // 4
+    left = self.tokens_left()
+    return at if left is None else max(least, min(at, left // TOKEN_CALLS))
 
   def attach_images(self) -> None:
     """Appends the images opened this turn, dropping the older half when they are too many or too large for a request."""

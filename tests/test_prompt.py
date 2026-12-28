@@ -146,7 +146,7 @@ check("config: SUMMARY_PROMPT preserves receipts, paths, cutoffs and exclusions"
 check("config: the independent check starts with limits, the task's rules and exceptions",
       all(x in " ".join(config.RECHECK_PROMPT.split()) for x in (
           "first the limits on what is built", "openings, gaps and edges where nothing may stand", "each exception that the worker allowed",
-          "across a limit or a whole number")) and "fifth of the scored quantity" in config.RECHECK_NOTE)
+          "across a limit or a whole number")) and "third of the scored quantity" in config.RECHECK_NOTE)
 check("config: REVIEW_NOTE and REVIEW_GAPS request complete replacement answer",
       "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_NOTE
       and "Then reply with your complete final answer: it replaces the earlier one." in config.REVIEW_GAPS)

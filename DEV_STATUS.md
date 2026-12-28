@@ -1,5 +1,140 @@
 # Development status
 
+## 26 December: what the second whole runs changed
+
+Two whole runs without a paid model (roof deck 0.369, cable sizing 0.86 to 0.90 with its written criteria not yet judged) each lost points to the harness itself:
+
+- The reviewer asked for the finer model of a report, although the task's own text lists what the model holds. The worker followed, and two reported forces left the range
+  that the task's method gives. Reviewer, checker and worker are now told that the method in the task's text is settled and that what it lists is the whole of it (`config.py`).
+  The same request answered again by fresh reviewers: one of two still asked for the other model with a first wording, none of one with the final wording.
+- The checker set a motor current of the project's own schedule aside for a code table that it knew from memory, and the worker gave in when the point came back. Now a figure
+  that a document of the project prints for an item stands, and a standard that is not among the documents breaks no limit. Tested on wording only.
+- A row that a rewrite dropped is named by its value where the register has no column for its words (`checks.py`).
+
+- **Limits that share a row (after the fourth roof-deck run, 0.386).** The design met every rule; the gate closed for one row, "max 14 rectangles; 6 ft module": the grader does
+  not take the 14, and one such figure costs the whole row. Where the task's own words judge a row whole (`register_rules`, "whole": 3 of the 29 public tasks), the audit
+  names the rows that join limits and asks for a row for each (`name_joined`, at the first look at the list and once at the finish); in a full register the room comes from
+  joining rows that only give data. Nothing is said elsewhere: on 13 saved registers of five other tasks joined rows cost nothing, and splitting all of them lowered one
+  task's agreement from 0.88 to 0.78. Two fresh agents with this note alone took the same package from 0.386 to 0.857.
+  **Confirmed by a fifth whole run (26 December, 15:12 to 19:46, free, Claude in the model's place): 0.836 officially.** Every hard rule met, every hard requirement
+  found in the register, 223,062 USD; one point missed (the governing load case of one zone). Before its independent check the same package had 0.371: 28 deck cells lay
+  over framed openings, the checker found them, and the worker laid the zones out again. This is the version to go on with; no Gemini run has been made with it yet.
+- **After the paid Gemini run of 26 December (0.329, $8.40).** The design missed one point; the register gate closed for two rows. The formula's coefficient 0.43 had been
+  named only inside a list of 370 figures, and a row citing "2-4.4, Table E-1" was credited to neither. Two short notes now: formulas whose decimal coefficient no row
+  holds, and (where the task judges a row whole) rows that cite a table beside another clause. Both applied by script to the paid package: 0.83. 34/34 suites on both
+  Pythons, start test passed. NOT shown: that a model acts on the notes; no run since.
+
+**25 December, evening: figures that a register leaves out (uncommitted).** Four whole runs of this branch with Claude agents in the
+model's place (`pilot-runs-2026-12-25/whole-runs-standins`) ended in a draw with the earlier versions: 0.683 against 0.686 on average
+(roof deck 0.357 against 0.271, fire-test memo 0.702 against 0.625, cable sizing 0.856 against 0.893, permission memo 0.818 against 0.955;
+one run each). The roof deck met every hard rule of the design and still got nothing for them, because three figures had no row in its
+requirements register: a design task counts a hard rule only where its row is there too. The paid electrical run of 24 December had lost
+its gate the same way, by one row. So the register audit (`checks.py`) now also reads from the document to the row:
+
+- `open_figures`: the figures that a cited clause of the project's own documents prints and no value on that document holds (a coefficient
+  beside its result, a capacity beside the one that governs). They are named at the first look at the worker's list, and once more at the
+  finish, when the design is settled; `/tmp/ple_work/figures_open.tsv` has them all.
+- `words_for_figures`: rows that put words where their clause takes the figure from another document ("fault current as scheduled").
+- A register at the task's limit of rows is no longer asked for more: agents then merged rows, and a row with two rules is judged as one.
+- `closest`, `in_short`: the note on clauses without a row named 20 of them, those with a figure first. A whole free run of the electrical
+  study lost its gate to a rule without a figure (where underground is required) that stood on line 333 of 924 of the full list, though the
+  clauses beside it had rows. The note now names 100 by number and first words, and what stands beside clauses with rows, or in a chapter
+  that a row cites, comes first. Leaving out one hard requirement at a time on four recorded registers: 88% named, 39% before.
+- `headings_cited`: a row on "Chapter 4 (area cost factors)" is told the clause that says it, 4-1.1 (the other lost row of that run).
+- `TABLED`, `named` (`clauses.py`): the second whole run of the roof deck met every hard rule again and lost its gate to two other rows. One
+  was the table with the roof's live load: the project cites it as "UFC 3-301-01 Table E-1", and the list followed only numbers like 2-4.5.
+  Tables and figures with a short number are followed now, and a clause that the papers cite by its very number is named among the first
+  ("Table 3-1" is not paragraph 3-1): 98% of the left-out requirements are among the hundred named (88% without this), 88% among the first
+  forty (67%).
+- Among rules, a numbered clause counts without a figure or a "shall" too (`rules` in `clauses.py`): a method such as "9.6 Recovery. The unit
+  shear of an element is ...". Checked against the graders of nine public tasks with a register, six of them never used before (outside the
+  harness, `whole-runs-standins/checks/coverage.py`): 136 of their 143 hard requirements and 375 of all 405 stand on the list with the
+  document and number that a row would copy. The rest are scans, data tables and steps of worked examples.
+- `names_two`: the other lost row was right, but its document cell also held the number of another file (the stock list prints the maker's
+  "B-36", which is the catalogue's name), and a row that names two documents is credited to neither. Told only where the task allows a row
+  one document (`register_rules`).
+
+The same free run of the electrical study (0.333 as delivered, 0.428 with those two rows) showed three more things, changed since:
+
+- A rule that has something provided (a manhole near every riser pole) was tested by worker and checker alike on "the nearest structure or
+  terminal", so two circuits have none. Both instructions (`config.py`) now ask for the very thing at every such place. A checker with the
+  new sentence, on the same files, reports the missing ones; the one in the run had passed them.
+- Two false alarms went back 8 and 10 times. A file of the task folder that the text goes on to name after the zip's list is an input
+  (`archive_specs`, `later`); a row of the register that stands as it was has lost nothing, and "EB20-5" is no figure of -5 (`rows_lost`).
+- `FAULT_ROUNDS`: a fault in the files goes back at most twice running. One that goes away and comes back counts anew.
+
+Tried on the saved roof-deck package, with an agent that saw only the harness's message: 0.357 -> **0.841** on the task's own grader, the
+design unchanged. The wind package's register went from 28 to 32 of its 33 hard rows (its design fails other rules). Also new since these runs: rules that set a size by a method rank with
+those that set a figure on the checker's list, and a row read from two files is one entry (`stages/verdicts.py`).
+
+**25 December, afternoon: a guard for the contest's token cap (uncommitted).** The contest stops a hidden task at 100 million tokens,
+input and output, and does not say whether cached ones count. All of them count here (`core/budget.py`, `TOKEN_BUDGET`, 95 million):
+
+- the calls of the checkers and the side calls count too, and a stream that breaks off counts by estimate;
+- the history is condensed earlier once 60 more calls of its size no longer fit, which starts at 47 million used;
+- with room for fewer than 40 calls the model is told how many are left;
+- a call that would take what the closing summary needs is not sent, and the run ends with that summary;
+- a checker leaves room for 25 calls of its worker: the repairs after its report.
+
+The largest of 80 recorded runs used 38 million, so none of them would have met the guard. In a simulation of a model that never stops, at the
+real sizes, the run ends at 94.5 million after 250 to 340 calls, with an answer. `tests/test_token_budget.py`; 34 of 34 suites pass.
+
+**25 December, after review 8 (branch `review-8-2026-12-25`, uncommitted): the independent check settles a list.** The
+review and the results of the trial are in `../DEEP_REVIEW_8_2026-12-24.md` (section 8). One paid call of the check alone on Gemini
+($0.95) ended without a verdict, see "Open". Changed, each generic (no grader is read, nothing knows a task):
+
+- **A list and a table** (`stages/verdicts.py`, new; `stages/recheck.py`): code makes the list of limits (the task's own rules,
+  the rows of the register that limit or forbid something, what only the worker's checker knows, and that the parts of the
+  delivery agree), 64 at most. The second agent measures the delivery and fills in a line for each bound. Code sends back
+  limits and figures without a line, verdicts that their own numbers contradict, and spacings that stand exactly on their
+  bound. The broad check without a list stays for work with fewer than four known limits.
+- **One checker, not four.** `RECHECK_SLICES` can deal the list out to four agents. In the trial they found no more of the known
+  faults than one, for three times the tokens. So the default is 1.
+- **The documents' own method.** Worker, checker and the note between them now say: report what the method of the documents
+  gives, with nothing added. In three of the saved packages a pull calculation with extras of its own no longer counted as the one the
+  standard asks for, which cost a hard limit each time; and a first version of our note made a worker add such extras.
+- **Points on lines** (`points_on_lines` in `checks.py`): a note where one table lists poles, supports or joints on a line that
+  another table gives without a point there.
+- **Agreement of the parts** (`apart` in `stages/limits.py`): a checker that never compares two parts of the delivery is told so.
+- **A look after the rework** (`RECHECK_AGAIN`, on by default): the same checker measures the reworked files once more, 8 calls and
+  one more for every 8 limits. What is still broken, or was not named before, goes back once.
+- **The table is read while the check runs** (`converse` in `stages/recheck.py`): from a third of the turns on, each time that no limit
+  got a new line, the checker hears which ones have none. On Gemini a check that was cut off at call 21 had measured a lot and written
+  nothing. It is also asked to work in portions of ten limits.
+- **The last call of a check keeps the tools.** With tool choice "none" in the middle of a talk Gemini read the whole prompt uncached, six
+  of six times in the paid runs, for up to $0.48 (tools stand at the front of its prompt). The saving is not proven on Gemini yet. The
+  compaction notes (`core/context.py`) still use "none".
+- **No money on the list** (`about_money` in `stages/verdicts.py`): a row whose clause is full of wages and prices goes too. One such row
+  sent Gemini through the price papers for half of its reading.
+- **Every item keeps its reason** (`findings` in `stages/verdicts.py`): a point with several items carried only the first one's.
+- **Rules without a figure** (`WORDED` in `checks.py`): how something is placed or meets what stands beside it, and bounds that are
+  another quantity. The list and the note on untested rows both dropped them before.
+- **Documents told apart** (`cites` in `checks.py`): clause 1.3 of one document is not clause 1.3 of another.
+- **Ranking** (`limit_list`): rows on a part that the task names, and the project's own rulings, come before general rules.
+- **An error inside the check** no longer ends the run: it is logged, and the delivered files go back to what they were.
+- **The entry did not start with the contest's packages.** `config.py` imported `httpx`, which the pinned `openai` 3.26.1 no longer
+  brings (it has `httpx2`). **The commit `aa2a207` has this fault: every task would score 0.** It was never pushed. Fixed with
+  `openai.Timeout`; `tests/test_packages.py` compares all imports with `requirements.txt`.
+- **A pattern that did not end** on a long word without a digit (item names in `stages/verdicts.py`, new and never committed).
+  `tests/test_patterns.py` tries every pattern of the entry and of its scripts. Two slow ones in `checks.py` are gone as well.
+
+Results, with Claude Sonnet standing in for Gemini, one run each: 15 of 17 known faults found on five saved deliveries, and a new code
+check names a 16th. A repair from the same start (0.467) scored 0.585 after the new check, 0.568 after the broad one, 0.547 with a first
+wording. All three repairs skewed the entry of one line, against a clause that no list had. A second check of the 0.585 package with the
+completed list named that and the other fault that was left, and the next repair scored **0.669** (the grader's reference design: 0.641).
+
+33 of 33 suites pass, on the Mac's Python and on Python 3.12 with only the packages of `requirements.txt` (and `pypdf`, which the
+tests read their files with). The real entry starts and ends cleanly in the contest's kit with a free stand-in for the model
+(`bash ../start-test/start_test.sh`, two minutes; it fails on `aa2a207`). Run both before a commit, not only the suites with the Mac's Python:
+
+```bash
+uv run --no-project --python 3.12 --with-requirements requirements.txt --with pypdf python tests/run_all.py
+```
+
+**Open:** whether Gemini finds the faults. The one test (25 December, the check alone on the saved package of the paid run) hit its cost
+stop at $0.95, after 21 of 26 turns, before Gemini had written a line. The approval is used up. A full check takes $1.20 to $1.70, and $0.30
+more for each call that misses the cache by chance (3% of them). Evidence: `../pilot-runs-2026-12-25/gemini-check/`.
+
 **24 December, after review 7 (uncommitted): the outside edits checked, and hard limits that slipped through.** The review is
 in `../DEEP_REVIEW_7_2026-12-24.md`. No paid call was made for it. Another tool edited most modules at 20:24; its sound
 changes stay, its regressions are repaired. Changed since, each generic:

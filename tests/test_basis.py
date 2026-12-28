@@ -167,6 +167,143 @@ class RequirementsFirst(unittest.TestCase):
     self.agent.tool_calls_run = 1
     self.assertIn("checked", self.word(self.NAMES))
 
+  def clause(self, *lines, why="project"):
+    """More clauses in the document and in the list of the start."""
+    copy, listed = Path(self.session.cache, "text", "docs", "DC-7.txt.txt"), Path(self.session.cache, "clauses.json")
+    copy.write_text(copy.read_text() + "\n".join(lines) + "\n")
+    listed.write_text(json.dumps(json.loads(listed.read_text()) + [
+        {"doc": "docs/DC-7.txt", "clause": c, "text": t, "why": why, "near": 1} for c, t in (line.split(" ", 1) for line in lines)]))
+
+  def open_figures(self, word):
+    """{clause: what the note names of it}, from the harness's word on the list."""
+    named = re.search(r"these figures stand in clauses.*?figures_open\.tsv[^:]*: (DC-7.*)", word, re.S)
+    return {c: f for c, f in re.findall(r"DC-7\.txt ([\d.]+): ([-\d., ]+?(?: figures of a table)?)(?= \(|;|\n|$)", named[1])} if named else {}
+
+  UPLIFT = "4.1 The corner uplift is qh GCp = 45 psf x (-2.50) = -112.5 psf, Table 4-1."
+
+  def test_a_figure_beside_the_one_in_the_row_is_named(self):
+    self.clause(self.UPLIFT)
+    self.list(self.ONE, (self.ONE[0], "4.1", "Corner uplift", "112.5 psf", "corner"))
+    word = self.word(self.NAMES)
+    self.assertEqual(self.open_figures(word), {"4.1": "45, -2.50"})  # with the sign that the clause prints
+    self.assertIn("Give each a row of its own and leave the rows that are there as they are", word)
+    self.assertIn("4.1\t45, -2.50\t", Path(self.session.cache, "figures_open.tsv").read_text())
+    self.list(self.ONE, (self.ONE[0], "4.1", "Corner uplift", "qh 45 psf; GCp -2.5; 112.5 psf", "corner"))
+    self.assertEqual(self.open_figures(self.word(self.NAMES)), {})  # and it is not told again
+
+  def test_a_formula_whose_coefficient_no_row_holds_has_a_note_of_its_own(self):
+    self.clause("4.2 Drift. The height is hd = 0.43 lu^(1/3) (pg + 10) - 1.5 ft. Here in = 25.4 mm.")
+    self.list(self.ONE, (self.ONE[0], "4.2", "Shortest fetch", "20 ft", "drift"))
+    word = self.word(self.NAMES)
+    note = re.search(r"set a formula.*", word)
+    self.assertIsNotNone(note, word[:600])
+    self.assertIn("DC-7.txt 4.2: hd = 0.43 lu^(1/3)", note[0])
+    self.assertNotIn("25.4 mm", note[0])  # a unit is no formula
+    self.list(self.ONE, (self.ONE[0], "4.2", "Drift height", "hd = 0.43 lu^(1/3) (pg + 10) - 1.5", "drift"))
+    self.assertNotIn("set a formula", self.word(self.NAMES))
+
+  def test_a_figure_that_another_row_of_the_document_holds_is_not_named(self):
+    """A table is printed under a clause and has a number of its own: a row on the one holds the figures of the other."""
+    self.clause("4.5 Chords. The chord is an angle. Member | Capacity (kip) Chord | 115.2 | 38.0", "4.6 The splice is bolted.")
+    self.list(self.ONE, (self.ONE[0], "4.5", "Chord", "38.0 kip", "chord"), (self.ONE[0], "4.6", "Chord member", "115.2 kip", "chord"))
+    self.assertEqual(self.open_figures(self.word(self.NAMES)), {})
+
+  def test_a_full_register_gets_no_new_rows_and_none_is_merged(self):
+    self.session.instruction += " Only the first 12 rows are read. A row that carries more than 8 numbers is not credited."
+    self.clause(self.UPLIFT)
+    self.list(*[self.ONE] * 11, (self.ONE[0], "4.1", "Corner uplift", "112.5 psf", "corner"))
+    word = self.word(self.NAMES)
+    self.assertIn("holds 12 of the 12 rows that the task reads, and 2 clauses have no row", word)
+    self.assertIn("never merge two limits into one", word)
+    self.assertNotIn("give a row to every clause", word)
+    self.assertIn("near its limit of 12 rows: put it beside the figure in the value cell of its clause's row (at most 8 numbers in a row), and merge or", word)
+    self.assertNotIn("a row of its own", word[word.index("these figures"):])
+
+  WHOLE = " Every number in a row must be a value the clause states, so one wrong number makes the row count against the register."
+
+  def joined(self):
+    self.clause("4.7 Not more than 14 zones are used. Zones follow a 6 ft module.", "4.8 Frames come in two sizes, 55 kip and 18 kip.")
+    self.list(self.ONE, (self.ONE[0], "4.7", "Zoning", "max 14 zones; 6 ft module", "zones"), (self.ONE[0], "4.8", "Frames", "frame A 55 kip, frame G 18 kip", "frames"))
+    return self.word(self.NAMES)
+
+  def test_joined_limits_get_rows_of_their_own_where_a_row_is_judged_whole(self):
+    self.session.instruction += self.WHOLE
+    word = self.joined()
+    self.assertIn("2 row(s) put several figures side by side, and the task judges a row whole", word)
+    self.assertIn("add a row with its own figure alone (same document and clause), and leave the rows that are there as they are: "
+                  "row 3 (4.7: max 14 zones; 6 ft module); row 4 (4.8: frame A 55 kip, frame G 18 kip)", word)
+
+  def test_joined_limits_are_not_named_where_the_task_does_not_say_so(self):
+    self.assertNotIn("side by side", self.joined())
+
+  def test_joined_limits_in_a_full_register_take_the_room_of_data_rows(self):
+    self.session.instruction += " Only the first 12 rows are read. A row that carries more than 8 numbers is not credited." + self.WHOLE
+    self.clause(self.UPLIFT, "4.7 Not more than 14 zones are used. Zones follow a 6 ft module.")
+    self.list(*[self.ONE] * 9, (self.ONE[0], "4.1", "Corner uplift", "112.5 psf", "corner"), (self.ONE[0], "4.8", "Frames", "frame A 55 kip, frame G 18 kip", "frames"),
+              (self.ONE[0], "4.7", "Zoning", "max 14 zones; 6 ft module", "zones"))
+    word = self.word(self.NAMES)
+    self.assertIn("1 row(s) put several limits side by side", word)  # the frames set no limit
+    self.assertIn("make the room by joining rows that only give data, such as lines of one table or the sizes of one item (at most 8 numbers in a row),"
+                  " and drop no row for it: row 13 (4.7: max 14 zones; 6 ft module)", word)
+    self.assertIn("in the value cell of its clause's row, but never beside a limit, for the task judges a row whole (at most 8 numbers in a row)", word)
+
+  def test_a_figure_in_two_rows_of_a_clause_or_in_another_form_is_held(self):
+    self.clause("4.2 The duct fills to 40 percent at most and is 1.50 m deep, 0.6 on the resistance.")
+    self.list(self.ONE, (self.ONE[0], "4.2", "Fill", "0.40", "duct"), (self.ONE[0], "4.2", "Depth", "1.5 m; factor 0.6", "duct"))
+    self.assertEqual(self.open_figures(self.word(self.NAMES)), {})
+
+  def test_numbers_that_are_no_figures_of_a_requirement_are_not_named(self):
+    self.clause("4.3 See the check of 3.1, 3.2 and Table 4-1, section 01 33 00, NFPA 70-2023, ASCE 7-22, 29 CFR 1926.754(e)(3), UFC 3-301-01"
+                " of 11 April 2023 and drawing S-101; item 4 lists 3 cases for BF-X1 in 2026. Joists 26K9 stand on NAVD 88 as 3.3 sets it. 12 Records"
+                " are of 30 January 2026 11")
+    self.list(self.ONE, (self.ONE[0], "4.3", "References", "", "all"))
+    self.assertEqual(self.open_figures(self.word(self.NAMES)), {})
+
+  def test_a_clause_without_a_row_or_of_a_library_is_left_to_the_other_note(self):
+    self.clause(self.UPLIFT)
+    self.clause("4.4 The strength is 0.75 Fu at 65 ksi.", why="words")
+    self.list(self.ONE, (self.ONE[0], "4.4", "Strength", "factored", "bolts"))
+    self.assertEqual(self.open_figures(self.word(self.NAMES)), {})
+
+  def test_words_in_the_place_of_a_figure_from_another_document_are_named(self):
+    self.clause("4.7 Each bolt resists the uplift load of its pump, as stated in the current pump schedule P-1.", "4.8 The base is painted grey.")
+    grey = (self.ONE[0], "4.8", "Paint", "grey", "base")
+    self.list(self.ONE, grey, (self.ONE[0], "4.7", "Bolt uplift", "load as scheduled", "bolts"))
+    word = self.word(self.NAMES)
+    self.assertIn("DC-7.txt 4.7 ('load as scheduled', where the clause says: load of its pump, as stated in the current pump schedule)", word)
+    self.assertNotIn("'grey'", word)
+    for rows in ([(self.ONE[0], "4.7", "Bolt uplift", "26 kN (P-1)", "bolts")],
+                 [(self.ONE[0], "4.7", "Bolt uplift", "load as scheduled", "bolts"), (self.ONE[0], "4.7", "Uplift", "26", "bolts")]):
+      with self.subTest(rows=rows):
+        self.setUp()
+        self.clause("4.7 Each bolt resists the uplift load of its pump, as stated in the current pump schedule P-1.")
+        self.list(self.ONE, *rows)
+        self.assertNotIn("put words where", self.word(self.NAMES))
+
+  def test_a_table_is_counted_and_stands_behind_the_clauses(self):
+    self.clause("5.1 Capacity " + " | ".join(f"{n} mm | {n * 1.7:.1f} kN" for n in range(20, 34)), self.UPLIFT)
+    self.list(self.ONE, (self.ONE[0], "5.1", "Capacity", "34.0 kN", "bolts"), (self.ONE[0], "4.1", "Corner uplift", "112.5 psf", "corner"))
+    named = self.open_figures(self.word(self.NAMES))
+    self.assertEqual(list(named), ["4.1", "5.1"])
+    self.assertRegex(named["5.1"], r"^\d+ figures of a table$")
+
+  def test_the_open_figures_come_back_once_when_the_design_is_settled(self):
+    self.clause(self.UPLIFT)
+    row = (self.ONE[0], "4.1", "Corner uplift", "112.5 psf", "corner")
+    self.list(self.ONE, row)
+    self.word(self.NAMES)
+    out = Path(self.session.workdir, "output")
+    out.mkdir()
+    (out / "base.csv").write_text("part,mm\nbase,300\n")
+    (out / "register.csv").write_text("document,clause,requirement,value\n" + "".join(",".join(r[:4]) + "\n" for r in (self.ONE, row)))
+    told = []
+    for _ in range(2):
+      asyncio.run(self.agent.code_faults(True))
+      told.append([n for n in self.agent.check_notes if "but in no value on their document" in n])
+    self.assertEqual([len(t) for t in told], [1, 0])
+    self.assertIn("the design is settled now", told[0][0])
+    self.assertIn("4.1: 45, -2.50", told[0][0])
+
   def test_the_number_of_checks_is_bounded(self):
     said = []
     for n in range(config.BASIS_CHECKS + 2):
@@ -200,7 +337,8 @@ class RequirementsFirst(unittest.TestCase):
     self.assertIn("gets a row of its own", asked)
     self.assertIn("the one that applies here", asked)
     self.assertNotIn("When you write the register", asked)
-    self.assertLess(len(config.BASIS_NOTE), 1700)
+    self.assertIn("what the result is made of", asked)
+    self.assertLess(len(config.BASIS_NOTE), 1800)
 
   def test_a_compaction_keeps_the_pointer(self):
     self.assertNotIn(config.BASIS_PATH, self.agent.deliverables_note())

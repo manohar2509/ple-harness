@@ -128,12 +128,17 @@ the task speaks of (a drawing, a plan) are listed among the documents to open.
 Where the task asks for a register of the requirements, `clauses.py` lists the clauses that set one:
 those of the project's documents and those it cites (`clauses.tsv`, up to 1,000 characters each), then
 the closest clauses of the long standards (`clauses_more.tsv`, 220 characters). A cut text ends with "…".
+Tables and figures of a standard count as clauses, also where a paper cites them by a short number
+("UFC 3-301-01 Table E-1").
 
 The start notes then ask for the register as a step of its own, before the design, in
 `/tmp/ple_work/requirements.tsv`. `stages/basis.py` follows that file:
 
 - as soon as it is written, the harness compares it with the documents and says what it found, with the
   results of that turn: faults, and at the first look the clauses of the first list that have no row;
+- at that first look it also names figures without a row: those that a cited clause of the project prints and
+  no value on that document holds, and rows that put words ("as scheduled") where the figure stands in another
+  document. The list comes once more at the finish, when the design is settled;
 - after 10, 20 and 40 turns without the file it asks for it;
 - with the first check and with each reminder it names the current documents that use the task's words and
   that no call has opened yet;
@@ -150,7 +155,7 @@ survives any number of compactions. Items still open are named at the finish.
 
 ### Context compaction
 When the next request would pass `COMPACT_AT_TOKENS` (lowered to fit a known
-window), older tool results are cut first. Each cut result is saved in the task
+window, and late in a very long run to fit `TOKEN_BUDGET`), older tool results are cut first. Each cut result is saved in the task
 container, and its stub names the file. If that is not enough, the model writes
 notes on the older turns in one tool-free call. That call runs at low effort,
 except on Claude, where a changed effort would miss the prompt cache. The notes
@@ -182,14 +187,16 @@ When the model answers without a tool call:
   - checklist items not marked done;
   - an answer that announces work still to be done.
 - The check also passes on notes worth a look, such as rows that repeat one
-  another. A note goes back once: again only when it says something new.
+  another, or a pole that one table lists on a line which another table gives without
+  a point there. A note goes back once: again only when it says something new.
 - When the check finds nothing else, an answer given within 5% of the time is
   asked once to recheck the task item by item.
 
 What the check finds goes back in one message, at most `FINISH_ROUNDS` (2) times,
 and once more after the limits check or the reviewer has sent the work back, or when
-a rewrite took rows or figures out of the register (at most twice). An answer to a
-note with no tool run in between stands. With under five minutes left, the answer
+a rewrite took rows or figures out of the register (at most twice). A fault in the files
+goes back at most `FAULT_ROUNDS` (2) times running: then the worker keeps it on purpose, or
+the check is wrong. An answer to a note with no tool run in between stands. With under five minutes left, the answer
 stands.
 
 More checks follow, each with its own rounds:
@@ -205,8 +212,9 @@ More checks follow, each with its own rounds:
   Points worth one look are sent once: limits of the run's own register whose clause no
   line cites, a line that quotes several bounds and tests one, or prints only yes or no for
   a limit with a figure, a length exactly on its bound, an item that meets its limit only by
-  an exception, a limit that is not in its source's words, a delivered file never opened.
-  What comes up later goes along with the next note.
+  an exception, a limit that is not in its source's words, a delivered file never opened, and
+  a checker that never compares the parts of the delivery with each other (a line and the
+  points on it, an outline and its area). What comes up later goes along with the next note.
   While each note leaves fewer points open than the last, up to `LIMITS_MOST` (6) go out.
 - **The contact test** (`solids.py`), part of the limits check, for tasks that deliver a
   3D model free of clashes. It lists every pair of solids that touch or overlap, by any
@@ -226,15 +234,37 @@ More checks follow, each with its own rounds:
   a limit that the worker's checker did not see, which cost 0.06. The rule behind it: where a broken limit forfeits the
   design, saving 10% pays only with less than a 10% chance of breaking one. Totals within
   `IMPROVE_GAIN` (5%) decide nothing.
-- **The independent check** (`stages/recheck.py`), once, on the design that passed the checks
-  above. The worker's checker shares each reading of the worker, so a rule that both
-  misread passes there. A second agent with a context of its own gets the task, the scan and
-  the delivered files, takes only the choices from them, and works the deciding results out
-  again with its own script: first the limits on what is built, last a sample of the copied
-  values. It is told when half of its calls are used and when few are left. It reports what
-  is wrong, and what holds only in the easier of two readings, by an exception or with hardly
-  any room. The worker settles each point by the words of the document. At most
-  `RECHECK_TURNS` (40) calls and a quarter of the time left; `RECHECK=0` turns it off.
+- **The independent check** (`stages/recheck.py`, `stages/verdicts.py`), once, on the design
+  that passed the checks above. The worker's checker shares each reading of the worker, so a
+  rule that both misread passes there. A second agent with a context of its own gets the task,
+  the scan and the delivered files, not the worker's notes or programs, and settles a list of
+  limits that code makes:
+  - The list holds the task's own rules, the rows of the worker's register that limit or
+    forbid something, each with the words of its clause, and what only the worker's checker
+    knows. The most telling come first, 64 at most; the log says how many fell off. What is
+    about money stays off it. One limit is the harness's own: the parts of the delivery agree.
+  - The checker measures the delivery with its own scripts and fills in a table with a line
+    for each bound: item, value, bound, verdict, the words that decide. It works results out
+    by the method that the documents give, with nothing added: the worker and the note to it
+    hold to the same rule, since a value with extras of its own fits no other calculation.
+  - Code reads the table. While the check runs, it tells the checker whenever no limit got a
+    new line. At the end it sends back limits and figures without a line, verdicts that their
+    own numbers contradict, and spacings that stand exactly on their bound, twice at most.
+  - The worker gets what is broken, what holds only in the easier of two readings, by an
+    exception or with hardly any room, and what the delivery reports otherwise. It settles
+    each point by the words of the document.
+
+  It takes at most 8 calls and one more for every two limits, and a quarter of the time left.
+  `RECHECK=0` turns it off. `RECHECK_SLICES` (1) deals the list out to several
+  checkers, each with about `RECHECK_SLICE` (48) limits. With 0, or where fewer than four
+  limits are known, the second agent makes its own list and writes a report instead
+  (`RECHECK_TURNS`, 40 calls).
+
+  A rework can break what held before, or repair a limit at one place of two. So the same
+  checkers measure the reworked files once more, and what is still broken or new goes back.
+  In a free trial a second check took a repaired study from 0.585 to 0.669: it named a line
+  that all repairs had turned away from its wall, and a structure that one end still lacked.
+  `RECHECK_AGAIN=0` turns it off.
 - **The reviewer** (`second_look`), one call with no other context, at the worker's
   own effort. It reads the task, the delivered files, the limits checker with its
   output, and the answer. With a window of 900,000 tokens or more it also reads the
@@ -307,12 +337,18 @@ changed, including one copied in with an old time stamp. It reports:
   - whether the document exists, and is not archived or superseded;
   - whether it holds the row's clause and value, compared as numbers (310,000 is
     310000);
-  - whether a cell names two documents;
+  - whether a cell names two documents; where the task allows a row only one, also a title that carries
+    the number of another file;
   - which current input files no row cites, whether the row names a document by its file, its title or
     its number (SDC-02 Rev 2);
   - which clauses that set a requirement have no row (`clauses.py` lists them from the
-    project's documents and from the standards the register cites). The whole list goes out
-    until the register has grown from it, then only the closest clauses;
+    project's documents and from the standards the register cites). The note names the hundred
+    closest by number and first words, and forty once the register has grown from it; `clauses_open.tsv`
+    has them all in the same order: clauses that the project's papers cite by their very number, and
+    those whose neighbours have rows, come first. A register at the task's limit of rows is asked to
+    swap a row, never to merge two;
+  - which rows cite a whole chapter although the document numbers the clause;
+  - which figures of the cited project clauses stand in no value (`figures_open.tsv`);
   - which rows and figures the last check saw and a rewrite has taken out since.
 
 Rows that repeat one another and items a source table lists that a "one row per X"
@@ -335,10 +371,12 @@ environment variables. Optional settings under `env:` in `submission.yaml`:
 | `MAX_OUTPUT_TOKENS` | `65536` for Gemini, else `32000` | Completion tokens per call (lowered automatically if the endpoint caps it lower) |
 | `MODEL_CONTEXT_TOKENS` | `131072` for gpt-oss, `1048576` for Gemini, `1000000` for Claude, else unknown | The window; on a small one, tool results and the file inventory are shown shorter |
 | `COMPACT_AT_TOKENS` | `82000` for gpt-oss, `800000` for Gemini, `400000` for Claude, `150000` otherwise | Prompt size that starts compaction; lowered to leave room for output in a known window |
+| `TOKEN_BUDGET` | `95000000` | Tokens one run may use, input and output of all calls, cached ones included; `0`: no limit (the contest stops a task at 100 million) |
 | `VIEW_IMAGES` | `1` | `0` removes `view_image` |
 | `BASIS_FIRST` | `1` | `0` leaves the register to the end: no early list, no early check |
 | `LIMITS_CHECK` | `1` | `0` turns the limits check off |
 | `IMPROVE` | `0` | `1` turns the improvement round on (a passing version is saved either way) |
+| `RECHECK` | `1` | `0` turns the independent check off; `RECHECK_SLICES`, `RECHECK_SLICE` and `RECHECK_AGAIN` change how it runs (see above) |
 | `REVIEW_PASS` | `1` | `0` turns the reviewer call off |
 | `ASK_LIST` | `1` | `0` turns off the list of the task's separate requests |
 | `TEXT_CALLS` | `auto` | Run a tool call printed as text: `auto` only for a model on this machine, `1` always, `0` never |
@@ -399,6 +437,7 @@ paid call (see `tests/README.md`).
 | `stages/limits.py` | the limits check: the worker's own checker, run on the delivered files |
 | `stages/improve.py` | the improvement round, the saved version and the choice between two versions |
 | `stages/recheck.py` | the independent check: a second agent that works the deciding results out again |
+| `stages/verdicts.py` | the list of limits that it settles, and what code reads from its table |
 
 `local/submission.qwen.yaml` holds the settings for the 32k-window Qwen server
 used in development. `local/submission.bedrock.yaml` is the same for gpt-oss-120b

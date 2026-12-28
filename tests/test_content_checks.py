@@ -75,6 +75,10 @@ check("zip list: names that are patterns, one per item, are marked so", spec and
 INLINE = "Write `output/submission.zip` containing `study.xlsx` and the report at the zip root. Use the sheet names."
 spec = checks.archive_specs(INLINE)
 check("zip list: a name in the sentence itself", spec and spec[0]["members"] == ["study.xlsx"] and spec[0]["root"], str(spec))
+LATER = ("Write `output/submission.zip` containing `study.xlsx` and the report at the zip root. Use the sheet names and header row"
+         " of `templates/study_TEMPLATE.xlsx` (header in row 1).")
+spec = checks.archive_specs(LATER)
+check("zip list: a name from a later sentence is marked, as it may be an input", spec and spec[0]["later"] == ["templates/study_TEMPLATE.xlsx"], str(spec))
 MILESTONE = "Write a first COMPLETE version of `output/submission.zip` within your first ~100 steps, then iterate on it."
 check("a milestone sentence is not a zip list", checks.archive_specs(MILESTONE) == [])
 check("no zip, no list", checks.archive_specs("Write `output/report.md` with the results.") == [])
@@ -140,7 +144,7 @@ def workbook(sheets):
 def pdf_with(text):
     stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode())
     body = (b"%PDF-1.4\n1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj\n2 0 obj <</Type /Pages /Kids [3 0 R] /Count 1>> endobj\n"
-            b"3 0 obj <</Type /Page /Parent 2 0 R /Contents 4 0 R>> endobj\n4 0 obj <</Length " + str(len(stream)).encode()
+            b"3 0 obj <</Type /Page /Parent 2 0 R /MediaBox [0 0 100000 800] /Resources <</Font <</F1 <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>>>>>> /Contents 4 0 R>> endobj\n4 0 obj <</Length " + str(len(stream)).encode()
             + b" /Filter /FlateDecode>>\nstream\n" + stream + b"\nendstream\nendobj\ntrailer <</Root 1 0 R>>\n%%EOF\n")
     return body
 
@@ -415,6 +419,27 @@ check("a Total row that averages a non-money column is not a fault",
       not any("add up to" in x and not x.startswith("CHECK") for x in r), str(r)[:400])
 
 # --- the register audit: superseded only by path, the rest notes, and the task's own limits
+# --- what one table lists on a line that another table gives
+LINES = [["item", "seg", "route"], ["F1", "1", "0,0; 10,40"], ["F1", "2", "10,40; 1510,40"], ["F2", "1", "0,0; 30,0; 60,0"]]
+def with_points(*points, lines=LINES, head=("item", "id", "x_ft", "y_ft")):
+    d, task, start = workspace()
+    write_zip(os.path.join(task, "output", "submission.zip"), {"study.xlsx": workbook({"Segments": lines, "Structures": [list(head)] + [list(p) for p in points]})})
+    return [x for x in run(d, start, "Write `output/submission.zip`.", task) if "lie on the line" in x or "comparison of lines" in x]
+
+r = with_points(("F1", "P1", "10", "40"), ("F1", "P2", "400", "40.02"), ("F1", "P3", "800", "39.98"), ("F1", "P4", "1510", "40"), ("F2", "S1", "30", "0"))
+check("line: supports between the two ends of a line are named, with the length that stays unbroken",
+      len(r) == 1 and r[0].startswith("CHECK: ") and "2 point(s) of F1 (P2, P3)" in r[0] and "sheet Segments" in r[0] and "takes its 1500" in r[0], str(r)[:500])
+r = with_points(("F1", "P2", "400", "40"), lines=[["item", "route"], ["F1", "0,0; 10,40; 400,40; 1510,40"]])
+check("line: a point that the line itself has is fine", not r, str(r)[:300])
+r = with_points(("F1", "B1", "400", "90"), ("F3", "B2", "400", "40"))
+check("line: a point off the line, or of an item without a line, is fine", not r, str(r)[:300])
+r = with_points(("F1", "P2", "400", "40"), head=("item", "id", "width", "depth"))
+check("line: columns that are no positions are passed over", not r, str(r)[:300])
+r = with_points(("F1", "P2", "400", "40"), lines=[["item", "sizes"], ["F1", "10, 40"], ["F1", "1,500"], ["F1", "12.5; 13.5"], ["F1", "a,b; c,d"]])
+check("line: a size, a number or a list is no line", not r, str(r)[:300])
+r = with_points(("F1", "P2", "400", "40", "0"), lines=[["item", "route"], ["F1", "(0, 40, 0), (1500, 40, 0)"]], head=("item", "id", "X (m)", "Y (m)", "Z (m)"))
+check("line: points in brackets, with heights", len(r) == 1 and "1 point(s) of F1 (P2)" in r[0], str(r)[:300])
+
 def run_audit(d, start, instruction, task_root):
     cmd = checks.command(d, start, instruction, True, task_root, True)
     cmd = cmd.replace(checks.START_MANIFEST, "/nonexistent/start_manifest.json").replace("> " + checks.REPORT_PATH, "")
@@ -535,6 +560,35 @@ check("register rules: 'no cap on the number of rows' gives none",
       checks.register_rules("extra correct rows are neutral and there is no cap on the number of rows") == {})
 check("register rules: the first 400 register rows are scanned",
       checks.register_rules("only the first 400 register rows are scanned") == {"rows": 400})
+
+for words in ("every number in a row must be a value the cited clause states, so one wrong number makes the row\ncount against the register even when another is right",
+              "a clause that does not appear in the document it cites, or a number that contradicts that clause, is a **wrong row**;",
+              "**One row states one requirement**: a row is credited with at most one of them, and a list of values is not a register row"):
+    check("register rules: a row is judged whole: " + words[:40], checks.register_rules(words).get("whole") == 1)
+for words in ("one row per requirement, with the value it sets", "It is what the grader parses: every number in it is yours", "The value column is a record for the reviewer.",
+              "one row per item: a figure is given for each", "Rows citing a superseded document count against you: a single such row fails the family"):
+    check("register rules: no word on whole rows: " + words[:40], "whole" not in checks.register_rules(words))
+JOINED = ['R1,EDS-26_rev4.txt,5.3.2,zoning,"max 14 zones; 6 ft module",-\n', 'R2,EDS-26_rev4.txt,5.3.3,lead time,"2, 3, 4 weeks",-\n', 'R3,EDS-26_rev4.txt,5.4,ambient,20,C\n'] + [
+    "R%d,EDS-26_rev4.txt,5.3.2,earth ambient,3,K\n" % i for i in range(4, 46)]
+WHOLE = " One wrong number makes the row count against the register."
+for told, wanted in (("", False), (WHOLE, True), (WHOLE, False)):  # said by the task; and once only at the finish
+    d, task, start = register_workspace(JOINED, docs)
+    if wanted and os.path.exists("/tmp/ple_work/joined_rows.told"):
+        os.remove("/tmp/ple_work/joined_rows.told")
+    r = [x for x in run_audit(d, start, "Write `output/constraint_register.csv`." + told, task) if "side by side" in x]
+    check(f"register: joined figures are named {'once ' * wanted}{'where the task judges a row whole' if told else 'not at all otherwise'} ({wanted})",
+          bool(r) == wanted and (not wanted or "1 row(s)" in r[0] and "row 2 (5.3.2: max 14 zones; 6 ft module)" in r[0] and "weeks" not in r[0]), str(r)[:500])
+if os.path.exists("/tmp/ple_work/joined_rows.told"):
+    os.remove("/tmp/ple_work/joined_rows.told")
+
+both = os.path.join(tempfile.mkdtemp(), "w")
+os.makedirs(both + "/output")
+with open(both + "/output/constraint_register.csv", "w") as f:
+    f.write("document,clause,requirement,value\nCriteria,\"2-4.4, Table E-1\",Roof live load,20 psf\nCriteria,\"4.1, 4.2\",Foot traffic,200 sq ft\nCriteria,Table 3-1,Factor,1.1\n")
+for told, wanted in ((" " + WHOLE, True), ("", False)):
+    r = [x for x in run_audit(both, start, "Write `output/constraint_register.csv`." + told, task) if "credited to neither" in x]
+    check(f"register: a table cited beside a clause is named {'where the task judges a row whole' if told else 'not at all otherwise'}",
+          bool(r) == wanted and (not wanted or "1 row(s)" in r[0] and "row 2 ('2-4.4, Table E-1')" in r[0] and "4.1, 4.2" not in r[0]), str(r)[:500])
 
 print(f"\n{sum(res)}/{len(res)} passed")
 raise SystemExit(0 if all(res) else 1)

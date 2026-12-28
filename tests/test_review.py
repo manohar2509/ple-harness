@@ -193,6 +193,14 @@ check("a script that printed a document opens it: its title and its best line we
 import config as _c
 check("the review keeps an answer that the record supports", "do not ask for an answer to be withdrawn" in _c.REVIEW_PROMPT and "A doubt takes no answer away" in _c.REVIEW_NOTE)
 
+check("a method that the task's own text gives is settled for the reviewer, the worker and the checker",
+      "is modelled, calculated, counted or checked is settled" in _c.REVIEW_PROMPT and "keeps the value of that method" in _c.REVIEW_NOTE
+      and "Where the task, or else they, give the method" in _c.SYSTEM)
+
+check("a figure that the project's documents print stands against a standard that is not among them, for the checker and for the worker",
+      any("breaks no limit and makes no fault" in v for v in vars(_c).values() if isinstance(v, str))
+      and "rests on a standard or a table that is not among them, keep the documents' figure" in _c.RECHECK_NOTE)
+
 # what the reviewer is shown: every sheet, each file once, every cut stated
 import subprocess, zipfile
 v = tempfile.mkdtemp(prefix="ple_view_"); os.makedirs(os.path.join(v, "output"))

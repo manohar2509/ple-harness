@@ -30,7 +30,7 @@ import checks
 from intake import OLD_NAME
 import solids
 import taskbridge
-from config import (LIMITS_ASK, LIMITS_BACK, LIMITS_CHECK, LIMITS_FORM, LIMITS_MIN_SEC, LIMITS_MOST, LIMITS_OBJECTIVE,
+from config import (LIMITS_AGREE, LIMITS_ASK, LIMITS_BACK, LIMITS_CHECK, LIMITS_FORM, LIMITS_MIN_SEC, LIMITS_MOST, LIMITS_OBJECTIVE,
                     LIMITS_PATH, LIMITS_PROSE, LIMITS_REPORT, LIMITS_ROUNDS, LIMITS_STILL, LIMITS_RUN_SEC, OBJECTIVE, START_MARK)
 from core.util import unwrap
 
@@ -38,7 +38,7 @@ from core.util import unwrap
 # may take, where the report goes, the folder of text copies, the prose extensions (JSON), the task text.
 LIMITS_SCRIPT = r'''
 import ast, csv, hashlib, html, io, json, os, re, signal, subprocess, sys, tokenize, zipfile
-OLD_NAME = ''' + repr(OLD_NAME) + '\n' + checks.XLSX_ROWS + checks.NUMBERS + checks.CLAUSES + r'''
+OLD_NAME = ''' + repr(OLD_NAME) + '\n' + checks.XLSX_ROWS + checks.NUMBERS + checks.CLAUSES + checks.WORDED + r'''
 root, mark, checker, seconds, report_path, text_dir, prose, instruction = sys.argv[1:9]
 manifest_path = sys.argv[9] if len(sys.argv) > 9 else ""
 basis_path = sys.argv[10] if len(sys.argv) > 10 else ""
@@ -69,7 +69,7 @@ def moved_in(path):
 report = {"state": "", "lines": 0, "fails": [], "left_out": [], "empty": [], "bad": [], "untested": [],
           "unquoted": [], "unread": [], "blind": False, "rewrote": [], "error": "", "files": [], "source": "", "output": "",
           "crashed": "", "ended": "", "beyond": [], "on_bound": [], "allowed": [], "merged": [], "doubt": [], "rules": [], "objective": None,
-          "file_hashes": {}, "checker_hash": "", "limits_summary": {}}
+          "file_hashes": {}, "checker_hash": "", "limits_summary": {}, "task_rules": [], "register": [], "apart": []}
 
 def finish(state, **more):
     report.update(state=state, **more)
@@ -447,7 +447,7 @@ def _doc_key(text):
     return re.sub(r"[^a-z0-9]+", "", m.group(1).lower()) if m else ""
 
 none_apply = ""
-line_tests = []  # of each line of the checker: the doc key, the clauses it cites, the numbers it holds, the words of its limit
+line_tests = []  # of each line of the checker: the doc key, its source, the numbers it holds, the words of its limit
 quoted_beside = []  # the lines that quote bounds beside the one they test: the line, its clauses, these bounds
 single = []  # of each other line: its clauses and numbers
 for r in rows:
@@ -459,7 +459,7 @@ for r in rows:
             report["empty"].append("it says that no limit applies")
         continue
     held = f"{r['limit']} {short(r.get('worst'), 400)}"
-    line_tests.append((_doc_key(src), clause_words(r.get("source") or ""), as_shares(values_in(held), held), stems(r["limit"])))
+    line_tests.append((_doc_key(src), r.get("source"), as_shares(values_in(held), held), stems(r["limit"])))
     beside = merged(str(r["limit"]), r.get("worst"))
     if beside:
         quoted_beside.append((short(tag, 110), places(r.get("source")), beside))
@@ -516,7 +516,7 @@ RULE = re.compile(r"\b(?:must|shall|may not|cannot|can not|never|prohibited|forb
                   r"|(?:is|are) (?:rejected|checked|measured|tested|counted)|fails?|overlap\w*|without (?:a )?(?:gap|overlap)|clear of)\b", re.I)
 PAPER = re.compile(r"\b(?:files?|csv|pdf|zip|json|docx|xlsx|folders?|memo\w*|registers?|columns?|headers?|sheets?|reports?|answers?|rows?"
                    r"|narrative|workbook|deliverables?|document(?:s|ed|ation)?|submit\w*|submission|cite\w*|quote\w*|write|filename\w*"
-                   r"|scor\w+|grad\w+|credit\w*|verifier|judged|script|application|contents)\b|`", re.I)
+                   r"|scor\w+|grad\w+|credit\w*|verifier|judged|script|application|contents|packages?|pars\w+|pip|internet|network access)\b|`", re.I)
 brief = instruction + "".join("\n\n" + read(p, 200_000) for p in copies if is_task(p))
 held_words = [(stems(f"{r['limit']} {short(r.get('worst'), 200)}"), values_in(str(r["limit"]))) for r in rows]
 def holds(sentence, said):
@@ -524,9 +524,11 @@ def holds(sentence, said):
     return any(2 * len(said & words) >= len(said) or figures & numbers and len(said & words) >= 2 for words, numbers in held_words)
 for sentence in dict.fromkeys(" ".join(x.replace("**", "").split()).strip(" -*") for x in re.split(r"(?<=[.;!?])\s+|\n\s*\n|\n\s*(?:[-*|#]|\d+[.)])", brief)):
     said = stems(sentence)
-    if len(said) >= 4 and RULE.search(sentence) and not PAPER.search(sentence) and not holds(sentence, said):
-        report["rules"].append(short(sentence, 330))
-report["rules"] = report["rules"][:12]
+    if len(said) >= 4 and RULE.search(sentence) and not PAPER.search(sentence):
+        report["task_rules"].append(short(sentence, 330))  # for the independent check, held or not
+        if not holds(sentence, said):
+            report["rules"].append(short(sentence, 330))
+report["rules"], report["task_rules"] = report["rules"][:12], report["task_rules"][:24]
 for tag, cited, bounds in quoted_beside:  # what another line of the same clause tests is settled
     held = set().union(*(numbers for other, numbers in single if same_clause(cited, other)))
     bounds = [b for b in bounds if as_value(b.split()[0]) not in held]
@@ -578,16 +580,40 @@ def registers():
                 yield [row for row in csv.reader(f, delimiter="\t") if any(c.strip() for c in row)]
         except OSError:
             pass
-def on_a_line(doc_id, clauses, numbers, words):
+def on_a_line(doc, every, clauses, numbers, words):
     """Whether a line tests this row of the register: matching doc (if both name one) and clause, or same number in same words."""
-    for ldoc, cited, figures, said in line_tests:
+    doc_id = _doc_key(doc)
+    for ldoc, source, figures, said in line_tests:
         if doc_id and ldoc and doc_id != ldoc:
             continue
-        if same_clause(clauses, cited):
+        if cites(source, doc, clauses, every):
             return True
         if bool(numbers & figures) and (not clauses or 2 * len(words & said) >= len(words)):
             return True
     return False
+# --- the parts of the delivery that a reader may go by alone, where no line of the checker compares them
+def parts():
+    """The delivered tables, drawings and models, a workbook by its sheets; not the registers, nor a copy beside its zip."""
+    found = {}
+    for z, held in [(None, [p for p in files if p not in members])] + list(members.items()):
+        for name in held:
+            base = os.path.basename(name)
+            if base not in measured or "register" in base.lower():
+                continue
+            found.setdefault(base, [base])
+            if kind(base) == ".xlsx" and len(found[base]) == 1:
+                try:
+                    data = open(name, "rb").read() if z is None else zipfile.ZipFile(z).read(name)
+                    sheets = [s for s, table in xlsx_rows(zipfile.ZipFile(io.BytesIO(data))).items() if len(table) > 1 and "register" not in s.lower()]
+                    found[base] = [f"{base} {s}" for s in sheets] or [base]
+                except Exception:
+                    pass
+    return [part for held in found.values() for part in held]
+AGREES = re.compile(r"\b(?:agrees?|agreement|consisten\w+|match(?:es)?|identical|coincides?|the same (?:in|as))\b", re.I)
+if not none_apply and not any(AGREES.search(str(r["limit"])) for r in rows):
+    held = parts()
+    report["apart"] = [short(p, 60) for p in held[:12]] if len(held) > 1 else []
+
 seen_reg_rows = set()
 for table in registers():
     table = [[str(c).strip() for c in r] for r in table if any(str(c).strip() for c in r)]
@@ -600,16 +626,20 @@ for table in registers():
     if value is None or doc is None:
         continue
     cell = lambda r, i: r[i] if i is not None and i < len(r) else ""
+    every = all_names(cell(r, doc) for r in table[1:])
     for n, r in enumerate(table[1:], 2):
         dk = _doc_key(cell(r, doc))
         dedup = (dk, flat(cell(r, clause)), flat(cell(r, value)))
         if dedup in seen_reg_rows:
             continue
         seen_reg_rows.add(dedup)
+        if len(report["register"]) < 400:
+            report["register"].append([short(cell(r, i), 300) for i in (doc, clause, what, value)])
         numbers = values_in(re.sub(r"\b[A-Za-z]+\w*(?:-\w*\d\w*)+", " ", cell(r, value)))
         numbers = as_shares(numbers - {0.0, 1.0} or numbers, cell(r, value))  # a ratio of at most 1.0 is a limit too
-        if numbers and LIMIT_WORDS.search(cell(r, what) + " " + cell(r, value)) and not on_a_line(
-                dk, clause_words(cell(r, clause)), numbers, stems(cell(r, what))):
+        own = cell(r, what) + " " + cell(r, value)
+        if (numbers and LIMIT_WORDS.search(own) or worded_rule(own)) and not on_a_line(
+                cell(r, doc), every, clause_words(cell(r, clause)), numbers, stems(cell(r, what))):
             report["untested"].append(f"row {n}: {short(cell(r, what), 90)}: {short(cell(r, value), 60)} [{short(cell(r, doc), 60)} {short(cell(r, clause), 24)}]")
 report["more_untested"] = max(0, len(report["untested"]) - 40)
 report["untested"] = report["untested"][:40]
@@ -793,8 +823,9 @@ class Limits:
     if report.get("allowed"):
       look.append("These meet their limit only by an exception. Whoever judges the work may not grant it, or not accept the"
                   " calculation or condition that it rests on, and then the whole design fails the limit. Avoid each one that can"
-                  " be avoided for up to about a fifth of what its item costs, weighs or measures. Where one stays, show"
-                  " in the delivery that each of its conditions is met:\n  - " + "\n  - ".join(report["allowed"][:10]))
+                  " be avoided for up to about a third of what its item costs, weighs or measures, and then at every place of"
+                  " the item: one that is left fails it all the same. Where one stays, show in the delivery that each of its"
+                  " conditions is met:\n  - " + "\n  - ".join(report["allowed"][:10]))
     if report.get("on_bound"):
       look.append("These stand exactly on their bound. A product that is made in that size is fine. A position, a length or a distance"
                   " that you chose can fail by rounding in another tool, so leave a small margin there:\n  - "
@@ -807,6 +838,9 @@ class Limits:
                   " a line of its own, tested both ways: that what must be there is there, and that nothing stands where nothing may"
                   " (an opening, a gap, a zone left out). Pass over those that ask nothing of the design:\n  - "
                   + "\n  - ".join(report["rules"]))
+    if report.get("apart"):
+      look.append("No line of the checker compares the parts of the delivery with each other, and a reader may go by any one of them"
+                  " alone (" + ", ".join(report["apart"]) + "). Add a line for it: " + LIMITS_AGREE)
     if report["untested"]:
       more = report.get("more_untested", 0)
       look.append("Your own register sets these limits, and no line of the checker cites their clause. Test each one"

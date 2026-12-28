@@ -30,8 +30,8 @@ from typing import Any
 from config import (ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, ASKS_PROMPT, COVER_CHARS, COVERAGE_PROMPT, DELIVERED_PATH,
                     KEPT_CHARS, KEPT_CHECK, KEPT_NOTE, KEPT_PROMPT, LIMITS_CHECK, OBJECTIVE_HINT, SIDE_EFFORT)
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
-from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES, EARLY_SHARE, FINISH_CHECK_MIN_SEC, FINISH_ROUNDS,
-                    FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, WAITS_FOR_OTHERS)
+from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES, EARLY_SHARE, FAULT_ROUNDS, FINISH_CHECK_MIN_SEC,
+                    FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, WAITS_FOR_OTHERS)
 from config import (REVIEW_BLIND, REVIEW_DOC_CHARS, REVIEW_DOCS_CHARS, REVIEW_DOCS_PATH, REVIEW_DRAWN, REVIEW_IMAGE_CHARS, REVIEW_IMAGES,
                     REVIEW_ENOUGH_SEC, REVIEW_GAPS, REVIEW_HEAD, REVIEW_MAX, REVIEW_MIN_SEC, REVIEW_MIN_SHARE, REVIEW_NOTE, REVIEW_OPEN_CHARS, REVIEW_PASS, REVIEW_PICTURES,
                     REVIEW_PROMPT, REVIEW_QUOTE, REVIEW_SEEN, REVIEW_SOURCES, REVIEW_UNOPENED)
@@ -201,6 +201,7 @@ class Quality(Recheck):
   full_at = 0  # tool_calls_run when it came
   full_asked = False  # the complete answer has been asked for again
   takebacks = 0  # finish checks that found the register short of what it held before
+  faults_told: dict[str, int] = {}  # how often running a fault in the files has gone back
 
   def gate_timeout(self, seconds: int) -> int:
     """Returns `seconds`, cut so that a check cannot run past the deadline."""
@@ -679,11 +680,15 @@ class Quality(Recheck):
     if announces_work(text):
       items.append("Your reply announces work that is still to be done: do it now with your tools.")
     self.missing_left = missing = await self.missing_outputs()
-    self.file_faults = self.output_lines(missing) + (await self.code_faults(kept=True))[:25]
+    found = (await self.code_faults(kept=True))[:25]
+    # one that has gone back twice running is the worker's choice, or a mistake of the check: it holds up nothing more
+    self.faults_told = {f: self.faults_told.get(f, 0) for f in found}
+    kept = [f for f in found if self.faults_told[f] >= FAULT_ROUNDS]
+    self.file_faults = self.output_lines(missing) + found
     self.takebacks = min(2, self.takebacks + any(checks.LOST in f for f in self.file_faults))
-    rounds = (FINISH_ROUNDS + bool(self.limits_sent) + bool(self.recheck_sent) + bool(self.review_sent) + self.improve_rounds
+    rounds = (FINISH_ROUNDS + bool(self.limits_sent) + self.recheck_sent + bool(self.review_sent) + self.improve_rounds
               + self.takebacks)
-    items += self.file_faults
+    items += [f for f in self.file_faults if f not in kept]
     claimed = await self.claimed_missing(text, missing)
     if claimed:
       items.append("Your answer names files that do not exist: " + ", ".join(claimed[:12]))
@@ -714,7 +719,9 @@ class Quality(Recheck):
     self.checked_at = self.tool_calls_run
     for n in notes:
       self.notes_sent |= note_parts(n)
-    await self.session.log(f"finish check {self.finish_rounds} of {rounds}: {len(items)} item(s), {len(notes)} note(s)")
+    self.faults_told.update({f: self.faults_told[f] + 1 for f in found if f in items})
+    await self.session.log(f"finish check {self.finish_rounds} of {rounds}: {len(items)} item(s), {len(notes)} note(s)"
+                           + (f"; {len(kept)} that went back {FAULT_ROUNDS} times left out" if kept else ""))
     reread = early and (
         f"You are finishing after {int(used // 60)} minutes of about {int(self.time_total // 60)}. Before you"
         " answer again, reread the task and check each thing it asks for (each case, value, section and file)"

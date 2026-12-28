@@ -220,6 +220,59 @@ class Correctness(unittest.TestCase):
     self.assertEqual("", self.finish())
     self.assertEqual(3, self.agent.finish_rounds)
 
+  def test_a_fault_that_stays_goes_back_twice_running_and_no_more(self):
+    asks, old = "output/submission.zip: missing from it: a.csv", "output/submission.zip holds an old copy of b.csv"
+    self.notes_only([])
+    batches = [[asks, old], [asks], [asks, old], [asks], [old], [asks]]
+    async def faults(**_k): self.agent.check_notes = []; return batches.pop(0)
+    self.agent.code_faults, self.agent.recheck_sent = faults, 9  # enough rounds
+    notes = [self.finish() for _ in range(6)]
+    self.assertEqual([True, True, False, False, False, True], [asks in n for n in notes])  # it has gone in between: new again
+    self.assertEqual([True, False, True, False, True, False], [old in n for n in notes])
+    self.assertEqual("", notes[3])  # nothing else is open: the answer stands
+    self.assertTrue(any("1 that went back 2 times left out" in l for l in self.session.logs))
+
+  def test_a_row_with_a_name_for_its_value_is_not_lost_while_it_stands(self):
+    self.session.instruction = "Write output/register.csv."
+    self.file("project/Quote_114.txt", "Quote 114. Note 6 Duct EB20-5 is 5 in inside. Note 7 Freight is included.\n")
+    head = "document,clause,requirement,value\n"
+    self.file("output/register.csv", head + "Quote_114.txt,Note 6,duct of the ductbank,EB20-5 at 5.0 in\nQuote_114.txt,Note 7,freight,included\n")
+    self.agent.finish_rounds, self.agent.notes_sent = 2, {"all"}
+    self.finish()
+    self.file("output/register.csv", head + "Quote_114.txt,Note 6,duct of the ductbank,EB20-5 at 5.0 in\nQuote_114.txt,Note 7,freight charge,included\n")
+    self.assertNotIn("held at the last check", self.finish())  # the row stands as it was
+    self.file("output/register.csv", head + "Quote_114.txt,Note 6,duct of the ductbank,5.0 in inside\nQuote_114.txt,Note 7,freight charge,included\n")
+    self.assertNotIn("held at the last check", self.finish())  # "-5" of a part's name is no figure
+
+  def test_a_lost_row_without_a_column_for_its_words_is_named_by_its_value(self):
+    self.session.instruction = "Write output/register.csv."
+    self.file("project/Quote_114.txt", "Quote 114. Note 6 Duct is 5 in inside. Note 7 Freight is included. Note 8 Lead time 14 weeks.\n")
+    head = "document,clause,value,applies_to\n"
+    rows = ["Quote_114.txt,Note 6,5.0 in,duct", "Quote_114.txt,Note 7,included,freight", "Quote_114.txt,Note 8,14 weeks,procurement"]
+    self.file("output/register.csv", head + "\n".join(rows) + "\n")
+    self.agent.finish_rounds, self.agent.notes_sent = 2, {"all"}
+    self.finish()
+    self.file("output/register.csv", head + "\n".join(rows[:1] + rows[2:]) + "\n")
+    note = self.finish()
+    self.assertIn("Note 7 (the row: included)", note)
+    self.assertNotIn("(the row: )", note)
+
+  def test_a_file_of_the_task_that_the_zip_sentence_goes_on_to_name_is_an_input(self):
+    import zipfile
+    self.session.instruction = ("Write `output/submission.zip` containing `study.xlsx` and the report at the zip root. Use the sheet names of"
+                                " `templates/study_TEMPLATE.xlsx` and add `extra/notes.md` to it.")
+    self.file("templates/study_TEMPLATE.xlsx", "a template")
+    self.run_async(self.session.exec(checks.manifest_command(self.session.workdir)))
+    os.utime(Path(self.session.workdir, "templates/study_TEMPLATE.xlsx"), (1, 1))
+    z = self.file("output/submission.zip", "")
+    with zipfile.ZipFile(z, "w") as f:
+      f.writestr("study.txt", "x")
+    found = "\n".join(self.run_async(self.agent.code_faults()) + self.agent.check_notes)
+    missing = found[found.index("missing from it: "):].splitlines()[0]
+    self.assertIn("study.xlsx", missing)
+    self.assertIn("extra/notes.md", missing)  # that one is not among the inputs
+    self.assertNotIn("study_TEMPLATE.xlsx", missing)
+
   def test_what_a_rewrite_takes_out_of_the_register_goes_back_once(self):
     self.session.instruction = "Write output/register.csv."
     self.file("project/Standard_Rev3.txt", "Standard Rev 3. 2.4 Withstand the fault current of the source. 4.9 Spans of 300 ft. 5.1 Trays.\n")

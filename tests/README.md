@@ -29,6 +29,7 @@ python3 tests/test_slow_runs.py             # long runs: waits, time limits and 
 python3 tests/test_review.py                # the reviewer: when it runs, what it is shown, what goes back
 python3 tests/test_limits.py                # the limits check: the worker's checker, run on the delivered files
 python3 tests/test_recheck.py               # the independent check: the second agent, its report and what it may not change
+python3 tests/test_verdicts.py              # the list of limits that it settles, and what code reads from its table
 python3 tests/test_improve.py               # the improvement round and the choice between two versions
 python3 tests/test_basis.py                 # the register first: the worker's early list, its check, whole-line reads
 python3 tests/test_clauses.py               # the requirements list, and the register compared with it
@@ -36,6 +37,9 @@ python3 tests/test_solids.py                # the contact test for solids that t
 python3 tests/test_readers.py               # the file reader: tables, workbooks, drawings, building models
 python3 tests/test_formats.py               # the file reader on small files of many other kinds
 python3 tests/test_faults.py                # small runtime faults: refused requests, streamed parts, failed calls, the last answer
+python3 tests/test_packages.py              # every package the entry imports is one that requirements.txt installs
+python3 tests/test_patterns.py              # no regular expression of the entry, or of its scripts, runs for ever on a long word
+python3 tests/test_token_budget.py          # a run that never stops ends under the contest's 100 million tokens, with an answer
 ```
 
 `run_scenarios.py` needs no environment variables. Scripted runs answer within a

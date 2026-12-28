@@ -1,6 +1,7 @@
 """The limits check: the worker's own checker, run on the delivered files. A real shell, no model."""
 
 import asyncio
+import io
 import json
 import os
 from pathlib import Path
@@ -60,6 +61,19 @@ def line(**row):
   row = {"limit": "Conduit fill shall not exceed 40 percent anywhere", "source": "task", "tested": 2,
          "worst": "F2: 38 percent against 40", "fails": [], "left_out": [], **row}
   return f"print(json.dumps({row!r}))\n"
+
+
+def workbook(**sheets):
+  """A small workbook with these sheets, as its parts lie in the file."""
+  held = io.BytesIO()
+  with zipfile.ZipFile(held, "w") as z:
+    z.writestr("xl/workbook.xml", "<workbook><sheets>" + "".join(f'<sheet name="{n}" sheetId="{i}" r:id="r{i}"/>' for i, n in enumerate(sheets, 1)) + "</sheets></workbook>")
+    z.writestr("xl/_rels/workbook.xml.rels", "<Relationships>" + "".join(
+        f'<Relationship Id="r{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1)) + "</Relationships>")
+    for i, rows in enumerate(sheets.values(), 1):
+      z.writestr(f"xl/worksheets/sheet{i}.xml", "<worksheet><sheetData>" + "".join(
+          "<row>" + "".join(f'<c t="inlineStr"><is><t>{v}</t></is></c>' for v in row) + "</row>" for row in rows) + "</sheetData></worksheet>")
+  return held.getvalue()
 
 
 class LimitsCheck(unittest.TestCase):
@@ -355,7 +369,8 @@ class LimitsCheck(unittest.TestCase):
 
   def test_opening_the_zip_opens_its_members_and_running_code_opens_the_code(self):
     self.zip("output/submission.zip", {"feeders.csv": "a,b\n1,2\n", "plan.dxf": "0\nEOF\n"})
-    self.checker("import zipfile\nz = zipfile.ZipFile('output/submission.zip'); [z.read(n) for n in z.namelist()]\n", line(), line(limit=SOLIDS), opens="")
+    self.checker("import zipfile\nz = zipfile.ZipFile('output/submission.zip'); [z.read(n) for n in z.namelist()]\n", line(), line(limit=SOLIDS),
+                 line(limit="the table and the plan agree", source="the harness"), opens="")
     self.assertEqual("", self.note())
     self.agent.limits_looked = False
     self.checker("import zipfile\nzipfile.ZipFile('output/submission.zip').read('feeders.csv')\n", line(), opens="")
@@ -385,6 +400,31 @@ class LimitsCheck(unittest.TestCase):
       self.assertNotIn(other, note)
     self.assertNotIn("never opens register.csv", note)  # a register states limits; it does not have to meet them
     self.assertEqual("", self.note())  # one look is enough: the register may hold limits of other work
+
+  def test_a_rule_on_how_things_are_arranged_needs_a_line_too(self):
+    self.file("output/feeders.csv")
+    self.file("output/register.csv", "document,clause,requirement,value\n"
+              "Scope.pdf,1.3,feeders enter the plant perpendicular to the wall,within the entry zone\nScope.pdf,1.5,one tray type per room,1\n"
+              "Scope.pdf,2.1,construction start,2027-01-04\n")
+    self.checker(line(), line(limit="one tray type in each room", source="Scope.pdf 1.5", worst="R1: 1 type"))
+    note = self.note()
+    self.assertIn("row 2: feeders enter the plant perpendicular to the wall: within the entry zone [Scope.pdf 1.3]", note)
+    for other in ("one tray type per room", "construction start"):
+      self.assertNotIn(other, note)
+
+  def test_a_clause_number_counts_for_its_own_document_only(self):
+    self.file("output/feeders.csv")
+    self.file("output/register.csv", "document,clause,requirement,value\n"
+              "Plant Wiring Standard PWS [PWS_Rev3.pdf],1.3,minimum distance to the boiler,5 m\n"
+              "Scope of Work [Scope_Amd2.pdf],1.3,minimum cover below the yard,0.6 m\nUFC 3-520-01 Interior,4-2,maximum support spacing,3 m\n"
+              "UFC 3-550-01 Exterior,4-2,minimum depth of a manhole,2 m\n")
+    self.checker(line(limit="boiler distance at least 5 m", source="UFC 3-550-01 7-1; PWS 1.3", worst="F1: 6 m against 5"),
+                 line(limit="manholes at least 2 m deep", source="UFC 3-550-01 4-2", worst="M1: 2.4 m against 2"))
+    note = self.note()
+    self.assertIn("row 3: minimum cover below the yard: 0.6 m [Scope of Work [Scope_Amd2.pdf] 1.3]", note)
+    self.assertIn("row 4: maximum support spacing: 3 m [UFC 3-520-01 Interior 4-2]", note)
+    for tested in ("distance to the boiler", "depth of a manhole"):
+      self.assertNotIn(tested, note)
 
   def test_a_register_limit_is_tested_by_a_line_on_its_clause_or_in_its_words(self):
     self.file("output/feeders.csv")
@@ -535,6 +575,29 @@ class LimitsCheck(unittest.TestCase):
     self.agent.limits_looked, self.agent.looks_sent = False, frozenset()
     self.checker(line(), line(limit="panels must not overlap"), line(limit="no panel in a bay that lies in part in a framed opening"), opens="output/panels.csv")
     self.assertEqual("", self.note())
+
+  def test_a_checker_that_never_compares_the_parts_of_a_delivery_is_told_so_once(self):
+    self.file("output/feeders.csv")
+    self.checker(line(), line(limit=SOLIDS))
+    self.assertEqual("", self.note())  # one table has nothing to agree with
+    self.file("output/supports.csv", "feeder,support\nF1,S1\n")
+    opens = "open('output/supports.csv').read()\n"
+    self.agent.limits_looked = False
+    self.checker(opens, line(), line(limit=SOLIDS))
+    note = self.note()
+    self.assertIn("compares the parts of the delivery with each other", note)
+    self.assertIn("(feeders.csv, supports.csv). Add a line for it: every support, structure, joint or corner", note)
+    self.assertEqual("", self.note())
+    self.agent.limits_looked, self.agent.looks_sent = False, frozenset()
+    self.checker(opens, line(), line(limit=SOLIDS), line(limit="the parts of the delivery agree", source="the harness", worst=""))
+    self.assertEqual("", self.note())
+
+  def test_the_sheets_of_a_workbook_are_parts_and_its_register_is_none(self):
+    self.zip("output/submission.zip", {"study.xlsx": workbook(Segments=[["id", "route"], ["C1", "0 0; 5 0"]], Structures=[["id", "x"], ["P1", "3"]],
+                                                              Register=[["document", "clause"], ["A.pdf", "1"]], Empty=[["head"]])})
+    self.checker("import zipfile\nprint(zipfile.ZipFile('output/submission.zip').namelist()[:0] or '')\n", line(), opens="output/submission.zip")
+    self.note()
+    self.assertEqual(["study.xlsx Segments", "study.xlsx Structures"], self.agent.limits_report["apart"])
 
   def test_the_revision_of_a_document_is_not_its_clause(self):
     self.file("output/feeders.csv")

@@ -42,6 +42,12 @@ class Probe(Gateway):
   def compact_at(self):
     return 1000
 
+  def check_tokens(self, messages):
+    pass
+
+  def count_tokens(self, messages, usage=None):
+    pass
+
   def replace_history(self):
     self.messages = [{"role": "user", "content": "NEW compacted worker history"}]
 

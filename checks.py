@@ -30,6 +30,8 @@ NO_FILES = "no file was created or changed in the workspace"
 START_MANIFEST = "/tmp/ple_work/start_manifest.json"
 # the clauses listed at the start (clauses.py) that the delivered register has no row for
 OPEN_LIST = "/tmp/ple_work/clauses_open.tsv"
+# the figures that the clauses of the register print and that none of its values on them holds
+FIGURE_LIST = "/tmp/ple_work/figures_open.tsv"
 # in the fault on what a rewrite of the register took out: it earns the finish check one more round
 LOST = "that the register held at the last check are in none of its rows for their clause now"
 
@@ -207,6 +209,40 @@ def values_in(text):
     return found | {float(WORD_VALUES[w]) for w in set(re.findall(r"[a-z]+", text.lower())) if w in WORD_VALUES}
 '''
 
+# Whether a register's document cell means a file, by its title, its number and its revision (it needs os and re).
+DOC_NAMES = r'''
+# a file beside the one a title names: Design_Criteria_Addendum_2 is not the Design Criteria
+APART = re.compile(r"(?:addend(?:um|a)|amendment|supplement|bulletin|errat(?:um|a)|correction|clarification|appendix|annex|volume)\d*")
+REV_TAG = re.compile(r"\brev(?:ision)?\.?\s*([a-z0-9]+)\b")
+
+# the number that a document goes by: SDC-02, UFC 3-301-01, M-PID-101, the section 26 05 73 of a specification
+DOC_NUMBER = re.compile(r"(?<![a-z0-9])(?:([a-z]{1,6}(?:-[a-z]{1,6})?)[- ]{0,2})?(\d{2}(?: \d{2}){2}|\d+(?:[-.]\d+)*[a-z]?)(?![a-z0-9])")
+CODE_PART = re.compile(r"(\d{1,2}) ?c\.?f\.?r\.? ?(?:parts? ?)?(\d+)")  # 29 CFR 1926.652 is in 29CFR1926_SubpartP
+def stands_for(cell, name):
+    """Whether a document cell that names no file can stand for the file of this name: by its title or by its number."""
+    cell, name = (x.lower().replace("_", " ") for x in (cell, os.path.splitext(name)[0]))
+    title, stem = (re.sub(r"[^a-z0-9]+", "", x) for x in (cell, name))
+    if len(title) < 4 or not set(APART.findall(stem)) <= set(APART.findall(title)):
+        return False
+    revs = [set(REV_TAG.findall(re.sub(r"[^a-z0-9.]+", " ", x))) for x in (cell, name)]
+    if all(revs) and not revs[0] & revs[1]:
+        return False  # another revision of it
+    if set(CODE_PART.findall(cell)) & set(CODE_PART.findall(name)):
+        return True
+    own = DOC_NUMBER.match(name)
+    if own and len(own[0]) >= 4:
+        series, digits = own.groups("")
+        spec = " " in digits  # a section of a specification goes by its digits alone
+        for letters, others in DOC_NUMBER.findall(cell):
+            if others == digits and (letters == series or spec and not (letters and series)):
+                return True
+        part_of = lambda a, b: a == b or b.startswith(a) and b[len(a)] in "-."  # 3-301 and 3-301-01, not 70 and 70E
+        if any(letters == series and not part_of(others, digits) and not part_of(digits, others)
+               for letters, others in DOC_NUMBER.findall(cell)):
+            return False  # another one of the same series
+    return len(title) >= 6 and (len(os.path.commonprefix([title, stem])) >= 8 or title in stem or len(stem) >= 8 and stem in title)
+'''
+
 # The clause numbers a cell or a source line names (it needs re).
 CLAUSES = r'''
 CLAUSE_ID = re.compile(r"(?:[a-z]{1,2}-?)?\d{1,4}(?:[.-](?:\d{1,4}|[a-z](?![a-z0-9])))*[a-z]?(?:\([a-z0-9]{1,4}\))*(?:\.[a-z](?![a-z0-9]))?"
@@ -256,12 +292,54 @@ def same_clause(mine, theirs):
             if (_clause_match(a, b) or _clause_match(b, a)) and _marks_ok(ma, mb):
                 return True
     return False
+
+# clause 1.3 of one document is not clause 1.3 of another, where a line cites a document by a short name: "IEDS 1.3"
+NO_NAME = set("and app appendix article chapter clause csv docx dxf fig figure for from item note notes page par para paragraph part"
+              " pdf per rev revision sec section see sheet tab table the txt with xlsx".split())
+def doc_names(text):
+    """(words, numbers) that a source goes by: {"ieds"} of "IEDS 1.3", {"ufc"} and {"3-550-01"} of "UFC 3-550-01 3-11.6"."""
+    low = str(text or "").lower().replace("_", " ")
+    numbers = re.findall(r"\b(?:\d+(?:-\d+){2,}|\d+-\d{3,}|\d\d \d\d \d\d|[a-z]{1,6}-\d+[a-z]*-\d+)\b", low)
+    return set(re.findall(r"[a-z]{3,}", low)) - NO_NAME, set(numbers)
+def all_names(docs):
+    """The names of several documents together."""
+    held = [doc_names(d) for d in docs]
+    return [set().union(*(h[i] for h in held)) for i in (0, 1)]
+def cites(source, doc, clauses, every):
+    """Whether a source such as "IEDS 4.11; UFC 3-550-01 3-11.6" cites one of these clauses of this document.
+
+    A part of it that names one of the documents `every` (all_names), and not this one, does not."""
+    own = doc_names(doc)
+    return any(same_clause(clauses, clause_words(part)) and not any(
+        said & known and not said & mine for said, mine, known in zip(doc_names(part), own, every)) for part in re.split(r"\s*;\s*", str(source or "")))
+'''
+
+# Two kinds of rule bind without a figure and without a "shall": how something is placed, runs or meets what stands
+# beside it ("enter perpendicular to the wall", "one deck type per zone"), and a bound that is another quantity
+# ("force <= allowable", "not less than the setting"). For the rows of a register (it needs re).
+WORDED = r'''
+ARRANGES = re.compile(
+    r"\b(?:perpendicular|parallel (?:to|with)|right angles?|square to|in line with|aligned|cent(?:re|er)ed|uninterrupted"
+    r"|full[- ](?:length|height|width|depth)|continuous (?:over|across|beneath|under|through|along|from|between|around|past|to)"
+    r"|(?:enter|leave|exit|start|begin|end|terminate|connect|discharge|drain|slope|open|face)(?:e?s)? (?:[\w-]+ ){0,4}?"
+    r"(?:at|through|from|into|to|toward|within|outside|inside|against)"
+    r"|(?:one|a single|the same|a separate|a common) (?:[\w-]+ ){1,4}(?:per|for each|for all|in each|throughout|over)"
+    r"|each (?:[\w-]+ ){1,5}(?:carries|has|gets|receives|uses|takes|is served)"
+    r"|all (?:[\w-]+ ){1,3}(?:framed|braced|supported|sealed|grounded|bonded|connected|served)"
+    r"|avoid(?:s|ed|ing)?|away from|clear of|outside of|upstream|downstream)\b", re.I)
+COMPARES = re.compile(
+    r"(?:[<>]=?|[\u2264\u2265])\s*[a-z]|\b(?:not (?:to |be |to be )?(?:exceed\w*|less|more|greater|fewer|smaller|larger|lower|higher)"
+    r"|no (?:less|more|greater|fewer)|at (?:least|most)|(?:checked|verified|tested) (?:against|for|to be)|resists?"
+    r"|within (?:the |its |their )?(?:allowables?|limits?|capacit\w+|ratings?|tolerances?))\b", re.I)
+def worded_rule(text):
+    """Whether a row of a register states a rule in words alone."""
+    return bool(ARRANGES.search(text) or COMPARES.search(text))
 '''
 
 # argv: the workspace, the marker file whose time the task started at, the start
 # manifest, then the files the instruction names (an empty one is a fault even if never touched)
 SCRIPT = r'''
-import csv, hashlib, html, io, json, os, re, sys, zipfile
+import csv, hashlib, html, io, json, math, os, re, sys, zipfile
 # Reserve stdout for the machine report. Optional libraries sometimes print
 # import-time notices (PyMuPDF's old fitz alias did so in real runs).
 REPORT_STDOUT, sys.stdout = sys.stdout, sys.stderr
@@ -286,7 +364,7 @@ WORKBOOKS = json.loads(os.environ.get("CHECK_WORKBOOKS") or "{}")
 TASK_ROOT = os.environ.get("CHECK_TASK_ROOT") or root
 notes = []  # "CHECK: ..." lines: worth a look, not faults
 FORMULAS = os.environ.get("CHECK_FORMULAS", "")  # "wanted" or "accepted" (formula_rule)
-# the items the task asks one row each for ("one row per circuit"), and the output tables to compare
+# the items the task asks one row each for ("one row per circuit"), and the output tables
 ENTITIES = json.loads(os.environ.get("CHECK_ENTITIES") or "[]") if CONTENT else []
 TABLES = []
 
@@ -707,6 +785,7 @@ def check_zip_spec(path, entries, spec):
             inner = [n for n in files if n.lower().endswith("/" + m)]
         (nested if inner else missing).append((member, inner[0] if inner else ""))
     listed = ", ".join(spec["members"][:8])
+    missing = [m for m in missing if not (m[0] in spec.get("later", ()) and m[0] in start_files)]
     if missing:
         what = (f"the task lists {len(spec['members'])} files for this zip ({listed}); missing from it: "
                 + ", ".join(m for m, _ in missing))
@@ -822,37 +901,7 @@ def cited_files(cell):
 # words that state a requirement: a guide to which uncited documents to open first
 REQUIRES = re.compile(r"\b(?:shall|must|minimum|maximum|at least|at most|not (?:less|more|exceed)|required|allowable|limit)\b", re.I)
 
-# a file beside the one a title names: Design_Criteria_Addendum_2 is not the Design Criteria
-APART = re.compile(r"(?:addend(?:um|a)|amendment|supplement|bulletin|errat(?:um|a)|correction|clarification|appendix|annex|volume)\d*")
-REV_TAG = re.compile(r"\brev(?:ision)?\.?\s*([a-z0-9]+)\b")
-
-# the number that a document goes by: SDC-02, UFC 3-301-01, M-PID-101, the section 26 05 73 of a specification
-DOC_NUMBER = re.compile(r"(?<![a-z0-9])(?:([a-z]{1,6}(?:-[a-z]{1,6})?)[- ]{0,2})?(\d{2}(?: \d{2}){2}|\d+(?:[-.]\d+)*[a-z]?)(?![a-z0-9])")
-CODE_PART = re.compile(r"(\d{1,2}) ?c\.?f\.?r\.? ?(?:parts? ?)?(\d+)")  # 29 CFR 1926.652 is in 29CFR1926_SubpartP
-def stands_for(cell, name):
-    """Whether a document cell that names no file can stand for the file of this name: by its title or by its number."""
-    cell, name = (x.lower().replace("_", " ") for x in (cell, os.path.splitext(name)[0]))
-    title, stem = (re.sub(r"[^a-z0-9]+", "", x) for x in (cell, name))
-    if len(title) < 4 or not set(APART.findall(stem)) <= set(APART.findall(title)):
-        return False
-    revs = [set(REV_TAG.findall(re.sub(r"[^a-z0-9.]+", " ", x))) for x in (cell, name)]
-    if all(revs) and not revs[0] & revs[1]:
-        return False  # another revision of it
-    if set(CODE_PART.findall(cell)) & set(CODE_PART.findall(name)):
-        return True
-    own = DOC_NUMBER.match(name)
-    if own and len(own[0]) >= 4:
-        series, digits = own.groups("")
-        spec = " " in digits  # a section of a specification goes by its digits alone
-        for letters, others in DOC_NUMBER.findall(cell):
-            if others == digits and (letters == series or spec and not (letters and series)):
-                return True
-        part_of = lambda a, b: a == b or b.startswith(a) and b[len(a)] in "-."  # 3-301 and 3-301-01, not 70 and 70E
-        if any(letters == series and not part_of(others, digits) and not part_of(digits, others)
-               for letters, others in DOC_NUMBER.findall(cell)):
-            return False  # another one of the same series
-    return len(title) >= 6 and (len(os.path.commonprefix([title, stem])) >= 8 or title in stem or len(stem) >= 8 and stem in title)
-
+''' + DOC_NAMES + r'''
 def uncited_documents(cells):
     """The current input documents that no document cell cites: [(requirement words, path)], most first."""
     cited, titles = set(), set()
@@ -880,7 +929,7 @@ def uncited_documents(cells):
 
 CLAUSE_LIST = "/tmp/ple_work/clauses.json"  # the requirement clauses the harness listed at the start (clauses.py)
 OPEN_LIST = ''' + repr(OPEN_LIST) + r'''
-OPEN_SHOWN = 20  # how many of these the note itself shows
+OPEN_SHOWN = 100, 40  # how many of these the note itself names: until the register has grown from the list, and after
 SETS_VALUE = re.compile(r"\b(?:shall|must|minimum|maximum|at least|at most|not (?:less|more|exceed)|limit)\b[^.]{0,120}\d"
                         r"|\d[^.]{0,80}\b(?:minimum|maximum|or (?:less|more))\b|[<>=\u2264\u2265]\s*\d", re.I)
 ''' + CLAUSES + r'''
@@ -934,11 +983,294 @@ def open_clauses(cells):
                 break
     return left
 
-def closest(open_rows, count):
-    """The clauses to name first: those the project's papers cite by number, then its own, a value before a text."""
-    worth = {"cited": 2, "project": 1}
-    return sorted(open_rows, key=lambda r: -(worth.get(r.get("why"), 0) + bool(SETS_VALUE.search(str(r.get("text"))))
-                                             + min(float(r.get("near") or 0), 2) / 4))[:count]
+FIGURE_LIST = ''' + repr(FIGURE_LIST) + r'''
+FIGURES_SHOWN = 12000, 5000  # characters in which a note names them itself: at the first look, at the finish
+MANY_FIGURES = 12  # a clause with more open ones is mostly a table, of which the work uses a few lines
+# digits that are no figure of a requirement: the place of a rule, the number of a standard, a date, a name with a number
+NO_FIGURE = re.compile(
+    r"\b(?:sections?|sec\.?|clauses?|tables?|figures?|fig\.?|notes?|paragraphs?|articles?|chapters?|items?|sheets?|pages?|parts?|rev(?:ision)?\.?"
+    r"|appendix|eq(?:uation|\.)|details?)\s*[A-Z]?(?:\d\d \d\d \d\d\b|\d+(?:[.-]\d+)*)(?:\([a-z0-9]+\))*(?:\s*(?:,|and|to|or)\s*\d+(?:[.-]\d+)+)*"
+    r"|\b(?:ASCE|ANSI|AISC|AISI|ASTM|NFPA|IEEE|ACI|UF[CS]|I[BMP]C|SDI|SJI|AWS|ISO|IEC|EN|BS|OSHA|CFR|FM|UL|ASHRAE|SMACNA|NEC|NEMA|AASHTO|AWWA)"
+    r"(?:/[A-Z]+)*[ -]?(?-i:[A-Z])?(?:\d\d \d\d \d\d(?:\.\d+)?|\d[\w.-]*)(?: \d+(?:[.-]\d+)+)*"
+    r"|\b(?:\d{1,2} )?(?:january|february|march|april|may|june|july|august|september|october|november|december)\b,?(?: \d{1,2}\b,?)?(?: \d{4}\b)?(?: \d{1,3}(?=\s*(?:$|[^\w\s])))?"
+    r"|\b\d\d \d\d \d\d(?:\.\d+)?\b|\b\d+-\d+-\d+\b|\b\d{1,2}-\d{1,2}(?:\.\d+)+\b|\b\d{2,4}-0\d+\b|(?<![$\d.,])\b(?:19[89]|20[0-4])\d\b(?![.,]?\d)(?!\s*(?:[%\"'\u00b0]|(?:ft|in|mm|m|ps[fi]|[pk]lf|lbs?|kips?|k?N|[kM]?Pa|k?VA|k?W|A|gpm|cfm|usd)\b))"
+    r"|\b\d{1,2} ?C\.?F\.?R\.?(?: ?parts?)?(?: ?\d[\d.]*(?:\([a-z0-9]+\))*)?"
+    r"|\b[A-Za-z]+\w*-\w*\d[\w-]*|\b[A-Za-z]{1,3}\d+[A-Za-z]?\b|\b\d+[A-Za-z]{1,3}\d+\w*|\b(?:NAVD|NGVD|NAD|WGS) ?\d+|\b8[- ]1/2[\" in]{0,3} ?x ?11\b", re.I)
+REFERS = re.compile(r"\b(?:of|in|per|by|under|see|as|and|from|with|to|or|criteria|specifications?|standard|manual|code|basis|report)\s+(?:\d+(?:\.\d+)+(?:\s*,|\s+(?:and|to|or))\s*)*$", re.I)  # "the check of 5.8" is a place where 5.8 is a clause
+# a small whole number is a figure only with what it counts beside it; alone it numbers a line
+COUNTED = re.compile(r"\s*-?\s*(?:[%\"'\u00b0]|(?:percent|ft|feet|foot|in|inch(?:es)?|[mck]?m|ps[fi]|ksi|pcf|[pk]lf|kips?|k|k?N|[kMG]?Pa|lbs?|pounds?|tons?|gal(?:lons)?"
+                     r"|gpm|cfm|hp|k?VA|[kM]?W|k?V|A|amps?|Hz|h|hours?|hrs?|min(?:utes)?|days?|weeks?|months?|years?|times|gages?|AWG|deg(?:rees)?)\b)")
+
+def open_figures(cells):
+    """The figures that the clauses of a register print and no value on their document holds; cells: (document, clause, value).
+
+    A row with the result of a clause alone, "101.2 psf", leaves the coefficient beside it unregistered, and a capacity that
+    does not govern goes missing the same way. Only the project's own clauses are read. Gives
+    (row of the clause list, figures, the words around them): first the clauses with a figure that no row at all holds and
+    those whose rows hold none, tables last.
+    """
+    held, on_doc, anywhere, places = {}, {}, set(), set()
+    for document, clause, value in cells:
+        values = values_in(value)
+        anywhere |= values
+        for doc in cited_paths(document):
+            held.setdefault(doc, []).append((clause_words(clause), " ".join(str(clause).lower().split()), values))
+            on_doc.setdefault(doc, set()).update(values)
+    found = []
+    for r in clause_list():
+        places.add(str(r["clause"]).strip())
+    for r in clause_list():
+        own, name = clause_words(r["clause"]), " ".join(str(r["clause"]).lower().split())
+        on_it = [values for words, said, values in held.get(r["doc"], []) if said == name or own and words and same_clause(words, own)]
+        if not on_it or r.get("why") != "project":
+            continue  # a clause without a row is named by open_clauses; a standard prints figures for every case
+        has = on_doc[r["doc"]]  # a table is printed in the clause it stands under and has a number of its own
+        has = has | {norm_val(x * k) for x in has for k in (100, 0.01)}
+        text = " ".join(plain(str(r.get("text") or "")).split())
+        bare = NO_FIGURE.sub(lambda m: " " * len(m[0]), text)
+        figures, spans, new = [], [], False
+        for m in re.finditer(r"(?<![\w./])(?:\d+(?:\.\d+)?|\.\d+)(?![\d.]*\d|/\d|x\d)", bare):
+            x = as_value(m[0])
+            if x in (None, 0.0, 1.0) or x in has:
+                continue
+            if not COUNTED.match(bare, m.end()) and (
+                    x < 10 and "." not in m[0] or m[0] in places and REFERS.search(bare[:m.start()])
+                    or "." not in m[0] and re.search(r"[.:]\s+$", bare[:m.start()]) and re.match(r"\s+[A-Z][a-z]", bare[m.end():])):
+                continue  # a number of a list, a clause that is referred to, the heading of the next section
+            sign = "-" if re.search(r"(?:^|[\s|(=,;x])[-\u2212]\s?$", bare[:m.start()]) and not re.search(r"\d\s?[-\u2212]\s?$", bare[:m.start()]) else ""
+            if sign + m[0] not in figures:
+                figures.append(sign + m[0])
+                new = new or x not in anywhere
+                if spans and m.start() - 60 <= spans[-1][1]:
+                    spans[-1][1] = m.end() + 20
+                else:
+                    spans.append([max(0, m.start() - 60), m.end() + 20])
+        if figures:
+            words = " ... ".join(text[text.rfind(" ", 0, a + 1) + 1:(text + " ").find(" ", b)] for a, b in spans)
+            found.append((len(figures) > MANY_FIGURES, -new - (not any(on_it)), -float(r.get("near") or 0), len(found), r, figures, words))
+    return [(r, figures, words) for *_, r, figures, words in sorted(found, key=lambda f: f[:4])]
+
+QUANTITY = (r"(?:currents?|times?|depths?|pressures?|elevations?|loads?|strengths?|rates?|spacings?|clearances?|distances?|capacit(?:y|ies)"
+            r"|temperatures?|widths?|heights?|thickness(?:es)?|sizes?|lengths?|areas?|volumes?|slopes?|ratings?|settings?|speeds?|factors?"
+            r"|coefficients?|flows?|quantit(?:y|ies)|dimensions?|values?|stiffness(?:es)?|weights?|forces?|periods?|dates?)")
+PLACE = (r"(?:schedules?|(?<!this )tables?|drawings?|surveys?|(?<!this )reports?|data ?sheets?|catalog(?:ue)?s?|(?<!this )study|(?:the|equipment|framing|site|floor|roof) plans?"
+         r"|(?:federated|building|structure|information|as-built) model)")
+# a clause that leaves its quantity to another place: "the fault current of its bus, as stated in the settings schedule"
+ELSEWHERE = re.compile(rf"\b{QUANTITY}\b[^.;]{{0,80}}\b(?:in|of|from|per|by|on|given|listed|shown|published|stated|tabulated|taken)\b[^.;]{{0,50}}\b{PLACE}\b"
+                       rf"|\b{PLACE}\b[^.;]{{0,40}}\b(?:gives?|sets?|lists?|shows?|states?|governs?|publish(?:es)?|fix(?:es)?)\b[^.;]{{0,60}}\b{QUANTITY}\b", re.I)
+
+def words_for_figures(cells):
+    """The clauses that leave a quantity to another place and whose rows all put words in its place; cells: (document, clause, value)."""
+    said = {}
+    for document, clause, value in cells:
+        for doc in cited_paths(document):
+            said.setdefault(doc, []).append((clause_words(clause), value))
+    found = []
+    for r in clause_list():
+        own = set(clause_words(r["clause"]))
+        on_it = [value for words, value in said.get(r["doc"], []) if own & set(words)]
+        if not on_it or r.get("why") != "project" or any(values_in(v) or re.search(r"\b(?:zero|none|nil)\b", v, re.I) for v in on_it):
+            continue
+        m = ELSEWHERE.search(" ".join(str(r.get("text") or "").split()))
+        if m:
+            found.append(f"{os.path.basename(r['doc'])} {r['clause']} ('{on_it[0][:60]}', where the clause says: {m[0][:160]})")
+    return found
+
+def open_formulas(left, cells):
+    """Of open_figures, the equations with a decimal coefficient that no value of the whole register holds."""
+    anywhere = set().union(set(), *(values_in(value) for _, _, value in cells))
+    found = []
+    for r, figures, _ in left:
+        text = " ".join(plain(str(r.get("text") or "")).split())
+        for f in figures:
+            if "." not in f or as_value(f.lstrip("-")) in anywhere:
+                continue
+            m = re.search(r"(?<![\w.])[A-Za-z][\w,']{0,11} ?= ?(?:[^.;=]|\.(?=\d)){0,60}?(?<![\d.])" + re.escape(f.lstrip("-")) + r"(?![\d.]*\d)"
+                          r"(?:[^.;]|\.(?=\d)){0,90}", text)
+            if m and "|" not in m[0] and re.search(r"[*^(]| x | \u00d7 ", m[0].split("=", 1)[1]):
+                found.append(f"{os.path.basename(r['doc'])} {r['clause']}: {m[0].strip()}")
+                break
+    return found
+
+def two_cited(rows):
+    """The rows whose clause cell names a table or figure beside another place; rows: (number, clause)."""
+    found = []
+    for n, clause in rows:
+        parts = [p.strip() for p in re.split(r"[;,]| and | & ", clause) if re.search(r"\d", p)]
+        tables = [p for p in parts if re.match(r"(?i)(?:table|fig(?:ure|\.)?)\b", p)]
+        if tables and len(tables) < len(parts):
+            found.append(f"row {n} ('{clause[:60]}')")
+    return found
+
+def name_figures(path, label, cells, early, full):
+    """The notes on open_figures and words_for_figures: at the first look at the worker's list, and once more at the finish, when
+    the design is settled."""
+    left, before = open_figures(cells), os.path.exists(FIGURE_LIST)
+    told = FIGURE_LIST + ".told"
+    try:
+        with open(FIGURE_LIST, "w", encoding="utf-8") as f:
+            f.write("document\tclause\tfigures\twords\n" + "".join(
+                f"{r['doc']}\t{r['clause']}\t{', '.join(figures)}\t{words[:900]}\n" for r, figures, words in left))
+        if not early and os.path.exists(told):
+            return
+        if not early:
+            open(told, "w").close()
+    except OSError:
+        return
+    wordy = words_for_figures(cells)
+    if wordy:
+        note(path, label + "these rows put words where their clause takes a figure from another document or table. Write the figure that"
+             " applies here in the value cell (26 kN from the schedule, not \"as scheduled\"); a row whose clause sets a method alone stays as it is: "
+             + "; ".join(wordy[:12]))
+    if not left:
+        return
+    formulas = open_formulas(left, cells)
+    if formulas:  # one short note of its own: in the long list below a coefficient is passed over
+        note(path, label + "these clauses set a formula, and no row holds its coefficient. A requirements register needs the formula"
+             " too: give each a row of its own (same document and clause) with the formula in the value cell as the clause prints it"
+             + (", or, if the register is full, make room by joining rows that only give data" if full else "") + ": "
+             + "; ".join(formulas[:6]))
+    named, room = [], FIGURES_SHOWN[not early]
+    for r, figures, words in left:
+        line = f"{os.path.basename(r['doc'])} {r['clause']}: " + (
+            f"{len(figures)} figures of a table" if len(figures) > MANY_FIGURES else ", ".join(figures) + f" ({words[:240]})")
+        room -= len(line)
+        if room < 0:
+            break
+        named.append(line)
+    many = REG_RULES.get("numbers")
+    note(path, label + ("the design is settled now, and these figures" if before and not early else "these figures")
+         + " stand in clauses that the rows cite, but in no value on their document. Register each one that the work uses or rests"
+         " on, as the clause prints it: a coefficient, a factor, a strength, a thickness, a capacity, an elevation, a date or a"
+         " price, also where only its result stands in a row, or where another one governs. "
+         + (f"The register is near its limit of {REG_RULES['rows']} rows: put it beside the figure in the value cell of its clause's row"
+            + (", but never beside a limit, for the task judges a row whole" if REG_RULES.get("whole") else "")
+            + (f" (at most {many} numbers in a row)" if many else "") + ", and merge or drop no row for it" if full else
+            "Give each a row of its own" + (f" (at most {many} numbers in a row)" if many else "")
+            + " and leave the rows that are there as they are")
+         + ". Leave out what a clause says of other cases or of an earlier issue, and the lines of a table that the work does not use. "
+         + (f"The first {len(named)} of {len(left)} clauses ({FIGURE_LIST} holds them all): " if len(named) < len(left) else
+            f"{len(left)} clause(s), also in {FIGURE_LIST}: ") + "; ".join(named))
+
+BOUND = re.compile(r"\b(?:min(?:imum)?|max(?:imum)?|at least|at most|not (?:exceed|less|more|to exceed)|no (?:less|more|greater)|less than"
+                   r"|greater than|exceeds?|within|limit(?:s|ed)?|allowable|permitted)\b|[<>\u2264\u2265]", re.I)
+JOINED_TOLD = "/tmp/ple_work/joined_rows.told"
+
+def joined_rows(rows):
+    """The rows whose value puts figures of several kinds side by side ("max 14 zones; 6 ft module"), those with a limit
+    first; rows: (number, clause, requirement, value). A list of one kind ("2, 3, 4 weeks") is one statement."""
+    found = []
+    for n, clause, what, value in rows:
+        own = [p for p in re.split(r";|,\s+(?=[^,;]*[A-Za-z])", value) if re.search(r"\d", p)]
+        if len(own) > 1 and all(re.search(r"[A-Za-z]{2}|[=<>\u2264\u2265%]", p) for p in own):
+            found.append((not BOUND.search(f"{what} {value}"), n, clause, value))
+    return sorted(found, key=lambda f: f[:2])
+
+def name_joined(path, label, rows, early, cap):
+    """The note on joined_rows, only where the task judges a row whole: at the first look at the worker's list, and once at the finish."""
+    found, full = joined_rows(rows), bool(cap) and len(rows) > 0.9 * cap
+    if full:  # each row more takes the place of another: only for the limits
+        found = [f for f in found if not f[0]]
+    if not found or not early and os.path.exists(JOINED_TOLD):
+        return
+    if not early:
+        try:
+            open(JOINED_TOLD, "w").close()
+        except OSError:
+            return
+    many = REG_RULES.get("numbers")
+    note(path, label + f"{len(found)} row(s) put several {'limits' if full else 'figures'} side by side, and the task judges a row whole:"
+         " one figure that it does not take costs the others in the row too. "
+         + ("Give each limit in them a row with its own figure alone (same document and clause). The task reads"
+            f" {cap} rows and {len(rows)} are there: make the room by joining rows that only give data, such as lines of one table or the"
+            " sizes of one item" + (f" (at most {many} numbers in a row)" if many else "") + ", and drop no row for it: " if full else
+            "For each limit in them add a row with its own figure alone (same document and clause), and leave the rows that are there as they are: ")
+         + "; ".join(f"row {n} ({clause[:40]}: {' '.join(value.split())[:110]})" for _, n, clause, value in found[:12])
+         + (f"; and {len(found) - 12} more" if len(found) > 12 else ""))
+
+def over(number):
+    """The places above a clause number, nearest first: 3.7.9.1 stands under 3.7.9, 3.7 and 3."""
+    while "." in number:
+        number = number.rsplit(".", 1)[0]
+        yield number
+
+def closest(open_rows, cells, count):
+    """The open clauses to name first; cells: (document, clause) of the register's rows.
+
+    Where the clauses beside one have rows, or a row cites the chapter it stands in, the work has been there, and it bears on it
+    too. One that the project's papers cite by its very number counts as much. Then count the task's words in it, a value that it
+    sets, and how much of its document the register cites."""
+    still_open, listed, held, cited = {id(r) for r in open_rows}, {}, {}, {}
+    for document, clause in cells:
+        for doc in cited_paths(document):
+            cited.setdefault(doc, set()).update(clause_words(clause))
+    place = {}
+    for r in clause_list():
+        number = next(iter(clause_words(r["clause"])), "")
+        place[id(r)] = number, (r["doc"], next(over(number), ""))
+        for key in (place[id(r)][1], r["doc"]):
+            listed[key] = listed.get(key, 0) + 1
+            held[key] = held.get(key, 0) + (id(r) not in still_open)
+    def worth(r):
+        number, family = place[id(r)]
+        beside = held[family] / max(1, listed[family] - 1) if family[1] else 0
+        under = max([1 / n for n, above in enumerate(over(number), 1) if above in cited.get(r["doc"], ())] or [0])
+        return (2 * max(beside, under) + min(float(r.get("near") or 0), 2) + 0.5 * bool(SETS_VALUE.search(str(r.get("text"))))
+                + 0.5 * (r.get("why") in ("cited", "project")) + 2 * bool(r.get("named")) + held[r["doc"]] / listed[r["doc"]])
+    return sorted(open_rows, key=lambda r: -worth(r))[:count]
+
+def in_short(rows, width=70):
+    """Clauses for a note, by document, each with its number and its first words."""
+    by_doc = {}
+    for r in rows:
+        words = re.sub(r"\\\d+\\|/\d+/", " ", plain(str(r.get("text") or "")))  # \1\ and /1/ mark what a change of a UFC touched
+        words = " ".join(words.replace(";", ",").replace(": ", ", ").split())
+        by_doc.setdefault(os.path.basename(r["doc"]), []).append(
+            f"{r['clause']} {words if len(words) <= width else words[:words.rfind(' ', 0, width)]}".strip())
+    return "; ".join(f"{doc}: " + "; ".join(names) for doc, names in by_doc.items())
+
+def headings_cited(cells):
+    """The rows that cite a whole chapter, "Chapter 4 (area cost factors)", though the document numbers the clause that says it;
+    cells: (document, clause, words of the row). Gives (document, clause cell, that clause)."""
+    numbered, found = {}, []
+    for r in clause_list():
+        number = next(iter(clause_words(r["clause"])), "")
+        if number:
+            numbered.setdefault(r["doc"], []).append((number, r))
+    said = lambda text: set(re.findall(r"[a-z]{4,}", plain(str(text)).lower()))
+    for document, clause, words in cells:
+        mine = clause_words(clause)
+        for doc in sorted(cited_paths(document)):
+            if not mine or any("." in n for n in mine) or any(number in mine for number, _ in numbered.get(doc, ())):
+                continue
+            under = [(len(said(r.get("text")) & said(f"{clause} {words}")), r) for number, r in numbered.get(doc, ()) if mine.keys() & set(over(number))]
+            best = max(under, key=lambda u: u[0], default=(0, None))
+            if best[0] >= 3 and (doc, clause, best[1]) not in found:
+                found.append((doc, clause, best[1]))
+    return found
+
+def number_of(name):
+    """The number by which a file's name calls its document, "ufc 3 301 01", "nordeck b 36": its first words up to their number; ""."""
+    words = re.sub(r"[^a-z0-9]+", " ", os.path.splitext(name)[0].lower()).split()
+    first = next((i for i, w in enumerate(words) if w.isdigit() and any(x.isalpha() for x in words[:i])), None)
+    if first is None:
+        return ""
+    while first + 1 < len(words) and words[first + 1].isdigit():
+        first += 1
+    return " ".join(words[:first + 1])
+
+def names_two(cells):
+    """The document cells that name their own file and, in the title before it, the number of another one: [(cell, that number, its file)]."""
+    found = []
+    others = {number_of(b): os.path.basename(paths[0]) for b, paths in workspace_files().items() if number_of(b)
+              and not all(re.match(r"(?:outputs?|submission|templates?)/", os.path.relpath(p, TASK_ROOT), re.I) for p in paths)}
+    flat = lambda text: " " + re.sub(r"[^a-z0-9]+", " ", text.lower()).strip() + " "
+    for cell in dict.fromkeys(cells):
+        known, _ = cited_files(cell)
+        if len(known) == 1:
+            found += [(cell, number, base) for number, base in others.items()
+                      if f" {number} " in flat(cell) and f" {number} " not in flat(os.path.splitext(known[0])[0])][:1]
+    return found
 
 def heading(doc):
     """What a document prints first, as a guide to its title and revision; "" for a model, a drawing or data."""
@@ -1004,7 +1336,7 @@ def figures(text):
     """The figures of a value cell: {as written: the sets of values that stand for it}. 40 % is 0.4 too, 1.5e-3 is one
     figure, "170,395" one number or two, C6/A36/M20 a name."""
     found = {t: [[as_value(plain(t))], [as_value(p) for p in t.split(",")]] for t in COMMA_NUMBER.findall(text)}
-    text = DESIG_RE.sub(" ", re.sub(r"\b[A-Za-z]{1,6}-?\d{1,4}[A-Za-z]?\b", " ", COMMA_NUMBER.sub(" ", text)))
+    text = DESIG_RE.sub(" ", re.sub(r"\b[A-Za-z]{1,6}-?\d{1,4}[A-Za-z]?(?:-\d{1,4}[A-Za-z]?)*\b", " ", COMMA_NUMBER.sub(" ", text)))
     spans = []
     for m in SCI_NUM.finditer(text):
         power = m.group(2) or m.group(3) or m.group(4)
@@ -1047,7 +1379,10 @@ def rows_lost(path, label, rows):
     if not prev_rows and not is_basis and seen.get("__basis__"):
         prev_rows = seen["__basis__"]
     now = [(cited_paths(d), clause_words(c), values_in(f"{r} {v}"), _req_tokens(r)) for d, c, r, v in rows]
+    stands = {tuple(row) for row in rows}
     for d, c, r, v in prev_rows or []:
+        if (d, c, r, v) in stands:
+            continue
         docs, cw = cited_paths(d), clause_words(c)
         if not docs or not cw:
             continue
@@ -1068,7 +1403,7 @@ def rows_lost(path, label, rows):
         gone = [t for t, ways in figures(v).items() if not any(all(y is not None and near(y) for y in way) for way in ways)]
         if not same or gone:
             count += 1
-            lost.setdefault(os.path.basename(min(docs)), []).append(f"{c} ({', '.join(gone) if same else 'the row: ' + r[:70]})")
+            lost.setdefault(os.path.basename(min(docs)), []).append(f"{c} ({', '.join(gone) if same else 'the row: ' + (r.strip() or v.strip() or 'no words')[:70]})")
     grown = bool(seen.get("grown " + key) or 0 < len(prev_rows or []) < 0.9 * len(rows))
     seen[key], seen["grown " + key] = rows, grown
     if is_basis:
@@ -1265,18 +1600,35 @@ def audit_register_rows(path, rows, label, early=0):
              " that the document prints of itself (not of what it replaces), then the file name in brackets, so that a"
              " reader who knows the document by its title finds the row"
              + "".join(f"; {n} opens with '{h}'" for n, h in [x for x in prints if x[1]][:10]))
+    if early < 2 and REG_RULES.get("whole") and c is not None:
+        both = two_cited([(n, cell_of(row, c)) for n, row in body])
+        if both:
+            note(path, label + f"{len(both)} row(s) cite a table or figure together with another clause, and a row that cites two places can be"
+                 " credited to neither: cite in the row the one place that its value is read from, and give the other a row of its own"
+                 " only if it sets something the work uses: " + "; ".join(both[:12]))
+    if early < 2 and REG_RULES.get("documents"):
+        for cell, number, base in names_two(cells)[:6]:
+            note(path, label + f"{cells.count(cell)} row(s) name a second document in the document cell: in '{cell[:110]}', '{number}'"
+                 f" is how {base} is called. A row that names two documents can be credited to neither: leave those words out of"
+                 " this cell, and keep the rest of the title and the file name")
     still = open_clauses([(cell_of(row, d), cell_of(row, c)) for _, row in body]) if c is not None else []
     if early:  # the first list: the project's own clauses and those that it cites
         still = [r for r in still if r.get("why") in ("project", "cited")]
     if still and early < 2:
+        ranked = closest(still, [(cell_of(row, d), cell_of(row, c)) for _, row in body], len(still))
         try:
             with open(OPEN_LIST, "w", encoding="utf-8") as f:
                 f.write("document\tclause\ttext\n" + "".join(
-                    f"{r['doc']}\t{r['clause']}\t{str(r.get('text', ''))[:300]}\n" for r in still))
+                    f"{r['doc']}\t{r['clause']}\t{str(r.get('text', ''))[:300]}\n" for r in ranked))
         except OSError:
             pass
-        near = "; ".join(f"{os.path.basename(r['doc'])} {r['clause']}: {str(r.get('text', ''))[:120]}" for r in closest(still, OPEN_SHOWN))
-        if list_read:
+        is_full = bool(cap) and len(body) > 0.95 * cap
+        near = in_short(ranked[:OPEN_SHOWN[bool(list_read or is_full)]])
+        if is_full:  # asked for more rows, a worker merges the ones there are, and a row with two rules is judged as one
+            note(path, label + f"the register holds {len(body)} of the {cap} rows that the task reads, and {len(still)} clauses have no row"
+                 f" ({OPEN_LIST} has their text). Keep the rows as they are, one requirement to a row: never merge two limits into one. Only where"
+                 " your design had to meet a figure of one of these clauses, give it the place of a row that repeats another or sets nothing: " + near)
+        elif list_read:
             note(path, label + "after your additions these clauses without a row stand closest to your work. Give a row to each that"
                  " your work applied, met or checked: " + near)
         else:
@@ -1286,11 +1638,23 @@ def audit_register_rows(path, rows, label, early=0):
             note(path, label + f"{len(still)} clauses " + "of the first list " * bool(early)
                  + "that set a requirement have no row, though the register cites their documents ("
                  + ", ".join(f"{n} in {k}" for k, n in sorted(per_doc.items(), key=lambda x: -x[1])[:14])
-                 + f"). {OPEN_LIST} holds them all with their text. Read it now, whole, and give a row to every clause that your"
-                 " work applied, met or checked"
+                 + f"). {OPEN_LIST} holds them all with their text, the closest to your work first. Go through "
+                 + ("them" if len(still) <= OPEN_SHOWN[0] else f"the first {OPEN_SHOWN[0]}, named here,")
+                 + " one by one, and give a row to every clause that your work applied, met, checked or was decided by"
                  + (" (correct extra rows cost nothing)" if not cap else f" (the task reads {cap} rows and {max(0, cap - len(body))}"
                     " are left: those that govern the design first)")
-                 + "; leave out only what has no bearing on it. Among them: " + near)
+                 + "; leave out only what has no bearing on it. " + near)
+    if c is not None and early < 2:
+        loose = headings_cited([(cell_of(row, d), cell_of(row, c), f"{cell_of(row, q)} {cell_of(row, v)}") for _, row in body])
+        if loose:
+            note(path, label + "these rows cite a whole chapter, and the document numbers the clause in it that says this."
+                 " Write that number beside it in the clause cell: " + "; ".join(
+                     f"{os.path.basename(doc)} '{clause[:60]}' ({in_short([r]).split(': ', 1)[1]})" for doc, clause, r in loose[:12]))
+    if c is not None and v is not None and early < 2:
+        name_figures(path, label, [(cell_of(row, d), cell_of(row, c), cell_of(row, v)) for _, row in body], early,
+                     bool(cap) and len(body) > 0.8 * cap)
+        if REG_RULES.get("whole"):
+            name_joined(path, label, [(n, cell_of(row, c), cell_of(row, q), cell_of(row, v)) for n, row in body], early, cap)
     left = uncited_documents(cells) if c is not None else []
     if early < 2 and (len(body) < SHORT_REGISTER or left):
         ruled = [f"{p} ({k})" for k, p in left if k >= 3 and not p.lower().endswith(DATA_FILE)][:24]
@@ -1307,8 +1671,10 @@ def audit_register_rows(path, rows, label, early=0):
         note(path, label + few + ("No row cites these current input files" if left else "")
              + (" (with how often each says shall, minimum, limit and the like): " + "; ".join(ruled) if ruled else "")
              + (("; and these data files, surveys and models: " if ruled else ": ") + "; ".join(data) if data else "")
-             + (". Open each one that bears on the work, and add a row for each requirement, rating, factor or"
-                " method in it that your work used or had to meet; leave out the ones that do not apply" if left else ""))
+             + ("" if not left else ". Where your work rests on one of them, give its requirement the place of a row that repeats another"
+                " or sets nothing: the register is full, and two rows merged into one are judged as one" if cap and len(body) > 0.95 * cap else
+                ". Open each one that bears on the work, and add a row for each requirement, rating, factor or"
+                " method in it that your work used or had to meet; leave out the ones that do not apply"))
 
 # Cross-file consistency: a value a key names in one deliverable (total_usd: 147708)
 # must agree with the same key elsewhere (a ledger's Total row, a front sheet).
@@ -1623,7 +1989,7 @@ def check(path, data, name=""):
                 is_reg_book = "register" in os.path.basename(name or path).lower()
                 for sheet, rows in sheets.items():
                     repeated_rows(path, label, rows, f"sheet {sheet}: ")
-                    if ENTITIES:
+                    if CONTENT:
                         TABLES.append((path, label, f"sheet {sheet}: ", rows[:5000]))
                     if REGISTER_AUDIT and not NON_REG_SHEET.match(sheet.strip()) and (
                         is_reg_book or "register" in sheet.lower() or is_register_table(rows)):
@@ -1669,7 +2035,7 @@ def check(path, data, name=""):
             if CONTENT:
                 totals_check(path, label, "", rows)
                 remember(path, label, sheet_pairs({"": rows}))
-            if ENTITIES:
+            if CONTENT:
                 TABLES.append((path, label, "", rows))
             if REGISTER_AUDIT and ("register" in os.path.basename(name or path).lower() or is_register_table(rows)):
                 audit_register_rows(path, rows, label)
@@ -1897,6 +2263,67 @@ if ENTITIES and TABLES:
     except Exception as exc:
         unknown.append(f"UNKNOWN: the item coverage check failed: {str(exc)[:80]}")
 
+# --- a line that one table gives by its points, and what another table lists along it
+PAIR = r"\(?\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)(?:\s*[, ]\s*-?\d+(?:\.\d+)?)?\s*\)?"
+LINE_CELL = re.compile(rf"\s*\[?\s*{PAIR}(?:\s*(?:;|\||->|\u2192|,(?=\s*\())\s*{PAIR})+\s*;?\s*\]?\s*")
+AXIS = re.compile(r"(?i)(?:start|pos\w*|coord\w*|loc\w*)?[\s_]*([xy])(?:[\s_(\[]*(?:ft|feet|in|mm|cm|m|coord\w*)[\s)\]]*)?")
+def points_on_lines():
+    """Names what lies on a line of its item where the line itself has no point: a reader of the line alone takes that stretch for one piece."""
+    lines = {}
+    for path, label, where, rows in TABLES:
+        for row in rows[1:]:
+            name = next((c for c in map(str.strip, map(str, row)) if c), "").lower()
+            for cell in (" ".join(str(c).split()) for c in row):  # a long run of blanks would hold the pattern up
+                if 7 <= len(cell) <= 5000 and LINE_CELL.fullmatch(cell):
+                    points = [(float(a), float(b)) for a, b in re.findall(PAIR, cell)]
+                    lines.setdefault(name, []).append((where.rstrip(": ") or os.path.basename(label.split(" inside it")[0]) or rel(path), points))
+    told = set()
+    for path, label, where, rows in TABLES if lines else []:
+        at = {}
+        for i, h in enumerate(rows[0] if rows else []):
+            m = AXIS.fullmatch(str(h).strip())
+            if m:
+                at.setdefault(m[1].lower(), i)
+        if set(at) != {"x", "y"}:
+            continue
+        beside = {}
+        for row in rows[1:]:
+            cells = [str(c).strip() for c in row]
+            item = next((c for c in cells if c.lower() in lines), None)
+            try:
+                x, y = float(cells[at["x"]]), float(cells[at["y"]])
+            except (ValueError, IndexError):
+                continue
+            if item is None:
+                continue
+            gaps, near = [], False
+            for place, points in lines[item.lower()]:
+                close = 1e-3 * sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+                near = near or min(math.dist((x, y), p) for p in points) <= close
+                for a, b in zip(points, points[1:]):
+                    size = math.dist(a, b)
+                    along = ((x - a[0]) * (b[0] - a[0]) + (y - a[1]) * (b[1] - a[1])) / size ** 2 if size else 0
+                    if 0 < along < 1 and math.dist((x, y), (a[0] + along * (b[0] - a[0]), a[1] + along * (b[1] - a[1]))) <= close:
+                        gaps.append((size, place))
+            if gaps and not near:
+                own = next((c for c in cells if c and c != item), f"{x:g}, {y:g}")
+                beside.setdefault(item, []).append((own, *max(gaps)))
+        for item, found in beside.items():
+            names = ", ".join(n for n, _, _ in found[:6]) + (", ..." if len(found) > 6 else "")
+            if (item, names) in told:
+                continue  # the same table once more, beside its zip
+            told.add((item, names))
+            size, place = max((s, p) for _, s, p in found)
+            note(path, f"{label}{where}{len(found)} point(s) of {item} ({names}) lie on the line that {place} gives for it, and are no points of that line."
+                 f" A reader who goes by the line alone takes its {size:g} for one piece. Give the line a point at each of them that divides it"
+                 " (a support, pole, joint or structure)")
+
+if CONTENT and TABLES:
+    try:
+        points_on_lines()
+    except Exception as exc:
+        unknown.append(f"UNKNOWN: the comparison of lines with the points on them failed: {str(exc)[:80]}")
+
 if CONTENT and KEYVALS:
     try:
         consistency()
@@ -2062,8 +2489,8 @@ AT_ROOT = re.compile(r"\bat (?:its|the) (?:archive |zip )?root\b|\btop[- ]level\
 PER_ITEM = re.compile(r"\bfor\s+(?:\*\*)?(?:each|every)\b|\bone (?:per|for each)\b", re.I)
 # a numbered, bulleted, heading or table line whose first code span names a file
 ITEM = re.compile(
-    r"^[ \t]*(?P<mark>#{1,6}[ \t]+|[-*+][ \t]+|\|[ \t]*)?(?:\*\*)?[ \t]*(?:(?P<num>\d{1,2})[.)][ \t]*)?"
-    r"(?:\*\*)?[ \t]*`(?P<name>[^`\n]+)`", re.M)
+    r"^[ \t]*(?P<mark>#{1,6}[ \t]+|[-*+][ \t]+|\|[ \t]*)?(?:\*\*[ \t]*)?(?:(?P<num>\d{1,2})[.)][ \t]*)?"
+    r"(?:\*\*[ \t]*)?`(?P<name>[^`\n]+)`", re.M)
 FILE_LIKE = re.compile(r"^[\w][\w .+()/-]*(?:\.[A-Za-z0-9]{1,5}|/)$")
 
 
@@ -2172,7 +2599,7 @@ def archive_specs(instruction: str) -> list[dict]:
       near.sort(key=lambda r: (len(r) != count, abs(r[0]["pos"] - anchor)))
     else:
       near.sort(key=lambda r: abs(r[0]["pos"] - anchor))
-    members, first_gap = [], None
+    members, first_gap, later = [], None, []
     if near:
       members = [i["name"] for i in near[0]]
       first_gap = near[0][0]["pos"] - anchor
@@ -2197,8 +2624,8 @@ def archive_specs(instruction: str) -> list[dict]:
       members = [n for n in (_member(x) for x in re.findall(r"`([^`\n]+)`", sentence)) if n]
       if len(members) <= 1 and para_end > m.end():
         more_m = [n for n in (_member(x) for x in re.findall(r"`([^`\n]+)`", after)) if n]
-        if len(more_m) > len(members):
-          members = more_m
+        if len(more_m) > len(members):  # the check drops those of them that the task folder held at the start
+          members, later = more_m, [n for n in more_m if n not in members]
       first_gap = 0 if members else None
     members = list(dict.fromkeys(members))
     has_limit = max_bytes is not None or max_files is not None
@@ -2209,6 +2636,8 @@ def archive_specs(instruction: str) -> list[dict]:
     specs[zip_path] = {"zip": zip_path, "members": members, "count": count, "exact": exact and sure,
                        "root": bool(AT_ROOT.search(window)), "per_item": bool(PER_ITEM.search(after[:200])),
                        "sure": sure}
+    if later:
+      specs[zip_path]["later"] = later
     if has_limit:
       specs[zip_path].update(max_bytes=max_bytes, max_files=max_files)
   return list(specs.values())
@@ -2218,11 +2647,23 @@ WORD_COUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "
                "nine": 9, "ten": 10, "twelve": 12}
 
 
+# "one wrong number makes the row count against the register", "a number that contradicts that clause, is a wrong row",
+# "one row states one requirement"
+WHOLE_ROW = re.compile(
+    r"\b(?:one|any|an?|every|each) (?:single |wrong |contradict\w+ )?(?:number|figure|value)\b[^.;]{0,140}?"
+    r"\b(?:makes?|is|counts?|spoils?|must be)\b[^.;]{0,90}?\brow\b(?! (?:per|for each))"
+    r"|\b(?:one|a|each|every) row (?:states?|holds?|carries) (?:exactly |only )?one requirement\b"
+    r"|\brow is credited with at most one\b", re.I)
+
+
 def register_rules(instruction: str) -> dict[str, int]:
-  """What the task publishes about its register: the rows it reads, the clauses and numbers one row may carry, and
-  whether the document cell is to hold a file name."""
+  """What the task publishes about its register: the rows it reads, the clauses and numbers one row may carry, whether a
+  row may name only one document, whether one wrong number costs the whole row, and whether the document cell is to hold
+  a file name."""
   text = re.sub(r"\s+", " ", instruction or "")
   rules = {}
+  if WHOLE_ROW.search(re.sub(r"[*`]", "", text)):
+    rules["whole"] = 1
   if re.search(r"\b(?:document|source)(?:\s+column)?`?[^.;|]{0,60}\b(?:file ?names?|basenames?)\b(?! in brackets)", text, re.I):
     rules["file_names"] = 1
   if not re.search(r"\bno\s+(?:cap|limit)\s+on\s+(?:the\s+)?(?:number\s+of\s+)?(?:rows?|entries)\b", text, re.I):
@@ -2238,6 +2679,9 @@ def register_rules(instruction: str) -> dict[str, int]:
   for sent in sentences:
     if not re.search(r"\b(?:row|rows|register|matrix|entry|entries|record)\b", sent, re.I):
       continue
+    if re.search(r"\b(?:more than|at most|only) (?:one|a single) (?:\w+ )?document\b"
+                 r"|\b(?:one|a single) (?:\w+ )?document (?:per|in (?:a|one|each|every)) (?:row|entry|line)\b", sent, re.I):
+      rules["documents"] = 1
     for key, noun in (("clauses", "clauses"), ("numbers", "numbers")):
       if key in rules:
         continue

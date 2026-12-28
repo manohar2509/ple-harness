@@ -30,7 +30,7 @@ from core.actions import Actions, is_read_only
 from core.actions import text_calls_on
 from core.budget import Budget
 from core.context import Context
-from core.gateway import CutOff, Gateway, OutOfTime, StreamBadRequest, StreamCut, recover_text_tool_call
+from core.gateway import CutOff, Gateway, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut, recover_text_tool_call
 from core.tools import MCPServer, TODO_TOOL, TOOLS, Tools, VIEW_TOOL
 from core.telemetry import Telemetry, tool_state
 from core.util import parse_arguments, visible
@@ -107,7 +107,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
 
   async def _exit(self, text: str) -> str:
     await self.session.log(
-        f"run summary: calls={self.calls_made}, tool_turns={self.tool_calls_run},"
+        f"run summary: calls={self.calls_made}, tokens={self.tokens_used}, tool_turns={self.tool_calls_run},"
         f" tools_used={self.tools_used}, tools_ok={self.tools_ok}"
     )
     await self.flush_events(force=True)
@@ -198,9 +198,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         return await self._exit(await self.finish("Time is almost up."))
       try:
         reply = await self.complete(head=head, effort=self.effort_once)
-      except OutOfTime:
+      except OutOfTime as exc:
         if not self.session.final_message and narration_fallback:
           self.session.final_message = narration_fallback
+        if isinstance(exc, OutOfTokens):
+          await self.session.log(f"token budget: {exc}")
+          return await self._exit(await self.finish("The token limit of this task is almost used up."))
         return await self._exit(await self.finish("Time is almost up, and the model is not answering."))
       except CutOff:  # what it streamed is the answer if the summary call fails too
         if not self.session.final_message and narration_fallback:
@@ -461,7 +464,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     left = self.session.time_left()
     if left is not None:
-      self.add_to_last(f"\n[{int(left // 60)} minutes left]" + await self.draft_reminder())
+      self.add_to_last(f"\n[{int(left // 60)} minutes left]" + self.tokens_word() + await self.draft_reminder())
     word = await self.basis_word(arguments)
     if word:
       self.add_to_last(word)

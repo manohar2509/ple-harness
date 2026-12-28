@@ -424,14 +424,18 @@ def add(doc, clause, text, why):
         rows.append(kept[key])
     elif kept[key]["why"] == why and len(text) > len(kept[key]["text"]):
         kept[key]["text"] = text
+    return kept[key]
 for doc, text in own.items():
     drawn = text.startswith("DXF drawing")  # its notes fix what the work starts from, also those that set no limit
     fullest = {}
     for clause, words in clauses(text, standard=False):
         if len(words) > len(fullest.get(clause, "")):
             fullest[clause] = words  # keep the fullest occurrence, not a TOC stub
+    ruled = {clause for clause, words in fullest.items() if has_rule(words)}
+    # among rules, a clause without a figure or a "shall" sets one too: a method, a definition, what a package contains
+    rules = len(ruled) >= 8 and len(ruled) >= 0.7 * len(fullest)
     for clause, words in fullest.items():
-        if drawn or has_rule(words):
+        if drawn or clause in ruled or rules and len(words) >= 60 and re.search(r"[a-z]{3}", words) and not NOISE_LINE.match(words):
             add(doc, clause, words, "project")
 for doc, text in docs.items():
     if text.startswith("IFC model"):  # cited by its property sets: keep distinct values
@@ -460,6 +464,9 @@ PART = r"\b(?:Appendix|Annex|App\.)\s*([A-Z])\b(?![-.]?\d)"
 CITE_NUM = r"(?<![\d.])(?:[A-Z]-)?\d{1,4}(?:[.-]\d{1,3}){1,5}(?:\([a-z0-9]{1,4}\))*"
 XREF = re.compile(r"\b(?:see|per|in|under|refer\s+to|accordance\s+with)\s+(?:Section|Sec\.?|Paragraph|Para\.?|Clause|Article|Art\.?|Table|Figure|Fig\.?)\s+(" + CITE_NUM + ")", re.I)
 bare = lambda c: re.sub(r"^(?:Table|Section|Sec\.?|Note|Figure|Fig\.?|Appendix|Part|Paragraph)\s+", "", c, flags=re.I)
+# "UFC 3-301-01 Table E-1", "ASCE 7 Figure 26": a table is meant by its kind and its number, and "Table 3-1" is not paragraph 3-1
+TABLED = re.compile(r"\b(Table|Fig)(?:ure)?\.?\s+((?:[A-Z]{1,2}[.-]?)?\d{1,4}(?:[.-]\d{1,3}){0,4}[a-z]?)(?![\w(]|[.-]\d)", re.I)
+kinds_of = lambda text: {(kind.lower(), number.upper()) for kind, number in TABLED.findall(text)}
 for doc in sorted(long_ones):
     tokens = re.findall(r"[A-Za-z]+|\d+", os.path.splitext(os.path.basename(doc))[0])
     start = next((i for i, x in enumerate(tokens) if x.isalpha() and i + 1 < len(tokens) and tokens[i + 1].isdigit()), None)
@@ -477,14 +484,18 @@ for doc in sorted(long_ones):
         patterns.append(r"(?<![A-Za-z])(?:" + yr + r"[\s._-]+" + code + r"|" + code + r"[\s._-]+" + yr + r")(?!\d)")
         if tokens[1].isupper() and len(tokens[1]) >= 3:
             patterns.append(r"(?<![A-Za-z])" + code + r"(?![A-Za-z])")
-    near = set()
+    near, tabled, plain = set(), set(), set()
     for named in patterns:
         for m in re.finditer(named, papers, re.I):
             after = papers[m.end():m.end() + 200]
             before_span = papers[max(0, m.start() - 60):m.start()]
             near |= set(re.findall(CITE_NUM, after))
+            tabled |= kinds_of(after)
+            plain |= set(re.findall(CITE_NUM, TABLED.sub(" ", after)))
             if re.search(r"\b(?:of|to|in|per|under|from)\s+(?:the\s+)?$", before_span, re.I):
                 near |= set(re.findall(CITE_NUM, before_span))
+                tabled |= kinds_of(before_span)
+                plain |= set(re.findall(CITE_NUM, TABLED.sub(" ", before_span)))
             whole[doc] |= set(re.findall(PART, papers[m.end():m.end() + 60]))
             whole[doc] |= set(re.findall(PART + r",? (?:of|to|in) (?:the )?$", before_span))
     ids = {clause for clause, _ in held[doc]}
@@ -500,7 +511,7 @@ for doc in sorted(long_ones):
     matched_cited = {}
     for clause, words in fullest.items():
         c = bare(clause)
-        if any(c == n or c.startswith(n + below) and c.count(below) - n.count(below) <= 2 for n in near):
+        if kinds_of(clause) & tabled or any(c == n or c.startswith(n + below) and c.count(below) - n.count(below) <= 2 for n in near):
             matched_cited[clause] = words
     # chase simple internal cross-references ("see/per/in Section X") up to 2 hops
     frontier, seen_ref = list(matched_cited.values()), set(bare(c) for c in matched_cited)
@@ -517,7 +528,9 @@ for doc in sorted(long_ones):
                 matched_cited[clause] = words
                 frontier.append(words)
     for clause, words in matched_cited.items():
-        add(doc, clause, words, "cited")
+        r = add(doc, clause, words, "cited")
+        if kinds_of(clause) & tabled or clause in (near if ruled else plain) and not re.fullmatch(r"\d+\.\d+", clause):  # 2.13 may be an amount
+            r["named"] = 1  # the project's papers cite this very number, not only the chapter it stands in
 
 # the clauses of the long standards closest to the task's words, and to words that are rare in the standards
 ENG_TERMS = (r"kv|kw|kva|kvar|mw|mv|ph|db|dba|hz|khz|mhz|ft|mm|cm|km|yd|sf|sy|cy|lb|lbs|psi|psf|ksi|kpa|mpa|pa|kn|mn|kg|"

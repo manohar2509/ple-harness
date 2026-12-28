@@ -276,6 +276,32 @@ class Listing(unittest.TestCase):
     self.assertNotIn("2-9.8", Path(self.out[1]).read_text())
     self.assertIn("2-9.8", Path(self.out[2]).read_text())
 
+  def test_a_table_that_a_paper_cites_by_a_short_number_is_listed(self):
+    standard = BIG + ("Table E-1 Minimum live loads. A roof shall be designed for a live load of at least 20 psf.\n"
+                      "Table E-2 Wheel loads. A garage floor shall be designed for at least 3000 lb.\n"
+                      "E-1 Scope. This appendix shall be used for each floor.\n2.13 Freight. An allowance shall be 13 percent.\n")
+    paper = ("EOR-X-01 Criteria\n1.3 Roof live loads shall be taken from BIG 1-200-01 Table E-1, not from the code.\n"
+             "1.4 Anchors shall be tested to BIG 1-200-01 paragraph 2-3.1, at 2.13 times the load.\n")
+    rows = {r["clause"]: r for r in self.rows({"criteria/EOR-X-01.pdf": paper, "std/BIG_1-200-01.pdf": standard})}
+    self.assertEqual("cited", rows["Table E-1"]["why"])
+    self.assertEqual({"Table E-1", "2-3.1"}, {c for c, r in rows.items() if r.get("named")})  # not the amount, nor paragraph E-1
+    self.assertNotEqual("cited", rows.get("Table E-2", {}).get("why"))
+
+  def test_a_table_and_a_paragraph_of_one_number_are_cited_each_by_its_own_name(self):
+    standard = BIG + ("4-1 Piers. A pier shall be at least 24 in wide.\nTable 4-1 Pier loads. A pier shall be designed for at least 90 kip.\n"
+                      "Figure 4-1 Pier layout. Piers shall be placed at 30 ft at most.\n")
+    for words, named in (("paragraph 4-1", {"4-1"}), ("Table 4-1", {"Table 4-1"}), ("Fig. 4-1", {"Figure 4-1"})):
+      rows = self.rows({"criteria/EOR-X-01.pdf": f"EOR-X-01 Criteria\n1.3 Piers shall meet BIG 1-200-01 {words} in full.\n", "std/BIG_1-200-01.pdf": standard})
+      self.assertEqual(named, {r["clause"] for r in rows if r.get("named")}, words)
+
+  def test_a_method_among_rules_counts_without_a_figure(self):
+    method = "9.6 Recovery. The unit shear of an element is Ghat times the engineering strain at the centre of that element.\n"
+    criteria = "EOR-X-02 Criteria\n" + "".join(f"9.{n} Limit. The deck shall carry {n} psf.\n" for n in (1, 2, 3, 4, 5, 7, 8, 9)) + method
+    letters = "LOG-9 Letters\n" + "".join(f"1.{n} Letter. The office thanked the owner for the kind words about the site visit.\n" for n in range(1, 9))
+    rows = {(r["doc"][:5], r["clause"]) for r in self.rows({"a/crit.pdf": criteria, "b/log.pdf": letters + "1.9 The bond shall be 5 percent.\n"})}
+    self.assertIn(("a/cri", "9.6"), rows)
+    self.assertEqual({("b/log", "1.9")}, {r for r in rows if r[0] == "b/log"})  # a paper that is mostly talk gives its rule alone
+
   def test_old_editions_templates_the_task_and_other_projects_are_left_out(self):
     rows = self.rows({"archive/EOR-X-01_Rev1.pdf": CRITERIA, "EOR-X-01_SUPERSEDED.pdf": CRITERIA, "templates/r.md": CRITERIA,
                       "task.md": CRITERIA, "projects/other/spec.pdf": CRITERIA}, left_out=["projects/other/spec.pdf"])
@@ -504,11 +530,64 @@ class Register(unittest.TestCase):
     rows = [f"{n},EOR-X-01 Design Criteria Rev 2 (EOR-X-01_Design_Criteria.pdf),{c},rule,{v}\n" for n, (c, v) in enumerate((("3.1", 20), ("3.2", 36)))]
     with tempfile.TemporaryDirectory() as d:
       seen = str(Path(d, "seen.json"))
-      whole = [any("Read it now, whole" in f for f in self.findings(self.HEAD + "".join(rows[:n]), seen=seen)) for n in (1, 1, 2, 2)]
+      whole = [any("one by one, and give a row to every clause" in f for f in self.findings(self.HEAD + "".join(rows[:n]), seen=seen)) for n in (1, 1, 2, 2)]
       self.assertEqual([True, True, False, False], whole)
       near = next(f for f in self.findings(self.HEAD + "".join(rows), seen=seen) if "stand closest to your work" in f)
     self.assertIn("5-1.2", near)
-    self.assertNotIn(" 3.2: ", near)
+    self.assertNotIn(" 3.2 ", near)
+
+  GUIDE = "".join(f"{n}\n{t}\n\n" for n, t in (
+      ("4-1", "AREA COST FACTORS. Area cost factors adjust national average unit costs and shall not be applied to an estimate with local prices."),
+      ("4-2", "ESCALATION. The estimate shall be escalated to the midpoint of construction."),
+      ("7-1.1", "Locations. Underground distribution shall be provided where the distribution is already underground."),
+      ("7-1.2", "Conductor type. Aluminum conductors shall be used where the load allows."),
+      ("7-1.3", "Buildings. Primary lines shall not be routed under buildings."),
+      ("7-1.4", "Marking. Detectable tape shall be installed above each duct bank."),
+      ("9-1.1", "Lighting poles. Poles shall be at least 30 ft high and at most 5 ft from the curb."),
+      ("9-1.2", "Lighting level. The level shall be at least 2 foot candles.")))
+
+  def guide(self, *clauses):
+    rows = "".join(f"{n},UFC-9 Guide (UFC-9_Guide.pdf),{c},{r},{v}\n" for n, (c, r, v) in enumerate(clauses))
+    return self.findings(self.HEAD + rows, more={"criteria/UFC-9_Guide.pdf": self.GUIDE})
+
+  def test_the_clauses_beside_those_with_a_row_are_named_first(self):
+    note = next(f for f in self.guide(("7-1.3", "routes", "none under buildings"), ("7-1.4", "tape", "1 per bank")) if "have no row, though" in f)
+    order = [note.find(f" {c} ") for c in ("7-1.1", "7-1.2", "9-1.1", "9-1.2")]
+    self.assertNotIn(-1, order)
+    self.assertLess(max(order[:2]), min(order[2:]))  # before the lighting, which has values but no row beside it
+    self.assertIn("UFC-9_Guide.pdf: 7-1.1 Locations. Underground distribution shall be provided where the; ", note)  # number and first words
+    self.assertEqual([l.split("\t")[1] for l in self.open.splitlines()[1:3]], ["7-1.1", "7-1.2"])  # the file has the same order
+    self.assertIn("Go through them one by one", note)
+
+  def test_a_clause_that_the_papers_cite_by_its_number_comes_before_its_neighbours(self):
+    paper = "OBD-7 Basis\n1.1 The lighting shall meet UFC 9-100-01 paragraph 9-1.2 and nothing else of that guide.\n"
+    guide = self.GUIDE + "Background of the guide, for information.\n" * 9000  # a long standard
+    rows = "1,UFC 9-100-01 Guide (UFC_9-100-01_Guide.pdf),7-1.3,routes,none\n2,OBD-7 Basis (OBD-7_Basis.pdf),1.1,lighting,2\n"
+    self.findings(self.HEAD + rows, more={"criteria/UFC_9-100-01_Guide.pdf": guide, "criteria/OBD-7_Basis.pdf": paper})
+    self.assertEqual("9-1.2", self.open.splitlines()[1].split("\t")[1])
+
+  def test_a_row_on_a_whole_chapter_is_told_the_clause(self):
+    row = "unit costs adjusted by area cost factors; not applied to local prices"
+    found = self.guide(("Chapter 4 (area cost factors)", row, "none"), ("7-1.3", "routes", "none under buildings"))
+    note = next(f for f in found if "cite a whole chapter" in f)
+    self.assertIn("UFC-9_Guide.pdf 'Chapter 4 (area cost factors)' (4-1 AREA COST FACTORS.", note)
+    self.assertNotIn("7-1.3", note)
+    order = next(f for f in found if "have no row, though" in f)
+    self.assertLess(order.find(" 4-1 "), order.find(" 9-1.1 "))  # and what stands in that chapter is close to the work
+    for clause in ("4-1", "Section 7-1", "Appendix C"):  # a clause, a part of a chapter, a place the list does not know
+      self.assertFalse([f for f in self.guide((clause, row, "none")) if "cite a whole chapter" in f], clause)
+
+  def test_a_long_list_names_a_hundred_clauses_and_after_the_rows_have_grown_forty(self):
+    long = "".join(f"{n}.{k}\nRule {n} of part {k}. The part shall be made as the drawing shows.\n\n" for n in range(2, 32) for k in range(1, 6))
+    head = self.HEAD + "1,EL-9 Guide (EL-9_Guide.pdf),2.1,rule,as shown\n"
+    with tempfile.TemporaryDirectory() as d:
+      seen, more = str(Path(d, "seen.json")), {"criteria/EL-9_Guide.pdf": long}
+      first = next(f for f in self.findings(head, more=more, seen=seen) if "have no row, though" in f)
+      after = next(f for f in self.findings(head + "2,EL-9 Guide (EL-9_Guide.pdf),2.2,rule,as shown\n", more=more, seen=seen) if "stand closest to your work" in f)
+    self.assertEqual((first.count("Rule "), after.count("Rule ")), (100, 40))
+    self.assertIn("Go through the first 100, named here, one by one", first)
+    self.assertLess(first.find(" 2.2 "), first.find(" 3.1 "))
+    self.assertLess(len(first), 9000)
 
   def test_a_row_on_a_part_stands_for_its_parent_but_not_the_other_way_round(self):
     rows = [f"{n},29 CFR 1926.451 Scaffolds (29_CFR_1926_451.md),{c},rule,4\n" for n, c in enumerate(("(a)(1)", "1926.451(b)(1)(i)"))]
@@ -562,6 +641,21 @@ class Register(unittest.TestCase):
                        "UFGS 26 05 73": [7], "C-101 Rev 4": [8], "RFI Log FA4610-26-R-0031": [11], "UFC 3-501-01, 2024": [12],
                        "Boring B-1": [], "ASCE/SEI 7-22": [], "C-10": [], "": []}.items():
       self.assertEqual([files[i] for i in held], [f for f in files if names["stands_for"](cell, f)], cell)
+
+  def test_a_row_that_names_a_second_document_is_told(self):
+    more = {"buy/NORD_B-36_Deck_Catalogue_2026.pdf": "NORD B-36 Catalogue\n4.1 The deck shall be 1.5 in deep.\n",
+            "buy/Deck_Stock_2026-07.csv": "gage,weeks\n16,14\n"}
+    one = self.TASK + " A row that cites requirements of more than one document, or more than three clauses, is wrong."
+    def told(name, clause="gage 16", task=one):
+      return [f for f in self.findings(f'{self.HEAD}1,"{name}",{clause},lead time,14\n', task, more) if "second document" in f]
+    both = "NORD B-36 Deck Stock, July 2026 [Deck_Stock_2026-07.csv]"
+    self.assertEqual(1, len(told(both)))
+    self.assertIn("'nord b 36' is how NORD_B-36_Deck_Catalogue_2026.pdf is called", told(both)[0])
+    self.assertEqual(1, len(told(both, task=self.TASK + " Use one document per row.")))
+    self.assertFalse(told(both, task=self.TASK))  # a log may name the report that it belongs to, where the task sets no such rule
+    for name, clause in (("Deck Stock, July 2026 [Deck_Stock_2026-07.csv]", "gage 16"), ("NORD B-36 Catalogue 2026 [NORD_B-36_Deck_Catalogue_2026.pdf]", "4.1"),
+                         ("NORD B-36 Deck Stock, July 2026", "gage 16")):  # its own title; its own number; no file named
+      self.assertFalse(told(name, clause), name)
 
   def test_a_document_named_by_its_file_alone(self):
     rows = "".join(f"{n},EOR-X-01_Design_Criteria.pdf,{c},rule,20\n" for n, c in enumerate(("3.1", "3.2", "5-1.2", "Table 6-1")))

@@ -306,6 +306,10 @@ class OutOfTime(Exception):  # pylint: disable=g-bad-exception-name
   """Raised when retrying a failed model call would exceed the time budget."""
 
 
+class OutOfTokens(OutOfTime):  # pylint: disable=g-bad-exception-name
+  """Raised instead of a model call that the task's token budget has no room for."""
+
+
 class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
@@ -459,6 +463,8 @@ class Gateway:
     Raises:
       OutOfTime: If a transient error occurs and there is not enough time left
         to wait and retry.
+      OutOfTokens: If the call would take what the token budget keeps for the
+        closing summary, or in a checker for its worker's repairs.
       CutOff: If the response is still streaming when `reserve` is reached.
       openai.APIError: If a non-retryable API error occurs, or retries are
         exhausted and the task has no deadline.
@@ -501,6 +507,7 @@ class Gateway:
         }]
       call_effort = (SIDE_EFFORT or effort) if plain_nudge else effort
       started = time.monotonic()
+      self.check_tokens(messages)
       try:
         reply = await self.stream(
             active_messages,
@@ -512,6 +519,7 @@ class Gateway:
         )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
+        self.count_tokens(messages, reply.usage)
         # Bedrock / OpenAI-compat backends sometimes ignore tool_choice="none"
         # and emit tool_calls with empty text when `tools` remain attached; some
         # models (GLM) write the call as text instead, which is no answer either.
@@ -599,6 +607,8 @@ class Gateway:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
+        if isinstance(exc, (StreamCut, openai.APITimeoutError)):
+          self.count_tokens(messages)  # the endpoint had read the prompt, and reports nothing
       wait = next(waits, None)
       left = self.session.time_left()
       if wait is None:

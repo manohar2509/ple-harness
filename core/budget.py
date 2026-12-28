@@ -12,19 +12,74 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Time budget: the closing summary when time runs out."""
+"""Time and token budget: the closing summary when either runs out."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import openai
 import taskbridge
-from config import SIDE_EFFORT
-from core.gateway import CutOff, OutOfTime, StreamBadRequest, StreamCut
-from core.util import drop_tool_markup, visible
+from config import SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
+from core.gateway import CutOff, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut
+from core.util import drop_tool_markup, usage_counts, visible
 
 
 class Budget:
-  """Time budget: the closing summary when time runs out."""
+  """Time and token budget: the closing summary when either runs out."""
+
+  tokens_used = 0  # input and output of every call so far, the checkers' included
+  tokens_kept = 0  # what a checker leaves to its worker; 0: this agent is the worker
+  closing = False  # the closing summary is being written: it may use what was kept for it
+
+  def count_tokens(self, messages: list[dict[str, Any]] | None, usage: Any = None) -> None:
+    """Adds one call to the tokens used, by estimate where the endpoint reported nothing.
+
+    Args:
+      messages: The side conversation that was sent, or None for the main one.
+      usage: The usage the endpoint reported, if any.
+    """
+    if usage is None:
+      self.tokens_used += self.next_tokens() if messages is None else self.message_tokens(messages)
+    else:
+      prompt, _, _, out = usage_counts(usage)
+      self.tokens_used += prompt + out
+
+  def tokens_left(self) -> int | None:
+    """Tokens this run may still use, or None where no budget is set."""
+    return TOKEN_BUDGET - self.tokens_used if TOKEN_BUDGET else None
+
+  def check_tokens(self, messages: list[dict[str, Any]] | None) -> None:
+    """Refuses a call that would take what the later calls need.
+
+    That is the closing summary with a second try at it. For a checker it is the repairs that
+    follow its report: a list of faults is worth nothing when no call is left to mend them.
+    """
+    left = self.tokens_left()
+    if left is None or self.closing:
+      return
+    window = self.context_window or 1_048_576
+    if left - self.tokens_kept > 4 * window:
+      return  # no call is larger than the window: nothing to measure yet
+    output = min(self.output_ceiling, window // 4)
+    kept = self.tokens_kept or 2 * (self.next_tokens() + output)
+    asked = (self.next_tokens() if messages is None else self.message_tokens(messages)) + output
+    if left - asked < kept:
+      raise OutOfTokens(f"{self.tokens_used} tokens used, and the {left} left are kept for the end of the run")
+
+  def rework_tokens(self) -> int:
+    """What a checker leaves to this agent: TOKEN_REWORK_CALLS calls of its present size."""
+    return TOKEN_REWORK_CALLS * self.next_tokens()
+
+  def tokens_word(self) -> str:
+    """A word for the model once only a few more calls fit in the budget, or ""."""
+    left = self.tokens_left()
+    if left is None or left > TOKEN_WARN_CALLS * (self.context_window or 1_048_576):
+      return ""
+    calls = max(0, left) // max(1, self.next_tokens())
+    if calls >= TOKEN_WARN_CALLS:
+      return ""
+    return f" [this task's token limit has room for about {calls} more calls: bring the deliverables to their final state first]"
 
   def closing_margin(self) -> float:
     """Seconds kept for the closing summary, sized from side-call latency when available.
@@ -68,6 +123,7 @@ class Budget:
             " and anything left unfinished."
         ),
     })
+    self.closing = True
     left = self.session.time_left()
     # the summary call gets taskbridge.time_share(left, 30) seconds, and at least 5,
     # clamped so reserve never goes negative past the hard deadline.

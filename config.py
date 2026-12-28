@@ -34,7 +34,6 @@ import sys
 import types
 from typing import Any
 
-import httpx
 import openai
 import checks
 import intake
@@ -91,7 +90,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=httpx.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0),
+    timeout=openai.Timeout(connect=30.0, read=1200.0, write=60.0, pool=30.0),
 )
 
 RETRY_WAITS = (5, 15, 30, 60, 120)
@@ -127,6 +126,19 @@ CONTEXT_TOKENS = int(os.environ.get("MODEL_CONTEXT_TOKENS") or DEFAULT_CONTEXT_T
 
 # room for a history of several hundred thousand tokens, with its pictures and long notes
 WIDE = CONTEXT_TOKENS >= 900_000
+
+# The tokens one run may use, input and output of all its calls together. The contest stops a
+# task at 100 million and does not say whether cached tokens count, so all of them do here. The
+# gap to its cap is for what a broken-off call used beyond its estimate. TOKEN_BUDGET overrides
+# it (0: no limit). The largest of 80 recorded runs used 38 million, the next one 27.
+TOKEN_BUDGET = int(os.environ.get("TOKEN_BUDGET") or 95_000_000)
+# The history is condensed early enough that this many calls of its size still fit in the budget:
+# with 800,000 tokens of history this starts when 47 million are used.
+TOKEN_CALLS = 60
+# With room for fewer calls than this the model is told how many are left.
+TOKEN_WARN_CALLS = 40
+# A checker leaves room for this many calls of its worker: the repairs after its report.
+TOKEN_REWORK_CALLS = 25
 
 
 def window_share(chars: int, share: int) -> int:
@@ -435,6 +447,7 @@ DRAFT_SHARES = (1 / 3, 1 / 2, 2 / 3, 5 / 6)
 # answer names that do not exist, open checklist items) and sends it back, at most
 # FINISH_ROUNDS times, never with less than FINISH_CHECK_MIN_SEC left.
 FINISH_ROUNDS = 2
+FAULT_ROUNDS = 2  # times running that a fault in the files goes back, unless it goes away in between
 FINISH_CHECK_MIN_SEC = 300
 # replies that only announce work, sent on before they can count as the answer
 NARRATE_ROUNDS = 3
@@ -500,7 +513,9 @@ scope the task sets: what came later, or is under another review, is not used as
 - Keep a checklist with the todo tool: each deliverable with its exact path and format, each requirement of the task \
 and its governing documents, and the steps left.
 - Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
-checked. Never invent a value or leave a placeholder, TODO or blank in a deliverable.
+checked. Where the task, or else they, give the method for a result (a model, a formula, the parts it counts), report \
+what it gives, with nothing added or left out: an effect that you think it misses is a second number, named as yours. \
+Never invent a value or leave a placeholder, TODO or blank in a deliverable.
 - Write each deliverable early, exactly where and in the format the task asks (for a zip, its member names and \
 folders too), then improve it. Build files with code; write computed values into spreadsheet cells, not only \
 formulas, unless the task asks for live formulas (then recalculate the workbook with LibreOffice, so that each \
@@ -538,7 +553,8 @@ one JSON line: limit (the source's own words), source, tested (how many items), 
 bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it skips, tolerates or counts apart, with \
 the source's exact words that allow it). The rules in the task's own text count too: how it says the \
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
-where none may be (openings, gaps, edges, zones left out). Where a limit can be read two ways, meet the stricter reading, and keep clear of the bound itself: a \
+where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
+that very thing there. Where a limit can be read two ways, meet the stricter reading, and keep clear of the bound itself: a \
 value exactly at its limit, or solids whose faces touch, can fail in another tool. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
@@ -598,10 +614,11 @@ deliverables that the task wants early may come before it. Unless the task words
 - clause: as the document numbers it; in a data file the field, record or object that holds the figure. Of a table or a \
 file, only the lines that your work uses.
 - one requirement to a row: a clause that sets several gets a row for each, with its own value.
-- value: the figure that the clause sets and the factor on it, as it writes them, in plain digits with the unit. Where it \
-leaves the figure to a drawing, a survey, a table or a formula, the one that applies here (15.5 ft, not "as built"). \
-Where it prescribes a method or an option, that one's name in the words of the clause. What your design reaches is not a \
-requirement.
+- value: the figure that the clause sets and the factor on it, as it writes them, in plain digits with the unit. With a \
+result that it prints also what the result is made of, a coefficient, a strength, a thickness, and with a capacity that \
+governs the others beside it ("factor 0.6; 45 kPa", not "45 kPa"). Where it leaves the figure to a drawing, a survey, a \
+table or a formula, the one that applies here (15.5 ft, not "as built"). Where it prescribes a method or an option, that \
+one's name in the words of the clause. What your design reaches is not a requirement.
 Then design to it: a candidate has to pass every row that limits what is built, the limits checker tests these rows on \
 the delivered files, and your code builds the delivered register from this file, so that no row is lost in a rebuild."""
 BASIS_REPORT = "\n[The harness looked at {path}: {size}.{points}{next}]"
@@ -657,6 +674,11 @@ LIMITS_RUN_SEC = 420  # the longest the checker may run (leaves ample repair tim
 # files that hold prose or pictures, not values a program can test
 LIMITS_PROSE = (".docx", ".doc", ".md", ".pdf", ".txt", ".rtf", ".html", ".htm", ".eml", ".pptx", ".log", ".png",
                 ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".tif", ".tiff", ".bak", ".tmp", ".keep", ".gitkeep")
+# what makes the parts of a delivery agree; the independent check asks for it in the same words
+LIMITS_AGREE = """every support, structure, joint or corner that one part lists on a line is itself one of the points that \
+the line is given by, not only a place between two of them (a reader who has the line alone must find it there); an \
+outline covers just the area that the quantities count, with each opening cut out of it; and a number that stands in two \
+places is the same in both."""
 LIMITS_FORM = """- It opens the delivered files from disk, by absolute path ({files}). Where a deliverable is code, it runs the code as the \
 task says, in a temporary folder, and opens what that writes. It never imports or repeats the script that made the \
 files, and it changes no delivered file.
@@ -671,7 +693,8 @@ circuit and case the files hold, whatever their class, not only the ones you exp
 ... where ...") is an exception: the line tests the base limit, and each item beyond it goes in left_out, with those \
 words, the condition included, and how it is met.
 - What two parts of the delivery describe (a line and the points on it, a drawing and its schedule) is tested from each of \
-them alone: a reader may go by either.
+them alone: a reader may go by either. One line, {{"limit": "the parts of the delivery agree", "source": "the harness", ...}}, tests \
+that they do: """ + LIMITS_AGREE + """
 - Nothing is left out quietly. An item the code skips, tolerates or reports under another name goes in left_out, and \
 if no words in the source allow it, it is a failure to fix.
 - Where a limit can be read two ways, it tests the stricter reading, and an item between two cases of a rule (a line that \
@@ -709,6 +732,9 @@ replaces the earlier one."""
 # takes only the choices from the delivered files and works the deciding results out again from
 # the documents (stages/recheck.py). It runs on the design that the search for a better one has
 # ended with, which stands closest to its limits. RECHECK=0 turns it off.
+# What holds only in the easier of two readings is worth avoiding for up to a third more of the scored
+# quantity: a broken limit forfeits the design, so x more pays from a chance of x / (1 + x) that whoever
+# judges the work reads it the strict way. In the saved deliveries that was three times in ten.
 RECHECK = os.environ.get("RECHECK", "1") != "0"
 RECHECK_TURNS = 40  # calls after which it must report
 RECHECK_SHARE = 0.25  # of the time left that it may use
@@ -760,16 +786,149 @@ delivered files and worked out the deciding results again from the documents. Th
 {items}
 Settle each one by the words of the document, not by your earlier result.
 - Where they are right, correct the method in your scripts and in the limits checker, change the design, and rebuild \
-every file, table and number that depends on it. If you searched for the design, search again with the corrected limits.
-- Where a limit holds only in one of two readings, or with less room than your analysis is sure of, change the design \
-so that it holds in both, with room, also where you find the easier reading more likely: one missed limit costs the \
-whole design, the stricter reading a few percent of the scored quantity. Work out what it costs. Keep the easier \
-reading alone only where the documents rule the stricter one out in so many words, or where the stricter one breaks \
-another limit or costs more than a fifth of the scored quantity.
+every file, table and number that depends on it. If you searched for the design, search again with the corrected limits. \
+What you move or resize for one limit can break another that held: test it on every rule that names it, also on those \
+without a figure (where it starts and ends, how it meets what stands beside it).
+- Where a limit holds only in one of two readings, only by an exception, or with less room than your analysis is sure of, \
+change the design so that it holds in both, with room, also where you find the easier reading more likely: one missed \
+limit costs the whole design, the stricter reading a few percent of the scored quantity. Work out what it costs at all \
+the places of a design that need it, and change all of them or none: a design that misses a limit at one place has \
+missed it. Keep the easier reading alone only where the documents rule the stricter one out in so many words (that they \
+allow an exception does not), or where the stricter one breaks another limit or costs more than a third of the scored \
+quantity.
 - Report the results of the reading that the words support better, the same in every file, and name the other with \
 its values in the design basis.
+- Where a point says DIFFERS, the limit holds and only the value that you report is in doubt. Work it out again by the \
+method that the documents give, with nothing added and nothing left out, and correct it wherever it stands. An effect \
+that this method does not name, whoever added it, gets a number of its own in the design basis.
+- Where a point sets aside a figure that the project's own documents print for this very item, or rests on a standard or a \
+table that is not among them, keep the documents' figure and the result that it gives, however often the point comes back, \
+and name the other in the design basis.
 - Where they are wrong, keep your result and give the reason, with the clause, in the design basis.
 Then reply with your complete final answer: it replaces the earlier one."""
+
+# The check settles a list that code makes: the task's rules, the rows of the register that limit or
+# forbid something and what only the worker's checker knows, most telling first. The checker fills in
+# a table with a line for each bound. Code reads it, sends back the limits and figures that have no
+# line, the verdicts that their own numbers contradict and the spacings that stand exactly on their
+# bound, and makes one list of what is left (stages/verdicts.py). A checker that was only asked to
+# look at the limits spent its calls on prices and settled none of them (the paid run of 24 December).
+# RECHECK_SLICES: 1 is one checker for the whole list; up to 4 deals it out to several, one after
+# another, each with a context of its own; 0 is the broad check without a list. In free trials four
+# checkers with a slice of 16 found no more of the known faults than one with 64, for three times the tokens.
+RECHECK_SLICES = int(os.environ.get("RECHECK_SLICES", "1"))
+RECHECK_SLICE = int(os.environ.get("RECHECK_SLICE", "48"))  # limits in a slice; a third more where the list is long
+RECHECK_SLICE_LEAST = 4  # a shorter list gets the broad check
+RECHECK_SLICE_MAX = 20  # points taken from the tables
+RECHECK_SLICE_TURNS = 8  # calls of one such check, and one more for every two limits of its list
+RECHECK_BACK_ROUNDS = 2  # times that a table goes back for what it lacks
+RECHECK_BACK_TURNS = 4  # calls of such a round, and one more for every two points
+# The rework that a check asks for can break what held before, or repair a limit at one place of two. So the same
+# checkers measure the reworked files once more, with the scripts and the reading of the clauses that they have, and
+# only what is broken, or was not named before, goes back. In a free trial all three repairs of one delivery had turned
+# a line away from the wall that it has to meet at a right angle, and the best of them had left one end of another line
+# without its structure. A new checker with the whole list named both in 22 calls, and the rework took the score from
+# 0.585 to 0.669, more than the grader's own reference design has. The same checker then measured that result again as
+# this look does: 6 calls, no false alarm among the broken limits. One trial, no Gemini. RECHECK_AGAIN=0 turns it off.
+RECHECK_AGAIN = os.environ.get("RECHECK_AGAIN", "1") != "0"
+RECHECK_AGAIN_SEC = 1500  # least seconds left for it
+RECHECK_AGAIN_TURNS = 8  # calls of this second look, and one more for every eight limits
+RECHECK_REPLY = 8000  # characters of the worker's answer that a checker gets to read
+RECHECK_DIR = "/tmp/ple_work/check"  # a folder for each checker, with its scripts and its table
+RECHECK_STORE = "/tmp/ple_work/check_copy"  # the delivered files before the check, where no saved version stands in
+RECHECK_SLICE_PROMPT = """You are a checking engineer for a piece of engineering work that another engineer has finished. \
+You get the task, its documents, the delivered files and a list of limits to settle, not how the work was made. Your check \
+is worth something only because it is independent: a mistake that you share with them passes unseen.{others}
+
+You work in a container through your tools (bash, read_file{image_tool}). The task folder is {workdir}. Change nothing in \
+it, and leave {scratch} and {limits} closed: they hold the other engineer's notes and programs.
+
+How to settle a limit:
+1. Go by the clause. Where its words are not on the list, or are cut, read it in the document, with the tables, figures \
+and definitions that it points to.{clauses} The short form on the list is the other engineer's own: it may be wrong, or \
+leave out a condition, an exception or a second bound.
+2. Take from the delivery only its choices (types, routes, positions, sizes, spacings, counts), and measure each of them \
+with your own script for every item that the clause covers, not for a sample. What the delivery says of itself, in a note, \
+a check or a result column, is no measurement.
+3. Where several parts of the delivery describe one thing (a line and the points or supports listed along it, an outline \
+and its area, a drawing and its schedule), measure each part as if it were the only one handed over, and give each a line \
+of its own. A fault in one of them is enough: an outline that covers what must stay free BREAKS the limit, whatever a \
+note, a quantity or another file takes out again.
+4. Test what the clause asks for beyond the item itself: at its ends, edges, bends, crossings and supports, beside the \
+things that it names, and where nothing may stand. Where it has something provided (a valve within 30 m of every tank), \
+look for that very thing at each such place: an end or a part of another kind is none, and a place without it BREAKS the \
+limit. An exception counts only where the delivery shows that each of its conditions is met.
+5. Where the words allow two readings (each item or its group, gross or net, face or centre, before or after a factor, \
+along the line or straight, the pieces that a spacing asks for with or without the one at the end, a load where it acts or \
+averaged), work out both. An item that lies between two cases of a rule (a line that runs neither along another nor \
+straight across it) is held to each of them.
+6. Work a result out by the method that the task's own text gives for it, or else the documents: the model, the formula, the \
+steps, the parts that it counts, with nothing added or left out. An effect that this method does not name is no error of the delivery: give the value of \
+the method, and name the effect in why.
+7. What a document of the project prints for this very item (the current of a motor in the project's schedule, the size that \
+a terminal takes) is the item's figure, also where a standard has a table of its own for it. A standard, table or figure \
+that is not among the documents, and that you only know, breaks no limit and makes no fault: settle the limit without it, \
+and name it in why.
+
+Your result is a table, a file separated by tabs with this first line, and a line for each bound of each limit:
+limit\titem\tfrom\tvalue\tbound\tstated\tverdict\twhy
+- limit: its number on the list. item: what was measured. from: the file and the part of it that the value comes from.
+- value: your own measured value, one number with its unit. bound: the sign, the figure and the same unit, such as <= 9.0 \
+m; for a rule without a figure, the rule in a few words. stated: the value that the delivery itself gives for it, or -.
+- verdict: MEETS (one line, with the item that comes closest, and in why how many you measured); BREAKS (a line for each \
+item that breaks it, up to 8, then one line with the number of the others); TIGHT (it holds only in the easier reading, \
+only by an exception, or, for a measured or calculated value, with less than 3 % to spare; a count or a standard size that \
+equals its bound MEETS it); DIFFERS (it holds, but for this very quantity the delivery reports a value more than 2 % off \
+what the method of the documents gives); NONE (the delivery has nothing that the bound applies to; why says what you looked for); OPEN (you could not \
+settle it; why says what is missing).
+- why: for BREAKS and TIGHT the words of the clause that decide, and for TIGHT what the stricter reading asks for, and where.
+For example: L07\tpost B-14\tframe.csv, nodes 14 and 15\t9.42 m\t<= 9.0 m\t8.95 m\tBREAKS\t"the free length shall not \
+exceed 9.0 m"
+
+You have {turns} turns, and one turn can hold a whole script for several limits. Work in portions, the limits on what is \
+built or arranged first: read what some ten limits need, measure them with a script that writes their lines into the \
+table itself, then take the next ten. The harness reads the table, not your messages, and it does so while you work: it \
+looks for a line on every limit and on every figure of the list, compares your values with your bounds, and sends back \
+what is missing. That another design would be cheaper or lighter is no fault.
+When the table is complete, reply with DONE. Add at most 5 lines for faults that you came across and that are not on your \
+list, each in this form: WRONG: the item, the delivered value or choice, yours, the limit. WHY: the clause of a document \
+that you have here, in its own words."""
+RECHECK_SLICE_OTHERS = " Other checkers settle the other limits: keep to your list."
+RECHECK_SLICE_TABLE = "YOUR TABLE: {table} (keep your scripts beside it)"
+RECHECK_SLICE_LIST = """YOUR LIST: number | document, clause | the other engineer's short form | figures, and under it the \
+words of the clause:
+{limits}"""
+RECHECK_SLICE_LOOK = """The harness has read {table} after {used} of your {turns} turns: {state}. With your next command \
+write the lines of all that you have measured so far, and from now on let each script write the lines of the limits that \
+it measures: what is only printed does not count. Without a line: {without}."""
+RECHECK_SLICE_SOON = """{left} turns are left. Finish the limit you are on, write its lines into the table, and give every \
+limit that is left its line, OPEN if need be."""
+RECHECK_SLICE_STOP = """Stop here, and measure nothing more: this is your last turn. Give the lines of the table that are \
+not yet in the file: write them into it with one command, or reply with them in the same columns separated by |, and \
+nothing else. A limit that you could not settle gets OPEN."""
+RECHECK_BACK = """The harness has read {table}. This is still missing or contradicts itself:
+{points}
+Settle these and correct the table; the other lines stand. A figure of the list that is no bound here gets a line with \
+NONE and the reason. Then reply with DONE."""
+RECHECK_AGAIN_ASK = """The other engineer has worked on your points and delivered the files again:
+{files}
+
+What they say about it. Their word is no measurement; where they give a reason from the documents, judge it by the words \
+of the clause:
+{reply}
+
+Measure the files as they are now, with the scripts that you have: every limit, not only your points. What you unpacked or \
+copied of them before is out of date: read them again from these paths. A repair can break what held before: a line that \
+moved turns too sharply or comes close to something else, a piece that was added needs what the others have, a length or a \
+number that stands in another place no longer fits. Your first table is now {aside}. Write the new one to {table}, with \
+the same columns, the same names for the same items and a line for every limit; lines on what has not changed can be \
+copied by a script. You have {turns} turns. When the table is complete, reply with DONE."""
+RECHECK_AGAIN_NOTE = """The checking engineer has measured your reworked files again. These points are left or new:
+{items}
+Settle each one by the words of the document, as before. Change only what a point touches, keep what holds, and rebuild \
+every file, table and number that depends on it. Where you keep your result on purpose, the design basis has to give the \
+reason, with the clause; then leave it, also where the point has come before. Reply with your complete final answer: it \
+replaces the earlier one."""
 
 # ---------------------------------------------------------------- the improvement round
 # The harness keeps a copy of the last version of the delivered files that passed its checks
@@ -860,6 +1019,10 @@ allow it, or that the design meets only by using up a tolerance, or by less than
 - a term of the task's own scoring that this work loses or leaves open: a condition, a column, a file, a scored \
 quantity for which a plainly better design exists;
 - a document in the list of unopened documents whose name or title suggests that it bears on a conclusion.
+How the task's own text says that a result is modelled, calculated, counted or checked is settled, and what it lists there \
+is the whole of it, also where it points to a document that says more. Ask whether the work follows it, never for another \
+or a finer method, or for a part that only the document adds: that is at most a remark to put beside the result (MISSING), \
+no CONCERN.
 Judge substance only, not format or style. Do not praise. Do not repeat a doubt the delivered work already \
 answers with evidence. The work has to settle what the task asks, so do not ask for an answer to be withdrawn or \
 softened because the record does not prove it: name what is wrong in it, the answer that the record supports better, \
@@ -900,7 +1063,10 @@ REVIEW_HEAD = "Before you finish: a reviewer who read {read} went through your w
 REVIEW_NOTE = """The reviewer doubts the points below. They are questions, not findings. \
 Settle each one against the documents now (open the file named, or search the text copies with grep), and change your \
 files and your answer where the record shows them wrong or incomplete. Where a doubt does not hold, leave the work as \
-it is. A doubt takes no answer away: the task wants its questions settled. Where a doubt only shows that the record does \
+it is. A result that the task's own text says how to model, calculate or count keeps the value of that method, with the parts \
+that the text lists and no others, whatever a doubt or a document adds: what another method gives goes beside it, named \
+as yours. \
+A doubt takes no answer away: the task wants its questions settled. Where a doubt only shows that the record does \
 not prove an answer, or sets a condition on it, keep that answer in the same words, first, and put the condition after \
 it. Replace an answer only by another one that the record supports better. An inference that the task asks for (what \
 follows, what to expect, where a fix belongs) stays, named as your engineering judgement, also where a rule keeps it out \

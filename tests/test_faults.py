@@ -21,8 +21,11 @@ from core.gateway import Reply, StreamBadRequest, StreamCut, stream_error
 from core.util import merged, named_outputs, thinking_blocks, usage_counts
 from harness import Agent
 from stages.quality import announces_work
-import httpx
 import openai
+try:
+  import httpx2 as httpx  # what the pinned openai package brings
+except ImportError:
+  import httpx  # what an older one on a developer's machine brings
 
 
 def bad_request(message, status=400):
