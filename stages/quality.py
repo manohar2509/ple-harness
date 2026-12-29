@@ -31,6 +31,7 @@ from typing import Any
 from config import (ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, ASKS_PROMPT, COVER_CHARS, COVERAGE_PROMPT, DELIVERED_PATH,
                     KEPT_CHARS, KEPT_CHECK, KEPT_NOTE, KEPT_PROMPT, LIMITS_CHECK, OBJECTIVE_HINT, SIDE_EFFORT)
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
+from core.telemetry import ACTOR
 from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES, EARLY_SHARE, FAULT_ROUNDS, FINISH_CHECK_MIN_SEC,
                     FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, WAITS_FOR_OTHERS)
 from config import (REVIEW_BLIND, REVIEW_DOC_CHARS, REVIEW_DOCS_CHARS, REVIEW_DOCS_PATH, REVIEW_DRAWN, REVIEW_IMAGE_CHARS, REVIEW_IMAGES,
@@ -374,12 +375,13 @@ class Quality(Recheck):
       return []
     return [p for p in missing if isinstance(p, str)] if isinstance(missing, list) else []
 
-  async def side_text(self, system: str, user: str | list[dict[str, Any]], effort: str = SIDE_EFFORT) -> str:
+  async def side_text(self, system: str, user: str | list[dict[str, Any]], effort: str = SIDE_EFFORT, who: str = "") -> str:
     """One model call outside the conversation, with no tools; "" when it fails.
 
     `user` is a text, or message parts (text and pictures). `effort` "" is the worker's own level.
     """
     self._last_side_timeout = False
+    label = ACTOR.set(who)
     try:
       reply = await self.complete(
           "none", messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -389,6 +391,8 @@ class Quality(Recheck):
         self._last_side_timeout = True
       await self.session.log(f"side call failed: {str(exc)[:200] or 'out of time'}")
       return ""
+    finally:
+      ACTOR.reset(label)
     text = visible(reply.text or "")
     if TOOL_MARKUP.search(text):
       await self.session.log("side call answered with a tool call written as text; ignored")
@@ -401,7 +405,7 @@ class Quality(Recheck):
     instruction = self.session.instruction or ""
     if not ASK_LIST or len(instruction) < ASK_MIN_CHARS:
       return
-    text = await self.side_text(ASKS_PROMPT.format(limit=ASK_MAX), instruction[:60000])
+    text = await self.side_text(ASKS_PROMPT.format(limit=ASK_MAX), instruction[:60000], who="asks")
     asks, said = [], ""
     for line in text.splitlines():
       m = SCORED_LINE.match(line)
@@ -571,7 +575,7 @@ class Quality(Recheck):
           f"UNOPENED DOCUMENTS (no tool call has named them):\n{listing or '(none)'}\n\nFINAL ANSWER:\n{reply}"]
       parts = [{"type": "text", "text": part} if isinstance(part, str) else part for part in request]
       # the one call that judges the whole work thinks as hard as the worker
-      text = await self.side_text(system, parts if look else "".join(request), effort="")
+      text = await self.side_text(system, parts if look else "".join(request), effort="", who="reviewer")
       if text.strip():
         break
     self.reviewed = True  # one look, whatever it finds
@@ -658,7 +662,7 @@ class Quality(Recheck):
     if now[1] == before[1] and now[0][:KEPT_CHARS] == before[0][:KEPT_CHARS]:
       return ""  # the review changed nothing
     version = lambda v: f"FILES:\n{v[0][:KEPT_CHARS] or '(none readable)'}\n\nFINAL ANSWER:\n{v[1][:20000]}"
-    text = await self.side_text(KEPT_PROMPT, f"REQUESTS:\n{asks}\n\n===== BEFORE =====\n{version(before)}\n\n===== AFTER =====\n{version(now)}")
+    text = await self.side_text(KEPT_PROMPT, f"REQUESTS:\n{asks}\n\n===== BEFORE =====\n{version(before)}\n\n===== AFTER =====\n{version(now)}", who="kept")
     asked = dict(enumerate(getattr(self, "asks", []), 1))
     gone = []
     for l in text.splitlines():
@@ -696,7 +700,7 @@ class Quality(Recheck):
     )
     text = await self.side_text(COVERAGE_PROMPT, (
         f"REQUESTS:\n{numbered}\n\nSUBMITTED FILES:\n{files or '(none readable)'}\n\n"
-        f"ACTIONS TAKEN IN THE TASK'S APPLICATIONS:\n{acts or '(none)'}\n\nFINAL ANSWER:\n{answer[:20000]}"))
+        f"ACTIONS TAKEN IN THE TASK'S APPLICATIONS:\n{acts or '(none)'}\n\nFINAL ANSWER:\n{answer[:20000]}"), who="coverage")
     missing = []
     for line in text.splitlines():
       m = re.match(r"\s*(\d{1,3})\s*[:.)-]\s*(.+)", line)

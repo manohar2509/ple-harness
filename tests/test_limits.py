@@ -657,7 +657,7 @@ class LimitsCheck(unittest.TestCase):
     self.zip("output/submission.zip", {"feeders.csv": "feeder,fill\nF1,30\nF2,38\n"})
     self.checker("SKIP_JOINTS = True\n", line(), line(limit=SOLIDS))
     seen = []
-    async def side(system, user, effort="low"):
+    async def side(system, user, effort="low", who=""):
       seen.append((system, user, effort))
       return "CONCERN: the checker skips joints. CHECK: the clash rule in the task, which says anywhere."
     self.agent.side_text = side

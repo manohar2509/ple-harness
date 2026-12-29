@@ -22,6 +22,7 @@ import openai
 import taskbridge
 from config import LIMITS_RUN_SEC, SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
 from core.gateway import CutOff, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut
+from core.telemetry import ACTOR
 from core.util import drop_tool_markup, usage_counts, visible
 
 
@@ -137,6 +138,7 @@ class Budget:
     reserve = (
         0 if left is None else max(0.0, left - max(5.0, taskbridge.time_share(left, 30)))
     )
+    label = ACTOR.set("closing")
     try:
       # Keep tool_choice="auto" to preserve the cached prompt prefix; fall back
       # to "none" only if the model emits tool calls or no visible summary text.
@@ -168,6 +170,7 @@ class Budget:
     except (CutOff, openai.OpenAIError, OutOfTime, StreamBadRequest, StreamCut):
       text = ""
     finally:
+      ACTOR.reset(label)
       self.closing = False
     if not text:
       self.termination_reason = "the closing summary could not be completed before stopping"

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import hashlib
 import re
@@ -43,6 +44,11 @@ def tool_state(result: Any) -> tuple[bool, str, str]:
   return True, "ok", "ok"
 
 
+# what a call is for, where that is not the worker's own turn or the compaction notes (a context variable, so that
+# calls which run at the same time keep their own label)
+ACTOR: contextvars.ContextVar[str] = contextvars.ContextVar("actor", default="")
+
+
 class Telemetry:
   """Logs what each model call and tool call cost, for measuring changes."""
 
@@ -66,7 +72,7 @@ class Telemetry:
     Args:
       reply: The completed `Reply`.
       seconds: How long the successful attempt took.
-      side: Whether this was a side call (the compaction notes).
+      side: Whether this was a call outside the conversation.
     """
     self.calls_made += 1  # an id the action log uses: logging being off must not change it
     if side:
@@ -75,7 +81,8 @@ class Telemetry:
       self.call_seconds = [*getattr(self, "call_seconds", []), seconds][-5:]
     usage = reply.usage
     prompt, cached, written, out = usage_counts(usage)
-    who = "notes" if side else getattr(self, "role", "worker")
+    role = getattr(self, "role", "worker")
+    who = ACTOR.get() or ("notes" if side and role == "worker" else role)
     effort = self.sending_effort.get("reasoning_effort", "-")
     self.event("model_call", n=self.calls_made, who=who, side=side, prompt=prompt if usage else None, cached=cached if usage else None,
                cache_written=written if usage else None, out=out if usage else None, effort=effort, finish=reply.finish,

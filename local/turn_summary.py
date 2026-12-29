@@ -7,6 +7,7 @@ import sys
 from collections import defaultdict
 
 RATES = {
+    "gemini-4-hydrogen": (1.50, 0.075, 7.50),
     "gpt-oss": (0.15, 0.04, 0.60),
     "gemma-4": (0.10, 0.02, 0.40),
     "glm-5": (1.00, 1.00, 3.20),
