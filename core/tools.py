@@ -878,8 +878,8 @@ class Tools:
           "import glob, os, sys\n"
           "path = sys.argv[1]\n"
           "sz = os.path.getsize(path)\n"
-          f"budget = {max(4000, min(TOOL_RESULT_CHARS - 1000, 56000))}\n"
-          "byte_cap = min(80000, budget * 3)\n"
+          f"budget = {max(4000, min(READ_CHARS - 1000, 59000))}\n"
+          "byte_cap = min(85000, budget * 3)\n"
           "if sz > 20_000_000:\n"
           "    half_b = max(2000, min(budget // 2, byte_cap // 2))\n"
           "    with open(path, 'rb') as f:\n"
@@ -933,9 +933,9 @@ class Tools:
           "    pass\n"
           "__PLE_CLIP__\n"
           "    else\n"
-          f"      head -c {max(2000, min((TOOL_RESULT_CHARS - 1000) // 2, 28000))} \"$__ple_out\"\n"
+          f"      head -c {max(2000, min((READ_CHARS - 1000) // 2, 29000))} \"$__ple_out\"\n"
           "      printf '\\n[... %s bytes cut; full output saved to %s ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
-          f"      tail -c {max(2000, min((TOOL_RESULT_CHARS - 1000) // 2, 28000))} \"$__ple_out\"\n"
+          f"      tail -c {max(2000, min((READ_CHARS - 1000) // 2, 29000))} \"$__ple_out\"\n"
           "    fi\n"
           "  fi\n"
           "  exit $__ple_rc\n"
@@ -960,7 +960,11 @@ class Tools:
           f"\n{INCOMPLETE}: the evaluator cut the output; the rest was never received. Narrow the command (grep, head, sed -n) to see it]"
           if result.get("truncated") else ""
       )
-      return f"exit code {result['exit_code']}{note}\n{body}{cut}"
+      shown = f"exit code {result['exit_code']}{note}\n{body}{cut}"
+      if hasattr(self, "evidence_view"):  # so that a later cut to save context still names the whole output
+        self.evidence_view(shown, {"path": spill_match.group(1), "characters": int(spill_match.group(2)),
+                                   "sha256": "not-computed", "incomplete": bool(result.get("truncated"))})
+      return shown
     if result.get("timed_out"):
       try:
         cmd_tail = f"if [ -s {shlex.quote(spill_out)} ]; then tail -c 40000 {shlex.quote(spill_out)}; fi; " if not raw_output else ""

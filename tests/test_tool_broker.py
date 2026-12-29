@@ -13,6 +13,7 @@ import sys
 import subprocess
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 import zipfile
 
@@ -549,6 +550,24 @@ class ToolBrokerTests(unittest.TestCase):
       self.assertTrue(out.startswith('exit code 7\n'), out[:100])
       self.assertIn('A' * 1000, out)
       self.assertIn('ERRTAIL', out)
+
+  def test_a_long_output_shows_as_much_as_a_read_and_keeps_its_saved_path(self):
+    with tempfile.TemporaryDirectory() as workdir:
+      class ShellSession(MemorySession):
+        async def exec(self, command, timeout_sec=120):
+          result = subprocess.run(['bash', '-c', command], cwd=self.workdir, text=True, capture_output=True)
+          return {'exit_code': result.returncode, 'output': result.stdout + result.stderr}
+      session = ShellSession(servers=0)
+      session.workdir = workdir
+      agent = Agent(session)
+      body = "".join(f"clause {n:05d} " + "word " * 10 + "\n" for n in range(1500))
+      Path(workdir, 'standard.txt').write_text(body)
+      with patch.object(tool_module, 'READ_CHARS', 60_000):
+        out = asyncio.run(agent.bash('cat standard.txt'))
+      self.assertGreaterEqual(len(out), 55_000)
+      record = agent.view_of(out)
+      self.assertIsNotNone(record)
+      self.assertIn('cmd_', record['path'])
 
   def test_write_edit_atomic_binary_block_empty_and_cp1252(self):
     with tempfile.TemporaryDirectory() as workdir:
