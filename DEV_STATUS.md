@@ -1,5 +1,15 @@
 # Development status
 
+## 30 December: the rest of the task cards (branch `final-2026-12-29`)
+
+Errors and outages, context and MCP, verification and recheck, readers and scan, register rules and clause
+ids, and a protocol test. 55 of 55 suites pass. Nothing since `f18d0f3` has run on a real model.
+
+Not done: no resend of a refused write (T08) and an unknown leading verb can count as a read (T12), both
+against existing tests; more fake-application cases (T13); document outlines (T14); side-call ROW_RULES
+(T18); incremental scan index (T25); per-member zip index (T34); contact-test cache and delivery list from
+the version tree (T28, T29); one shared `moved_in`, a `WORK_DIR` setting and most test clean-up (T37-T40).
+
 ## 29 December: eleven fixes from the audit of b297e96 (branch final-2026-12-29)
 
 The fixes were made offline; **no task has been scored with them.** One `kit check --cancel-test` of this branch on
