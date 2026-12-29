@@ -119,6 +119,9 @@ class Budget:
         pass
     # a closing summary cannot show that the interrupted work was finished
     self.termination_reason = "work stopped before normal completion was confirmed (" + why[:160].rstrip(".") + ")"
+    full = getattr(self, "full_answer", "")
+    if full and self.session.final_message == full and self.tool_calls_run == getattr(self, "full_at", -1):
+      return full  # nothing has changed since the complete answer: a summary could only be a poorer one
     self.messages.append({
         "role": "user",
         "content": (
@@ -146,7 +149,7 @@ class Budget:
       first_text = drop_tool_markup(visible(reply.text))
       text = first_text
       left = self.session.time_left()
-      if (getattr(reply, "calls", None) or not first_text) and (left is None or left > 8.0):
+      if (getattr(reply, "calls", None) or not first_text) and (left is None or left > 60.0):
         reserve = (
             0 if left is None else max(0.0, left - max(5.0, taskbridge.time_share(left, 30)))
         )
@@ -168,4 +171,6 @@ class Budget:
       self.closing = False
     if not text:
       self.termination_reason = "the closing summary could not be completed before stopping"
+    if text and full and len(text) < len(full):  # a short summary adds to the complete answer, never replaces it
+      return self.session.final_message.rstrip() + "\n\n" + text
     return text or self.session.final_message

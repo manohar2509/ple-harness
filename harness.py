@@ -303,13 +303,16 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       wrote = bool(visible(reply.text))
       # a continuation that wrote nothing is an empty reply; the start of the answer waits for the rest
       text = visible(head + reply.text) if wrote else ""
-      if text and reply.finish == "length":
+      if text and reply.finish in ("length", "content_filter"):
         if continued < CONTINUE_ROUNDS:
           # cut off at the output limit: ask for the rest
           head += reply.text
           continued += 1
           empty = thought_out = 0
-          if continued == CONTINUE_ROUNDS:
+          if reply.finish == "content_filter":
+            prompt = ("Your reply was stopped by a content filter. Continue where it stopped, in your own words,"
+                      " without quoting source text.")
+          elif continued == CONTINUE_ROUNDS:
             prompt = (
                 f"Your reply was cut off at the {self.max_output}-token output limit. This is your last"
                 " continuation round: finish concisely now with the remaining key results and deliverables"
@@ -323,7 +326,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
           self.messages.append({"role": "user", "content": prompt})
           continue
         await self.session.log(
-            f"warning: reply still truncated at finish=length after {CONTINUE_ROUNDS} continuation rounds"
+            f"warning: reply still truncated at finish={reply.finish} after {CONTINUE_ROUNDS} continuation rounds"
             f" ({len(text)} chars)"
         )
         self.event("reply_truncated", continued=continued, chars=len(text), max_output=self.max_output)
@@ -350,6 +353,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
             self.session.final_message = narration_fallback
           return await self._exit(await self.finish("The model's tool calls keep failing."))
         await self.session.log(f"model returned malformed_function_call ({malformed} in a row)")
+        narration_fallback = max(narration_fallback, text, key=len)  # what it wrote may be the rest of the answer
         note = ("Your last tool call was malformed and did not execute. Retry with valid JSON arguments"
                 " (write large payloads in smaller chunks or via a short script).")
         if malformed >= 2:

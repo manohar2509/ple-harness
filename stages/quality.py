@@ -196,12 +196,16 @@ def stands_in(words: str, text: str) -> bool:
   return sum(run in held for run in runs) >= max(1, 0.8 * len(runs))
 
 
+FULL_ASKS = 3  # the complete answer is asked for again this often at most, once per change
+
+
 class Quality(Recheck):
   """The finish check, the closing answer and the way out of the loop."""
 
   full_answer = ""  # the latest complete answer
   full_at = 0  # tool_calls_run when it came
-  full_asked = False  # the complete answer has been asked for again
+  full_asks, full_asked_at = 0, -1  # how often the complete answer has been asked for again, and after which tool turn
+  addenda_to, addenda = "", ()  # the full answer that the short replies since have added to, and those replies
   takebacks = 0  # finish checks that found the register short of what it held before
   faults_told: dict[str, int] = {}  # how often running a fault in the files has gone back
 
@@ -749,8 +753,9 @@ class Quality(Recheck):
         note, self.put_back = self.put_back + "\n\n" + note, ""
       if note and self.looks_left:  # on lines that the worker has added to its checker since the last look
         note, self.looks_left = note + "\n\nWorth a look in your limits checker as well:\n- " + "\n- ".join(self.looks_left), ()
-    if not note and text and not self.full_asked and self.answer_outdated():
-      self.full_asked = True
+    if (not note and text and self.full_asks < FULL_ASKS and self.tool_calls_run > self.full_asked_at
+        and self.answer_outdated()):
+      self.full_asks, self.full_asked_at = self.full_asks + 1, self.tool_calls_run
       await self.session.log("finish check: the last reply only adds to an older answer; the complete answer is asked for")
       return FULL_ANSWER_NOTE
     if not note:
@@ -845,8 +850,13 @@ class Quality(Recheck):
     """
     full = self.full_answer
     if full and len(text) < 600 and len(text) * 3 < len(full):
-      self.session.final_message = full.rstrip() + "\n\n" + text
+      if self.addenda_to != full:
+        self.addenda_to, self.addenda = full, []
+      if text not in self.addenda:
+        self.addenda.append(text)
+      self.session.final_message = "\n\n".join([full.rstrip()] + self.addenda)
     else:
+      self.addenda_to, self.addenda = "", []
       self.full_answer = self.session.final_message = text
       self.full_at = self.tool_calls_run
 

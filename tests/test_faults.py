@@ -439,7 +439,7 @@ class Answers(unittest.TestCase):
                  "I will now expect the survey on site. " + "The memo and its three tables are complete. " * 60):
       self.assertFalse(announces_work(text), text[-60:])
 
-  def test_the_complete_answer_is_asked_for_once_when_an_addition_came_later(self):
+  def test_the_complete_answer_is_asked_for_once_per_change_when_an_addition_came_later(self):
     agent = Agent(Session())
 
     async def nothing(*_, **__):
@@ -462,7 +462,8 @@ class Answers(unittest.TestCase):
     self.assertEqual(new, agent.session.final_message)
     agent.tool_calls_run = 8
     agent.record_answer("Tidied a name.")
-    self.assertEqual("", asyncio.run(agent.finish_note("Tidied a name.")))  # asked once only
+    self.assertEqual(config.FULL_ANSWER_NOTE, asyncio.run(agent.finish_note("Tidied a name.")))  # once per change
+    self.assertEqual("", asyncio.run(agent.finish_note("Tidied a name.")))  # not twice for the same one
 
 
   def test_a_review_needs_time_not_a_share_of_a_long_budget(self):
