@@ -1,0 +1,30 @@
++ The lower the total cable length, the better the score.
++ Designs are ranked by their life-cycle cost.
++ Optimise for minimum steel weight.
++ Among passing designs, the cheapest wins.
++ Credit is proportional to C_min / C_yours.
++ The score is min(1, L_ref / L_yours).
++ Route the duct as short as practical.
++ Minimize total installed cost across all feasible designs.
++ A shorter route scores higher.
++ Lighter frames earn more credit.
++ Maximise the annual energy savings.
++ Submissions are judged on total pipe length.
++ Deliver the design at the lowest cost.
++ The design with the least concrete volume is preferred.
++ The objective score is the installed price.
++ Entries are scored by tonnage.
++ Pick the layout with the smallest footprint.
++ Full marks go to the shortest cable routes.
++ Score is the ratio of reference weight to your weight.
++ Find the lightest section; a lighter one scores better.
+- Select the smallest cable size that satisfies ampacity, voltage drop and short-circuit withstand.
+- The highest pipe velocity shall not exceed 2.4 m/s.
+- The smallest bend radius must be 12 diameters.
+- Use at least the least cable size in the schedule.
+- State the total cost in the memo.
+- The pipe length is 40 m.
+- Report the weight of each member.
+- The shortest distance to an exit shall not exceed 60 m.
+- Voltage drop governs the lowest permitted size of cable.
+- List every price with its source.

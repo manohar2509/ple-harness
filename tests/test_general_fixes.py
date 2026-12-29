@@ -503,7 +503,10 @@ class Batch1And2DeferredFixes(unittest.TestCase):
 
   def test_readers_zip_bomb_cap_tar_text_and_ifc_cap(self):
     import io, tarfile, zipfile
-    self.assertIn("def ifc_text(raw, cap=1_500_000):", readers.READERS)
+    space = {}
+    exec(readers.source(), space)
+    walls = "".join(f"#{n}=IFCWALL('g{n}',$,'Wall {n}',$,$,$,$,$,$);\n" for n in range(1, 60000))
+    self.assertLess(len(space["ifc_text"](walls)), 1_600_000)
     self.assertFalse(hasattr(core_util, "reasoning_tokens"))
     with tempfile.TemporaryDirectory() as td:
       zpath = os.path.join(td, "bomb.zip")

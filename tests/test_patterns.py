@@ -68,7 +68,7 @@ def patterns(source):
 def all_patterns():
   """{pattern: where it stands}, from the modules, from the scripts they send, and from the patterns they hold ready."""
   found = {}
-  for path in [*sorted(ROOT.glob("*.py")), *sorted((ROOT / "stages").glob("*.py"))]:
+  for path in [*sorted(ROOT.glob("*.py")), *sorted((ROOT / "stages").glob("*.py")), *sorted((ROOT / "core").glob("*.py"))]:
     found.update((text, path.name) for text in patterns(path.read_text(encoding="utf-8")))
     if path.stem in ("serve", "diagnostic_serve"):
       continue
