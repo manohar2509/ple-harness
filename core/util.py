@@ -21,6 +21,7 @@ import io
 import json
 import posixpath
 import re
+import threading
 import types
 from typing import Any
 from config import CACHE_MARK, IMAGE_MAX_SIDE, Image, NAMED_OUTPUT, OPTIONAL_NEAR, TOOL_RESULT_CHARS
@@ -129,6 +130,9 @@ def parse_region(region: Any) -> list[float]:
   return box
 
 
+_DECODING = threading.Lock()  # one picture is decoded at a time: an A0 scan takes most of a gigabyte while it is
+
+
 def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
   """Crops and shrinks an image into a data URL.
 
@@ -140,44 +144,50 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
   Returns:
     The data URL, and a note of the original and shown pixel sizes.
   """
-  image = Image.open(io.BytesIO(data))
-  frames = getattr(image, "n_frames", 1)
-  if not 1 <= page <= frames:
-    raise ValueError(f"the image has {frames} page(s)")
-  image.seek(page - 1)
-  if ImageOps is not None:
-    try:
-      image = ImageOps.exif_transpose(image)
-    except Exception:  # pylint: disable=broad-exception-caught
-      pass
-  width, height = image.size
-  if box != [0.0, 0.0, 1.0, 1.0]:
-    image = image.crop((
-        int(box[0] * width),
-        int(box[1] * height),
-        max(int(box[2] * width), int(box[0] * width) + 1),
-        max(int(box[3] * height), int(box[1] * height) + 1),
-    ))
-  if image.mode in ("I;16", "I;16L", "I;16B", "I;16S", "I", "F"):
-    extrema = image.getextrema()
-    if isinstance(extrema, tuple) and len(extrema) == 2:
-      lo, hi = float(extrema[0]), float(extrema[1])
-      if hi <= lo:
-        image = Image.new("L", image.size, 0)
-      elif lo >= 0.0 and hi <= 255.0:
-        image = image.convert("L")
+  with _DECODING:
+    image = Image.open(io.BytesIO(data))
+    frames = getattr(image, "n_frames", 1)
+    if not 1 <= page <= frames:
+      raise ValueError(f"the image has {frames} page(s)")
+    image.seek(page - 1)
+    if ImageOps is not None:
+      try:
+        image = ImageOps.exif_transpose(image)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+    width, height = image.size
+    if box != [0.0, 0.0, 1.0, 1.0]:
+      image = image.crop((
+          int(box[0] * width),
+          int(box[1] * height),
+          max(int(box[2] * width), int(box[0] * width) + 1),
+          max(int(box[3] * height), int(box[1] * height) + 1),
+      ))
+    if image.mode in ("I;16", "I;16L", "I;16B", "I;16S", "I", "F"):
+      extrema = image.getextrema()
+      if isinstance(extrema, tuple) and len(extrema) == 2:
+        lo, hi = float(extrema[0]), float(extrema[1])
+        if hi <= lo:
+          image = Image.new("L", image.size, 0)
+        elif lo >= 0.0 and hi <= 255.0:
+          image = image.convert("L")
+        else:
+          scale = 255.0 / (hi - lo)
+          image = image.convert("F").point(lambda p: max(0.0, min(255.0, (p - lo) * scale))).convert("L")
       else:
-        scale = 255.0 / (hi - lo)
-        image = image.convert("F").point(lambda p: max(0.0, min(255.0, (p - lo) * scale))).convert("L")
-    else:
-      image = image.convert("L")
-  elif image.mode in ("RGBA", "LA", "PA", "P"):  # transparent areas show white
-    image = image.convert("RGBA")
-    white = Image.new("RGBA", image.size, "white")
-    white.alpha_composite(image)
-    image = white
-  image = image.convert("RGB")
-  image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS)
+        image = image.convert("L")
+    elif image.mode == "P":
+      image = image.convert("RGBA" if "transparency" in image.info else "RGB")
+    elif image.mode not in ("RGB", "RGBA", "L", "LA"):
+      image = image.convert("RGBA" if image.mode == "PA" else "RGB")
+    # shrunk first: everything after this costs what the shown size costs, not what the scan's does
+    image.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), Image.LANCZOS, reducing_gap=2.0)
+    if image.mode in ("RGBA", "LA"):  # transparent areas show white
+      image = image.convert("RGBA")
+      white = Image.new("RGBA", image.size, "white")
+      white.alpha_composite(image)
+      image = white
+    image = image.convert("RGB")
   out, kind = io.BytesIO(), "png"
   if image.width * image.height <= 1_500_000:
     image.save(out, "PNG", optimize=True)
