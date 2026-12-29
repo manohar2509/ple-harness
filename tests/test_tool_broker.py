@@ -429,7 +429,8 @@ class ToolBrokerTests(unittest.TestCase):
     text = note(apps)
     self.assertEqual([a for a in apps if f'{a}_*' not in text], [])
     self.assertNotIn('not named here', text)
-    self.assertIn('and 6 smaller groups not named here', note({f'app{chr(97 + i)}': 6 for i in range(26)} | {f'z{chr(97 + i)}': 1 for i in range(4)}))
+    self.assertNotIn('not named here', note(  # as many groups as the overview's characters hold
+        {f'app{chr(97 + i)}': 6 for i in range(26)} | {f'z{chr(97 + i)}': 1 for i in range(4)}))
 
   def test_a_file_is_sent_by_its_path(self):
     class FileSession(MemorySession):

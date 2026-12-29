@@ -260,6 +260,7 @@ class Context:
     """
     record = self.view_of(text)
     preview = text
+    lead = getattr(self, "receipts", {}).get(text, "")
     if record and text.startswith("[context evidence;"):
       preview = text.split("\n", 1)[1].rsplit("\n[... cut to save context.", 1)[0]
       if len(preview) <= head + 80:
@@ -273,7 +274,7 @@ class Context:
         + ("upstream output incomplete; " if record["incomplete"] else "")
         + f"sha256={record['sha256']}; the whole result is in {record['path']}: "
         + "read it with grep or sed -n]\n"
-        + clip(preview, head)
+        + clip(preview if preview.startswith(lead) else lead + preview, head)
         + "\n[... cut to save context. Do not run the tool again to get it back: "
         + "a call that changed something would change it twice.]",
         record,
@@ -380,6 +381,7 @@ class Context:
       if sum(held[-floor:]) + new > room if floor else True:
         floor = keep
       self.drop_old_images(max(keep, floor if size <= room else 0))
+    dropped = []
     if new > room:
       # Cap incoming batch so a single first batch cannot exceed REQUEST_BYTES.
       kept_new, used_new = [], 0
@@ -388,8 +390,11 @@ class Context:
           break
         kept_new.append((label, url))
         used_new += len(url)
+      dropped = [label for label, _ in self.pending_images[len(kept_new):]]
       self.pending_images = kept_new
     content = [{"type": "text", "text": "Images from view_image:"}]
+    if dropped:
+      content.append({"type": "text", "text": f"Not shown, for room: {'; '.join(dropped)}. View them again, one at a time."})
     for label, url in self.pending_images:
       content.append({"type": "text", "text": label})
       content.append({"type": "image_url", "image_url": {"url": url}})
@@ -704,6 +709,10 @@ class Context:
       except Exception:  # pylint: disable=broad-exception-caught
         removed = False
       if removed:
+        try:
+          await self.session.write_file(self._context_paths()[0], json.dumps(list(getattr(self, "_history_archives", []))))
+        except taskbridge.TaskError:
+          pass
         getattr(self, "_evidence_archives", {}).pop(key, None)
         cur_bytes = getattr(self.session, "_context_archive_bytes", prev_archive_bytes)
         self.session._context_archive_bytes = max(0, cur_bytes - int(history.get("bytes") or 0))

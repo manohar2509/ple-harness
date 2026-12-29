@@ -120,7 +120,7 @@ class TokenBudget(unittest.TestCase):
     self.assertEqual([WINDOW // 4] * 2, marks[4:], "never below a quarter of the window")
 
   def test_the_model_hears_how_many_calls_are_left(self):
-    self.assertIn("about 20 more calls", self.worker(250_000, 90_000_000).tokens_word())
+    self.assertIn("about 26 more calls", self.worker(250_000, 90_000_000).tokens_word())
 
   def test_the_last_calls_are_kept_for_the_closing_summary(self):
     a = self.worker(250_000, 94_200_000)

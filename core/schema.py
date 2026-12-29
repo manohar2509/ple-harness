@@ -143,6 +143,8 @@ def json_objects(declared: Any, value: Any) -> Any:
   """`value` with the objects a declaration asked for as text parsed again."""
   if not isinstance(declared, dict):
     return value
+  if isinstance(value, float) and value.is_integer() and declared.get("type") == "integer":
+    return int(value)
   if isinstance(value, str) and str(declared.get("description", "")).startswith(JSON_OBJECT):
     try:
       parsed = json.loads(value, strict=False)

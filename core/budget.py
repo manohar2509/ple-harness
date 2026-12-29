@@ -20,7 +20,7 @@ from typing import Any
 
 import openai
 import taskbridge
-from config import LIMITS_RUN_SEC, SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
+from config import COMPACT_LOW_SHARE, LIMITS_RUN_SEC, SIDE_EFFORT, TOKEN_BUDGET, TOKEN_REWORK_CALLS, TOKEN_WARN_CALLS
 from core.gateway import CutOff, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut
 from core.telemetry import ACTOR
 from core.util import drop_tool_markup, usage_counts, visible
@@ -78,7 +78,8 @@ class Budget:
     left = self.tokens_left()
     if left is None or left > TOKEN_WARN_CALLS * (self.context_window or 1_048_576):
       return ""
-    calls = max(0, left) // max(1, self.next_tokens())
+    # a history over the compaction point is cut back before the next call, so later calls send less than this one
+    calls = max(0, left) // max(1, min(self.next_tokens(), int(self.compact_at() * COMPACT_LOW_SHARE)))
     if calls >= TOKEN_WARN_CALLS:
       return ""
     return f" [this task's token limit has room for about {calls} more calls: bring the deliverables to their final state first]"

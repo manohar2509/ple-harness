@@ -217,9 +217,25 @@ class Actions:
     else:
       status = "ok"
     await self.note_action(key, name, args, status, result, server=server)
+    if not hasattr(self, "receipts"):
+      self.receipts = {}
+    self.receipts[str(result)] = f"[action {name} {status}: {clip(str(result), 200)}]\n"
     if hasattr(result, "raw"):
       result.action_key = key
     return result
+
+  def unread_changes(self) -> str:
+    """A note on the changes nobody has looked at since: unknown ones, and those no later read on that server followed."""
+    seen = getattr(self, "_mcp_observations", {})
+    doubtful = [e for e in self.actions.values() if e["status"] == "unknown"
+                or e["status"] == "ok" and seen.get(e.get("server"), 0) <= e.get("observation_serial", 0)]
+    readable = any(is_read_only(t) for _, t in self.mcp.values())
+    if not doubtful or not readable or getattr(self, "read_back_asked", False):
+      return ""
+    self.read_back_asked = True
+    listed = "\n".join(f"- {e['tool']} {clip(e['args'], 200)} ({e['status']})" for e in doubtful[:12])
+    return ("Before you finish, read each of these changes back with a read-only tool and say in your answer what it"
+            " shows:\n" + listed)
 
   async def note_action(self, key: str, name: str, args: dict[str, Any], status: str, result: str, *, server: Any = None) -> None:
     """Records a call in memory and in the log file in the task container."""
@@ -238,9 +254,10 @@ class Actions:
         "warned": False,
         "observation_serial": getattr(self, "_mcp_observations", {}).get(sid, 0),
         "app_observation_serial": app_serial,
+        "server": sid,
     }
     self.actions[key] = entry
-    line = json.dumps({**{k: v for k, v in entry.items() if k != "warned"},
+    line = json.dumps({**{k: v for k, v in entry.items() if k not in ("warned", "server")},
                        "args": clip(args_summary, 300)})
     try:
       await self.session.write_file(ACTION_LOG_PATH, line + "\n", append=True)

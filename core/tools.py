@@ -32,6 +32,7 @@ import taskbridge
 from typing import Any
 import uuid
 import zipfile
+from classify import READ_WORDS, WRITE_WORDS
 from config import CATALOG_MAX_GROUPS, CATALOG_MAX_NAMES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, FILE_ARGUMENT, FILE_ARGUMENT_BYTES, IMAGE_MAX_SIDE, INCOMPLETE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_CATALOG_CHARS, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_CHARS, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
@@ -84,11 +85,13 @@ def _decode_text(data: bytes) -> tuple[str, str]:
 
 
 def _app_group(original: str) -> str:
-  """Extracts the leading app prefix from snake_case, kebab-case, or camelCase tool names."""
-  if "_" in original or "-" in original:
-    return re.split(r"[_-]", original, maxsplit=1)[0] or original
-  parts = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", original)
-  return parts[0] if len(parts) > 1 else original
+  """The application or thing a tool is about: its first word that is not a verb (get_invoice -> invoice)."""
+  parts = [p for p in re.split(r"[_-]", original) if p]
+  if len(parts) < 2:
+    parts = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", original)
+  if len(parts) < 2:
+    return original
+  return next((p for p in parts if p.lower() not in READ_WORDS | WRITE_WORDS), parts[0])
 
 
 def _has_view_tool(tools: list[dict[str, Any]]) -> bool:
@@ -98,6 +101,8 @@ def _has_view_tool(tools: list[dict[str, Any]]) -> bool:
 def _is_base64_spec(name: str, part: Any) -> bool:
   if not isinstance(part, dict):
     return False
+  if str(part.get("contentEncoding", "")).lower() == "base64" or str(part.get("format", "")).lower() in ("byte", "base64"):
+    return True
   if re.search(r"base_?64|b64", name, re.I):
     return True
   desc = str(part.get("description", ""))
@@ -292,6 +297,7 @@ MCP_TOOLS = [
         tool={"type": "string", "description": "The tool's name as listed."},
         arguments={"type": "string",
                    "description": 'The tool\'s arguments as one JSON object, for example {"id": 7}.'},
+        timeout_sec={"type": "integer", "description": "For a slow tool: up to 600 (default 300)."},
         retry_after_observation={
             "type": "boolean",
             "description": "Explicitly retry an identical mutation with an unknown outcome, only after a read-only MCP call established it did not happen.",
@@ -461,13 +467,28 @@ class MCPServer(taskbridge.MCPClient):
 
   async def start(self) -> None:
     """Initializes the MCP session and fetches the server's tool list."""
-    await self.initialize()
+    hello = await self.initialize()
     self.tools = await self.list_tools()
+    if isinstance((hello or {}).get("capabilities"), dict) and "resources" in hello["capabilities"]:
+      self.tools.append({"name": "read_resource", "description": "Read one of this server's resources by its uri.",
+                         "annotations": {"readOnlyHint": True}, "harness_resource": True,
+                         "inputSchema": {"type": "object", "properties": {"uri": {"type": "string"}}, "required": ["uri"]}})
 
   @staticmethod
   def whole(text: str, what: str) -> str:
     """Returns accepted text whole, so the output guard can save exact evidence."""
     return text
+
+  async def keep_blob(self, held: dict[str, Any]) -> str:
+    """Writes a returned file to disk and names it: its base64 text is of no use in the conversation."""
+    uri = str(held.get("uri", ""))
+    name = re.sub(r"[^\w.-]", "_", uri.rstrip("/").rsplit("/", 1)[-1])[-80:] or "resource"
+    path = f"{OUTPUT_DIR}/{uuid.uuid4().hex[:8]}_{name}"
+    data = re.sub(r"[^A-Za-z0-9+/=]", "", held["blob"])
+    ran = await self.session.exec(f"mkdir -p {OUTPUT_DIR} && base64 -d > {shlex.quote(path)} <<'PLE_B64'\n{data}\nPLE_B64", 60)
+    if ran.get("exit_code"):
+      return f"[a file from {uri} ({held.get('mimeType', '')}) that could not be saved]"
+    return f"[a file from {uri} ({held.get('mimeType', '')}, {len(data) * 3 // 4} bytes) saved to {path}]"
 
   async def call(self, name: str, arguments: dict[str, Any]) -> str:
     """Calls tool `name` on the MCP server and formats the result as text.
@@ -487,7 +508,11 @@ class MCPServer(taskbridge.MCPClient):
     reads = is_read_only(tool, arguments) or (isinstance(hints, dict) and hints.get("idempotentHint") is True)
     for attempt in range(2 if reads else 1):
       try:
-        result = await self.call_tool(name, arguments)
+        if tool.get("harness_resource"):
+          read = await self.rpc("resources/read", {"uri": arguments.get("uri", "")})
+          result = {"content": [{"type": "resource", "resource": r} for r in read.get("contents") or []]}
+        else:
+          result = await self.call_tool(name, arguments)
       except (taskbridge.TaskError, OSError, RuntimeError) as exc:
         if reads and attempt == 0 and _TRANSIENT_MCP.search(str(exc)):
           left = self.session.time_left()
@@ -515,7 +540,13 @@ class MCPServer(taskbridge.MCPClient):
       if kind == "text":
         parts.append(str(item.get("text", "")))
       elif kind == "resource":
-        parts.append(self.whole(_bounded_dumps(item.get("resource")), "resource"))
+        held = item.get("resource") if isinstance(item.get("resource"), dict) else {}
+        if isinstance(held.get("text"), str) and tool.get("harness_resource"):
+          parts.append(held["text"])
+        elif isinstance(held.get("blob"), str):
+          parts.append(await self.keep_blob(held))
+        else:
+          parts.append(self.whole(_bounded_dumps(item.get("resource")), "resource"))
       elif kind == "resource_link":  # its uri, name and mimeType
         parts.append(self.whole(_bounded_dumps(item), "resource link"))
       elif kind == "image" and isinstance(item.get("data"), str):
@@ -670,15 +701,20 @@ class Tools:
       retry_after_observation = False
       if name in ("mcp_call", "mcp_find"):
         await self.reconnect_mcp()
+      asked_sec = 0
       if name == "mcp_call":
         retry_after_observation = args.get("retry_after_observation") is True
+        asked_sec = taskbridge.positive_int(args.get("timeout_sec"), 0, 600) if args.get("timeout_sec") else 0
         name, args = str(args.get("tool", "")), args.get("arguments", {})
         if isinstance(args, str):
           args = parse_arguments({"arguments": args})
           if isinstance(args, str):
             return args
         if name not in self.mcp:
-          return f"error: no tool named {name!r}; use mcp_find"
+          same = [n for n, (_, t) in self.mcp.items() if t.get("name") == name]
+          if len(same) != 1:
+            return f"error: no tool named {name!r}; use mcp_find"
+          name = same[0]
       if name in self.mcp:
         server, t = self.mcp[name]
         args = json_objects(model_schema(t.get("inputSchema")), args)
@@ -705,7 +741,8 @@ class Tools:
         # a call may not run into the time kept for the final summary; use ContextVar so
         # concurrent parallel calls on the same server never stomp on each other's timeout.
         left = self.session.time_left()
-        call_timeout = 300 if left is None else max(5, min(300, int(left - self.finish_margin)))
+        most = asked_sec or 300
+        call_timeout = most if left is None else max(5, min(most, int(left - self.finish_margin)))
         token = _CALL_TIMEOUT.set(call_timeout)
         try:
           result = await self.run_mcp(name, t, server, args, retry_after_observation=retry_after_observation)
@@ -905,7 +942,10 @@ class Tools:
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     left = self.session.time_left()
     if left is not None:
-      cap = min(cap, max(1, int(left - self.finish_margin)))
+      room = int(left - self.finish_margin)
+      if 0 <= room < 30:
+        return f"error: not started: {room} s are left before the stop. Answer now."
+      cap = min(cap, max(1, room))
     if self.root() != self.session.workdir:
       # the evaluator starts every command in its own folder; the task's
       # relative paths (output/...) belong to the task folder. Never continue
@@ -1769,12 +1809,14 @@ class Tools:
         for name in names:
           original = self.mcp[name][1]["name"]
           groups.setdefault(_app_group(original), []).append(name)
+        # as many groups as this server's share of the overview holds, at about 80 characters each
+        named = max(CATALOG_MAX_GROUPS, MCP_CATALOG_CHARS * 7 // 10 // max(1, len(servers)) // 80)
         shown = "; ".join(
             f"{g[:64]}_* ({len(v)}: {', '.join(x[len(norm_prefix):] if x.startswith(norm_prefix) else self.mcp[x][1]['name'] for x in v[:3])}"
             + (", ..." if len(v) > 3 else "") + ")"
-            for g, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:CATALOG_MAX_GROUPS]
+            for g, v in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:named]
         )
-        more = len(groups) - CATALOG_MAX_GROUPS
+        more = len(groups) - named
         lines.append(f"{server}: {len(names)} tools in {len(groups)} groups: {shown}"
                      + (f"; and {more} smaller groups not named here" if more > 0 else ""))
     else:
@@ -1897,7 +1939,12 @@ class Tools:
 
     ranked = self.rank_mcp(query)
     if not ranked:
-      return f"no tool matches {query!r}; ask with * to enumerate the registered tools" + warning
+      counts: dict[str, int] = {}
+      for _, t in self.mcp.values():
+        counts[_app_group(str(t.get("name", "")))] = counts.get(_app_group(str(t.get("name", ""))), 0) + 1
+      about = ", ".join(f"{g} ({n})" for g, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:60])
+      return (f"no tool matches {query!r}; ask with * to enumerate the registered tools. They are about: {about}"
+              [:budget - len(warning)]) + warning
     # An exact alias is an authoritative lookup, independent of lexical ranking.
     exact_alias = next((item for item in ranked if item[0][0].casefold() == query.casefold()), None)
     if exact_alias:

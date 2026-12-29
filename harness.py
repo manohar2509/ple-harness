@@ -524,9 +524,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     left = self.session.time_left()
     meta_parts = [f"call {self.tool_calls_run}"]
-    if TOKEN_BUDGET and getattr(self, "tokens_used", 0):
+    if TOKEN_BUDGET and getattr(self, "tokens_used", 0) and self.tokens_word():
       meta_parts.append(f"{self.tokens_used / 1e6:.1f}/{TOKEN_BUDGET / 1e6:.0f}M tok")
     meta = f" [{' | '.join(meta_parts)}]"
+    if left is not None and left < self.finish_margin + 600 and not getattr(self, "late_said", False):
+      self.late_said = True
+      meta += " [under ten minutes of work left: bring every deliverable and any zip to its final state now]"
     if left is not None:
       self.add_to_last(f"\n[{int(left // 60)} minutes left]{meta}" + self.tokens_word() + await self.soft("draft_reminder", self.draft_reminder()))
     else:

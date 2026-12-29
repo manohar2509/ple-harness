@@ -766,7 +766,8 @@ class Quality(Recheck):
       return START_NOTE
     # a file fault that stays (the task may allow it, or the check may be wrong) holds up none of the others
     note = (await self.soft("file_note", self.file_note(text))
-            or await self.soft("limits_note", self.limits_note()))
+            or await self.soft("limits_note", self.limits_note())
+            or getattr(self, "unread_changes", str)())
     if not note:
       await self.soft("settle_version", self.settle_version(), None)  # the better of this version and the saved one goes on
       said = getattr(self.session, "final_message", "") or text
