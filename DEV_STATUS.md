@@ -2,7 +2,9 @@
 
 ## 29 December: eleven fixes from the audit of b297e96 (branch final-2026-12-29)
 
-Offline only: **nothing below has been measured on a model.** 44/44 suites pass on Python 3.12; `import serve` works.
+The fixes were made offline; **no task has been scored with them.** One `kit check --cancel-test` of this branch on
+gemini-4-hydrogen (29 December, about $0.07 at list price) passed model, listen, smoke, MCP and cancel, with no request refused.
+It shows that Gemini takes the tool list for a one-tool application with no parameters, not for richer application schemas. 44/44 suites pass on Python 3.12; `import serve` works.
 Each fix has a test that failed before it.
 
 - A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).
