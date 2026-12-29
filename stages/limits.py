@@ -759,6 +759,16 @@ finish("ran")
 '''
 
 
+def within_tolerance(pairs: list[dict], brief: str) -> tuple[list[dict], list[dict], float]:
+  """(pairs that still count, pairs within the task's own clash tolerance, that tolerance in mm or 0)."""
+  said = CLASH_TOLERANCE.search(brief or "")
+  if not said or STRICT_CONTACT.search(brief):
+    return pairs, [], 0.0
+  most = float(said[1])
+  small = [p for p in pairs if p.get("depth") is not None and p["depth"] <= most]
+  return [p for p in pairs if p not in small], small, most
+
+
 def scored_quantity(instruction: str, most: int = 3) -> list[str]:
   """The sentences with which a task says that it scores a quantity on top of its limits, such as a cost or a length."""
   found = []
@@ -775,6 +785,9 @@ def scored_quantity(instruction: str, most: int = 3) -> list[str]:
   return found[:most]
 
 
+# the overlap the task itself lets pass: "overlapping by more than 5 mm", "a clash tolerance of 2 mm"
+CLASH_TOLERANCE = re.compile(r"(?:(?:overlap|penetrat|interfer|clash)\w*[^.;\n]{0,60}?(?:more than|exceed\w*|greater than|over|above)"
+                             r"|(?:clash|overlap|interference)[- ]tolerance(?: of| is|:)?)\s*(\d+(?:\.\d+)?)\s*mm\b", re.I)
 STRICT_CONTACT = re.compile(r"\bany contact\b|\btouching counts\b|\b(?:must|may|shall) not touch\b", re.I)
 
 
@@ -801,7 +814,7 @@ class Limits:
 
   def scored_words(self, most: int = 3) -> list[str]:
     """The task's own sentences that score a quantity on top of its limits."""
-    return scored_quantity(task_brief(self), most) or self.scored
+    return self.scored or scored_quantity(task_brief(self), most)
 
   async def place_contact_test(self) -> bool:
     """Puts the contact test in the container when the task wants a 3D model free of clashes; whether it did."""
@@ -836,6 +849,7 @@ class Limits:
       hard = [p for p in m["pairs"] if p["kind"] in ("routed", "other") or strict and p["kind"] == "joint"]
       joints = [] if strict else [p for p in m["pairs"] if p["kind"] == "joint"]
       crossing = [p for p in m["pairs"] if p["kind"] == "crossing"]
+      hard, within, tolerance = within_tolerance(hard, task_brief(self))
       total += len(hard)
       shown = lambda pairs: "; ".join(
           f"{p['a']} x {p['b']}" + (f" (extents overlap {p['overlap']})" if p["overlap"] else "") for p in pairs[:8])
@@ -846,9 +860,13 @@ class Limits:
         must.append(f"BROKEN: {m['file']} does not build its model: {m['error'][:400]}")
       if hard:
         must.append(f"BROKEN: solids that touch or overlap in {m['file']}: {len(hard)} pair(s), by a clash test that counts"
-                    f" any contact, such as {shown(hard)}. A stated tolerance does not excuse them, as a clash test on"
-                    " meshes may have none: leave a real gap of 1 to 3 mm wherever two solids meet, unless the"
+                    f" any contact, such as {shown(hard)}. "
+                    + ("" if tolerance else "A stated tolerance does not excuse them, as a clash test on meshes may have none: ")
+                    + "Leave a real gap of 1 to 3 mm wherever two solids meet, unless the"
                     " task says that they must touch" + again)
+      if within:
+        look.append(f"{len(within)} pair(s) in {m['file']} touch or overlap by no more than the {tolerance:g} mm that the task"
+                    f" lets pass, such as {shown(within)}" + again)
       if joints:
         look.append(f"{len(joints)} connected or bearing pair(s) in {m['file']} touch, such as {shown(joints)}: right where"
                     " they are meant to join" + again)
@@ -939,7 +957,7 @@ class Limits:
     if report.get("allowed"):
       look.append("These meet their limit only by an exception. Whoever judges the work may not grant it, or not accept the"
                   " calculation or condition that it rests on, and then the whole design fails the limit. Avoid each one that can"
-                  " be avoided for up to about a third of what its item costs, weighs or measures, and then at every place of"
+                  " be avoided for up to about 10 % of what its item costs, weighs or measures, and then at every place of"
                   " the item: one that is left fails it all the same. Where one stays, show in the delivery that each of its"
                   " conditions is met:\n  - " + "\n  - ".join(report["allowed"][:10]))
     if report.get("on_bound"):

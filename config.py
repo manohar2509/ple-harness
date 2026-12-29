@@ -504,6 +504,7 @@ OBJECTIVE_LINE = '{{"objective": "what the task counts", "value": 1234.5, "unit"
 
 # ---------------------------------------------------------------- the prompt
 
+ROOM_PCT = 3
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act \
 inside it: bash (each command starts in {workdir}{folder_note}), read_file, write_file, edit_file{image_tool}, todo, \
 mcp_find and mcp_call (when task tools are listed).{mcp}
@@ -561,7 +562,7 @@ the source's exact words that allow it). The rules in the task's own text count 
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
 where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
 that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; give estimates and \
-measurements 3 % room. Check every stage/state and all \
+measurements """ + str(ROOM_PCT) + """ % room, and of catalogue sizes take the smallest that passes the stricter reading. Check every stage/state and all \
 governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
@@ -740,9 +741,7 @@ replaces the earlier one."""
 # takes only the choices from the delivered files and works the deciding results out again from
 # the documents (stages/recheck.py). It runs on the design that the search for a better one has
 # ended with, which stands closest to its limits. RECHECK=0 turns it off.
-# What holds only in the easier of two readings is worth avoiding for up to a third more of the scored
-# quantity: a broken limit forfeits the design, so x more pays from a chance of x / (1 + x) that whoever
-# judges the work reads it the strict way. In the saved deliveries that was three times in ten.
+# The one room an estimated or measured value is given: the worker and both checkers are told the same figure.
 RECHECK = os.environ.get("RECHECK", "1") != "0"
 RECHECK_TURNS = 40  # calls after which it must report
 RECHECK_SHARE = 0.25  # of the time left that it may use
@@ -780,7 +779,7 @@ when the first two are done.
 That another design would be cheaper, lighter or shorter is no fault: leave it out.
 Your last message has at most {limit} lines, the most serious first, each in one of these forms, and nothing else:
 WRONG: the item, the delivered value or choice, yours, the limit. WHY: the clause, in its own words.
-TIGHT: a limit that the delivery meets only in the easier of two readings, only by an exception or, for an estimated or measured value, by less than 3 %: \
+TIGHT: a limit that the delivery meets only in the easier of two readings, only by an exception or, for an estimated or measured value, by less than """ + str(ROOM_PCT) + """ %: \
 the item, both values, the limit. WHY: the clause.
 AGREES: what you worked out again and found right (one line in all)."""
 RECHECK_CLAUSES = " {path} lists the numbered clauses that set a requirement, below the path of their document: start there."
@@ -888,7 +887,7 @@ limit\titem\tfrom\tvalue\tbound\tstated\tverdict\twhy
 m; for a rule without a figure, the rule in a few words. stated: the value that the delivery itself gives for it, or -.
 - verdict: MEETS (one line, with the item that comes closest, and in why how many you measured); BREAKS (a line for each \
 item that breaks it, up to 8, then one line with the number of the others); TIGHT (it holds only in the easier reading, \
-only by an exception, or, for a measured or calculated value, with less than 3 % to spare; a count or a standard size that \
+only by an exception, or, for a measured or calculated value, with less than """ + str(ROOM_PCT) + """ % to spare; a count or a standard size that \
 equals its bound MEETS it); DIFFERS (it holds, but for this very quantity the delivery reports a value more than 2 % off \
 what the method of the documents gives); NONE (the delivery has nothing that the bound applies to; why says what you looked for); OPEN (you could not \
 settle it; why says what is missing).

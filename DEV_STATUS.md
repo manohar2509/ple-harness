@@ -18,6 +18,11 @@ logic ran on stand-in objects only (no IFC library here); T18 has no ROW_RULES l
 29 December, after these commits: a second `kit check --cancel-test` on Gemini 4 Hydrogen (approved by the user, guard at
 $0.95, about $0.07) passed model, listen, smoke, MCP and cancel; the guard refused no call. It shows the harness starts and
 answers, not that any card changes a score.
+
+29 December, after an audit of all 40 cards: seven gaps closed offline (T01 crash before the first reply, T14 a standard title
+over a project name, T15 the task's own clash tolerance, T16 the model's scored sentence preferred, T17 one margin figure,
+T18 the scan reads task.md, T27.7 no model call in a mechanical cleanup). Not run on any model, so the last kit check does
+not cover them. The audit: 10 cards done, 14 partly, 16 not started.
 Each fix has a test that failed before it.
 
 - A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).

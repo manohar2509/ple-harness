@@ -240,6 +240,9 @@ for d in docs:
     best = max(d["lines"], default="", key=lambda l: sum(
         w for t, w in weight.items() if mentions(t, l.lower())))
     d["snippet"] = best[:160] if weight else ""
+    # a first page that names a project: this project's own document, however its title reads
+    d["project"] = bool(re.search(r"(?im)^\W{0,3}(?:project(?: (?:no\.?|number|name|title|ref(?:erence)?))?|job (?:no\.?|number))\s*[:#|]\s*\S",
+                                  "\n".join(d["lines"][:30])))
     # the best-matching lines, each with the two that follow, in document order
     value = [sum(w for t, w in weight.items() if mentions(t, l.lower())) for l in d["lines"]]
     # a line that begins with an identifier the task names defines that item
@@ -576,7 +579,7 @@ class Intake:
       d["named"] = any(self.named_path(p) for p in [d["path"]] + list(d.get("copies") or []))
       chars = max(int(d.get("chars") or 0), 1)
       d["rank"] = d["score"] * (min(1.0, math.sqrt(rank_chars / chars)) if rank_chars else 1.0)
-      d["reference"] = bool(reference) and not d["named"] and is_standard(d, reference[1])
+      d["reference"] = bool(reference) and not d["named"] and not d.get("project") and is_standard(d, reference[1])
       d["long"] = bool(reference) and not d["reference"] and chars > reference[0]
     ranked = sorted(self.docs, key=lambda d: (not d["named"], -d["rank"]))
     def relevant(d):

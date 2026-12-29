@@ -164,7 +164,9 @@ def contacts(path, given=(), mesh=True):
         kind = ("given" if ea.GlobalId in given and eb.GlobalId in given
                 else "crossing" if through(ea, eb) or through(eb, ea)
                 else "joint" if key in connected or rests(ea, eb, extents) else "routed" if routed else "other")
-        found[key] = {"a": name(ea), "b": name(eb), "overlap": size, "kind": kind}
+        # how far one would have to move to come apart is at most the smallest of the shared extents
+        found[key] = {"a": name(ea), "b": name(eb), "overlap": size, "kind": kind,
+                      "depth": round(min(extents), 3) if extents else None}
 
     if mesh:
         for c in tree.clash_collision_many(solids, solids, allow_touching=False):

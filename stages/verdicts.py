@@ -33,7 +33,7 @@ import re
 from typing import Any
 
 import checks
-from config import LIMITS_AGREE
+from config import LIMITS_AGREE, ROOM_PCT
 
 # numbers, clause numbers, units and document names are read as the scripts in the task container read them
 _shared: dict[str, Any] = {"re": re, "os": os}
@@ -231,7 +231,7 @@ VERDICTS = ("MEETS", "TIGHT", "BREAKS", "DIFFERS", "NONE", "OPEN")
 SAID_AS = {"MEET": "MEETS", "MET": "MEETS", "PASS": "MEETS", "PASSES": "MEETS", "OK": "MEETS", "COMPLIES": "MEETS", "HOLDS": "MEETS",
            "BREAK": "BREAKS", "BROKEN": "BREAKS", "FAIL": "BREAKS", "FAILS": "BREAKS", "FAILED": "BREAKS", "VIOLATES": "BREAKS", "WRONG": "BREAKS",
            "DIFFER": "DIFFERS", "N/A": "NONE", "NA": "NONE", "NOT": "NONE", "UNKNOWN": "OPEN", "UNCLEAR": "OPEN"}
-CLOSE = 0.03  # less room than this share of the bound is tight
+CLOSE = ROOM_PCT / 100  # less room than this share of the bound is tight
 _NUMBER = r"(?:(?:\d+[ -])?\d+/\d+|\d+(?:\.\d+)?)\s*[a-z%]*(?:/[a-z\d.]+)*"
 # figures that set no bound themselves: "0.006 units/m x 2", "36 x 24 in", and "h / 400", whose value the checker works out
 WORKED_OUT = re.compile(rf"(?<![\w.]){_NUMBER}(?:\s*(?:[x\u00d7*]|times)\s*(?:{_NUMBER}|(?=[(a-z])))+|\b[a-z]\s*/\s*\d+\b", re.I)

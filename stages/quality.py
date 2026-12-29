@@ -434,10 +434,14 @@ class Quality(Recheck):
         asks.append(" ".join(m.group(1).split())[:600])
     self.asks = asks[:ASK_MAX] if len(asks) > 1 else []
     note = ASKS_NOTE + "\n".join(f"{i}. {a}" for i, a in enumerate(self.asks, 1)) if self.asks else ""
-    if stands_in(said, instruction) and not self.scored_words():
+    if stands_in(said, instruction):  # the call's sentence comes before what the patterns found
+      before = self.scored_words()
       self.scored = [said[:320]]
+      if before and self.messages[0].get("content"):
+        self.messages[0]["content"] = self.messages[0]["content"].replace(
+            OBJECTIVE_HINT.format(quote=" / ".join(before)), OBJECTIVE_HINT.format(quote=self.scored[0]))
       await self.session.log(f"a scored quantity, as the call at the start reads the task: {self.scored[0][:200]}")
-      if LIMITS_CHECK:
+      if LIMITS_CHECK and not before:
         note += "\n\n" + OBJECTIVE_HINT.format(quote=self.scored[0]).strip()
     if not note:
       return

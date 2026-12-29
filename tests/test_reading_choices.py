@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import intake  # noqa: E402
-from stages.limits import scored_quantity  # noqa: E402
+from stages.limits import scored_quantity, within_tolerance  # noqa: E402
 import solids  # noqa: E402
 import checks  # noqa: E402
 import clauses  # noqa: E402
@@ -31,6 +31,12 @@ class Reference(unittest.TestCase):
                          (config.REFERENCE_CHARS, config.REFERENCE_FOLDERS))
     self.assertEqual({"library/NFPA_70.pdf", "criteria/UFC_3-501-01.pdf"}, {d["path"] for d in made.docs if d["reference"]})
     self.assertIn("[long: read by section] project/specs/26_05_00.docx", made.note())
+
+  def test_a_standard_title_over_a_project_name_is_the_projects_own(self):
+    own = dict(doc("project/loads.pdf", 90000, "ASCE 7-22 load calculation"), project=True)
+    made = intake.Intake(json.dumps({"docs": [own], "other": [], "scanned": []}), 8, config.RANK_NORM_CHARS,
+                         (config.REFERENCE_CHARS, config.REFERENCE_FOLDERS))
+    self.assertFalse(made.docs[0]["reference"])
 
 
 class Scored(unittest.TestCase):
@@ -91,6 +97,24 @@ class Outputs(unittest.TestCase):
     self.assertEqual(1, checks.register_rules("A row with any incorrect value fails as a whole.").get("whole"))
     self.assertTrue(clauses.applies("Deliver a code compliance table."))
     self.assertTrue(clauses.applies("Write output/criteria.csv."))
+
+
+class Margin(unittest.TestCase):
+  def test_the_worker_and_the_checkers_are_told_one_room(self):
+    self.assertIn(f"{config.ROOM_PCT} % room", config.SYSTEM)
+
+
+class Tolerance(unittest.TestCase):
+  PAIRS = [{"depth": 0.0}, {"depth": 4.0}, {"depth": 40.0}, {"depth": None}]
+
+  def test_the_tasks_own_clash_tolerance(self):
+    hard, within, most = within_tolerance(self.PAIRS, "No pipes may be overlapping by more than 5 mm.")
+    self.assertEqual((5.0, [{"depth": 0.0}, {"depth": 4.0}]), (most, within))
+    self.assertEqual([{"depth": 40.0}, {"depth": None}], hard)
+
+  def test_none_stated_or_any_contact_counts(self):
+    for brief in ("No clashes between pipes and ducts.", "Clash tolerance 5 mm, but any contact counts."):
+      self.assertEqual((self.PAIRS, [], 0.0), within_tolerance(self.PAIRS, brief), brief)
 
 
 if __name__ == "__main__":

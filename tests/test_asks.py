@@ -42,6 +42,8 @@ open(os.path.join(d, "output", "memo.md"), "w").write("The governing criterion i
 LONG = "Write the memo. " + "I need the governing criterion and its time. Tell me where the rework belongs. " * 10
 agent = Agent(LONG, d, ["1. The governing criterion and its time\n2. Where the rework belongs\nnot a list line",
                         "2: no statement of where the rework belongs"])
+from config import OBJECTIVE_HINT  # noqa: E402
+
 asyncio.run(agent.list_asks())
 check("asks are parsed from a numbered list", agent.asks == ["The governing criterion and its time", "Where the rework belongs"], str(agent.asks))
 check("asks are pinned under the instruction", "2. Where the rework belongs" in agent.messages[1]["content"])
@@ -76,8 +78,15 @@ check("a sentence that the task does not hold is not taken", invented.scored_wor
       and "several clearly different designs" not in invented.messages[1]["content"])
 seen = Agent(LONG + "The design at the lowest cost scores higher.", d, [two + "**SCORED:** The design at the lowest cost scores higher."])
 asyncio.run(seen.list_asks())
-check("one that the wording rule sees is not repeated", seen.scored == [] and len(seen.scored_words()) == 1
+check("one that the wording rule sees is not repeated", seen.scored_words() == ["The design at the lowest cost scores higher."]
       and "several clearly different designs" not in seen.messages[1]["content"])
+
+other = Agent(LONG + "The design at the lowest cost scores higher. " + QUOTE, d,
+              [two + f"SCORED: {QUOTE}"])
+other.messages[0] = {"role": "system", "content": OBJECTIVE_HINT.format(quote=" / ".join(other.scored_words()))}
+asyncio.run(other.list_asks())
+check("the call's sentence replaces the pattern's in the instructions", other.scored_words() == [QUOTE] and QUOTE in other.messages[0]["content"]
+      and "lowest cost" not in other.messages[0]["content"], other.messages[0]["content"])
 
 glm = Agent(LONG, d, ["<tool_call>read_file<arg_key>path</arg_key><arg_value>task.md</arg_value></tool_call>"])
 asyncio.run(glm.list_asks())

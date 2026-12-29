@@ -69,6 +69,40 @@ class Stages(unittest.TestCase):
         self.assertEqual("", asyncio.run(self.agent.finish_note("Done.")))
         self.assertTrue(self.logged(stage), self.session.logs)
 
+  def test_a_crash_before_any_reply_but_after_output_still_ends_with_an_answer(self):
+    self.agent.output_reported = True  # a side call has generated: the task will not be run again
+    self.agent.finish_note = AsyncMock(return_value="")
+    work = self.agent.work
+    crashes = [IndexError("boom")]
+    async def once():
+      if crashes:
+        raise crashes.pop()
+      return await work()
+    self.agent.work = once
+    self.script(reply("Done."))
+    self.assertEqual("Done.", asyncio.run(self.agent.run()))
+
+  def test_the_scan_reads_a_brief_kept_in_a_file(self):
+    self.agent = Agent(self.session)
+    self.agent.brief_text = "The governing snow load is in the north annex."
+    seen = []
+    def command(workdir, instruction, *args, **kwargs):
+      seen.append(instruction)
+      raise ValueError("stop here")
+    with patch("stages.intake.intake.command", command):
+      asyncio.run(self.agent.scan_workspace())
+    self.assertIn("north annex", seen[0])
+
+  def test_a_forced_mechanical_cleanup_makes_no_model_call(self):
+    agent = Agent(self.session)
+    agent.complete = agent.side_text = AsyncMock(side_effect=AssertionError("a model call"))
+    agent.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "t"}]
+    for n in range(40):
+      agent.messages += [{"role": "assistant", "content": "step " + "x" * 3000}, {"role": "user", "content": "go on"}]
+    agent.context_window = 50000
+    asyncio.run(agent.compact(force=True, mechanical_only=True))
+    agent.complete.assert_not_awaited()
+
   def test_a_crash_in_the_loop_after_a_reply_continues_with_every_call_answered(self):
     self.agent.finish_note = AsyncMock(return_value="")
     self.agent.run_calls = AsyncMock(side_effect=IndexError("boom"))

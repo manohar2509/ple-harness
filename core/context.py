@@ -562,6 +562,8 @@ class Context:
           not self.context_window or after_force <= self.compact_at()
       ):
         return True
+      if mechanical_only:
+        return cut_any  # no notes call, whatever was freed
     elif mechanical_only:
       # Never trigger a nested LLM notes call during wrap-up (`finish`, or `notes`
       # generation itself); shrink older tool payloads mechanically instead.

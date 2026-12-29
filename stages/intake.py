@@ -26,7 +26,7 @@ import shlex
 import taskbridge
 from typing import Any
 from config import BASIS_FIRST, BASIS_NOTE, INVENTORY_CHARS, KEY_DOCS, NOTE_CHARS, RANK_NORM_CHARS, REFERENCE_CHARS, REFERENCE_FOLDERS
-from core.util import named_outputs
+from core.util import named_outputs, task_brief
 import checks
 
 # how an instruction names the folder the task works in
@@ -272,12 +272,12 @@ class Intake:
   async def scan_workspace(self) -> None:
     """Reads every document in code and tells the model what is there."""
     why, ran, used_plain = "", {}, False
-    self.cutoff_date = intake.cutoff_date(self.session.instruction)
+    self.cutoff_date = intake.cutoff_date(task_brief(self))
     named = self.named_inputs()
     for plain in (False, True):  # a file that brings the reader down gets a second, plainer pass
       try:
         ran = await self.session.exec(
-            intake.command(self.root(), self.session.instruction + "\n" + self.named_text, plain,
+            intake.command(self.root(), "\n".join(dict.fromkeys((task_brief(self), self.named_text))), plain,
                            cutoff=self.cutoff_date, named=named), 300)
         data = await self.session.read_file(intake.INDEX_PATH)
         self.intake = intake.Intake(

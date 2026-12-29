@@ -207,8 +207,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       except (openai.OpenAIError, taskbridge.Cancelled):
         raise  # a failure before the first reply is raised on purpose
       except Exception as exc:  # pylint: disable=broad-exception-caught
-        if not any(m.get("role") == "assistant" for m in self.messages):
-          raise
+        if not self.output_reported and not any(m.get("role") == "assistant" for m in self.messages):
+          raise  # nothing was generated: the evaluator runs the task again
         await self.session.log(f"internal error ({recovery + 1}): {type(exc).__name__}: {exc}\n"
                                f"{traceback.format_exc()[-1500:]}")
         self.event("stage_failed", stage="loop")
