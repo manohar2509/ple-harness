@@ -5,6 +5,10 @@
 The fixes were made offline; **no task has been scored with them.** One `kit check --cancel-test` of this branch on
 gemini-4-hydrogen (29 December, about $0.07 at list price) passed model, listen, smoke, MCP and cancel, with no request refused.
 It shows that Gemini takes the tool list for a one-tool application with no parameters, not for richer application schemas. 44/44 suites pass on Python 3.12; `import serve` works.
+
+Later on 29 December, offline and after that check (so not part of it): a hash-pinned requirements.lock and an import test
+(T10, without renaming the entry); one read/write classifier in classify.py (T12); prompt cleanup (T17); purpose labels on
+model calls (T27 item 6 only). 47 suites pass. The image builds. Not run on any model.
 Each fix has a test that failed before it.
 
 - A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).
