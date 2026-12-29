@@ -15,8 +15,8 @@
 name: custom-openai
 model_api: google-cloud/gemini-4-hydrogen
 install: >-
-  uv venv --python 3.12 /opt/harness/venv
-  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+  uv venv --python 3.12.13 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python --require-hashes -r {src}/requirements.lock
 serve: /opt/harness/venv/bin/python {src}/serve.py
 # To submit with another model, change model_api to its google-cloud/<id>.
 # Everything else is the harness's own default for that model, by its name (config.py: MODEL_PROFILES for the context window and the
