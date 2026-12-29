@@ -34,7 +34,7 @@ check("register audit: a value not in the document", "value 41" in rep, rep[:600
 check("register audit: a superseded or archived document", "old.txt" in rep and "superseded or archived" in rep)
 check("register audit: a document that is not in the workspace", "ghost.pdf" in rep and "not a file in the workspace" in rep)
 check("register audit: two documents in one row", "2 documents in one cell" in rep or "documents in one cell" in rep)
-check("register audit: a good row is not listed", "row 2:" not in rep.split("clause '14.25'")[0] or True and "row 2: clause" in rep)
+check("register audit: a good row is not listed", "row 2: clause" not in rep)
 subprocess.run(["bash", "-c", _chk.command(sR.workdir, "/tmp/ple_work/start", sR.instruction, False)], capture_output=True)
 check("REGISTER_AUDIT=0: no register audit", "register audit" not in " ".join(_chk.parse(open(_chk.REPORT_PATH, "rb").read())))
 

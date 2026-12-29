@@ -157,7 +157,7 @@ survives any number of compactions. Items still open are named at the finish.
 When the next request would pass `COMPACT_AT_TOKENS` (lowered to fit a known
 window, and late in a very long run to fit `TOKEN_BUDGET`), older tool results are cut first. Each cut result is saved in the task
 container, and its stub names the file. If that is not enough, the model writes
-notes on the older turns in one tool-free call. That call runs at low effort,
+notes on the older turns in one side call. That call runs at low effort,
 except on Claude, where a changed effort would miss the prompt cache. The notes
 replace those turns only if all of these hold:
 
@@ -370,6 +370,7 @@ environment variables. Optional settings under `env:` in `submission.yaml`:
 | `REASONING_EFFORT` | model-dependent | `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` otherwise; `off` sends none |
 | `MAX_OUTPUT_TOKENS` | `65536` for Gemini, else `32000` | Completion tokens per call (lowered automatically if the endpoint caps it lower) |
 | `MODEL_CONTEXT_TOKENS` | `131072` for gpt-oss, `1048576` for Gemini, `1000000` for Claude, else unknown | The window; on a small one, tool results and the file inventory are shown shorter |
+| `KEPT_CHECK` | `1` | `0` turns off the second look that compares the answers before and after a rework |
 | `COMPACT_AT_TOKENS` | `82000` for gpt-oss, `800000` for Gemini, `400000` for Claude, `150000` otherwise | Prompt size that starts compaction; lowered to leave room for output in a known window |
 | `TOKEN_BUDGET` | `95000000` | Tokens one run may use, input and output of all calls, cached ones included; `0`: no limit (the contest stops a task at 100 million) |
 | `VIEW_IMAGES` | `1` | `0` removes `view_image` |

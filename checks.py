@@ -761,7 +761,8 @@ def check_py(path, data, label):
     proto_methods = set()
     for cls in ast.walk(tree):
         if isinstance(cls, ast.ClassDef):
-            bases = {ast.unparse(b) if hasattr(ast, "unparse") else "" for b in cls.bases}
+            bases = {getattr(b, "attr", None) or getattr(b, "id", None) or getattr(getattr(b, "value", None), "attr", None)
+                     or getattr(getattr(b, "value", None), "id", "") for b in cls.bases}
             if any(b.endswith(("Protocol", "ABC", "ABCMeta")) for b in bases):
                 for s in cls.body:
                     if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):

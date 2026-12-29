@@ -70,7 +70,6 @@ class VisibleTranscript(unittest.TestCase):
     self.assertNotIn("PRIVATE_REASONING", rendered)
     self.assertNotIn("headers", rendered)
     self.assertIn("REDACTED_AUTH_FIELD", rendered)
-    self.assertIn("MODEL_PROXY_KEY", {"MODEL_PROXY_KEY": secret})
     self.assertIn(secret, known_secrets({"MODEL_PROXY_KEY": secret}))
     self.assertEqual([], known_secrets({"TOKEN_LIMIT": "max_tokens", "MAX_OUTPUT_TOKENS": "65536"}))
     self.assertIn("ghp_1234567890", known_secrets({"AUTH_TOKEN": "ghp_1234567890"}))

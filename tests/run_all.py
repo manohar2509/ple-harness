@@ -1,6 +1,7 @@
 """Run suites serially: task-side fixtures share /tmp/ple_work paths."""
 
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,17 +19,21 @@ suites = ["run_scenarios.py", "test_checks.py", "test_intake.py", "test_context.
           "test_interrupted_final.py", "test_content_checks.py", "test_prompt.py",
           "test_run_telemetry.py", "test_stream_cleanup.py", "test_completion_lifecycle.py", "test_visible_transcript.py", "test_improvements.py", "test_compaction_retries.py", "test_asks.py", "test_profiles.py", "test_slow_runs.py", "test_review.py", "test_limits.py",
           "test_solids.py", "test_clauses.py", "test_improve.py", "test_faults.py", "test_readers.py",
-          "test_formats.py", "test_recheck.py", "test_verdicts.py", "test_basis.py", "test_packages.py", "test_patterns.py", "test_token_budget.py", "test_general_fixes.py", "test_bad_request.py", "test_stage_crash.py", "test_manifest_base.py", "test_coverage_rounds.py", "test_malformed.py", "test_final_answer.py", "test_mcp_sessions.py", "test_image_memory.py", "test_touched_speed.py", "test_import_clean.py", "test_classify.py", "test_call_labels.py", "test_reading_choices.py", "test_mcp_apps.py", "test_outages.py", "test_context_mcp.py", "test_false_faults.py", "test_reader_gaps.py", "test_paraphrases.py"]
-failures = []
+          "test_formats.py", "test_recheck.py", "test_verdicts.py", "test_basis.py", "test_packages.py", "test_patterns.py", "test_token_budget.py", "test_general_fixes.py", "test_bad_request.py", "test_stage_crash.py", "test_manifest_base.py", "test_coverage_rounds.py", "test_malformed.py", "test_final_answer.py", "test_mcp_sessions.py", "test_image_memory.py", "test_touched_speed.py", "test_import_clean.py", "test_classify.py", "test_call_labels.py", "test_reading_choices.py", "test_mcp_apps.py", "test_outages.py", "test_context_mcp.py", "test_false_faults.py", "test_reader_gaps.py", "test_paraphrases.py", "test_protocol.py"]
+failures, skipped = [], 0
 try:
   for name in suites:
     print(f"Running {name}", flush=True)
-    result = subprocess.run([sys.executable, str(root / "tests" / name)], cwd=root, env=env)
+    result = subprocess.run([sys.executable, str(root / "tests" / name)], cwd=root, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.flush()
+    skipped += sum(int(n) for n in re.findall(rb"\bskipped=(\d+)", result.stdout))
     if result.returncode:
       failures.append(name)
 finally:
   shutil.rmtree(scratch, ignore_errors=True)
-print(f"{len(suites) - len(failures)}/{len(suites)} suites passed", flush=True)
+print(f"{len(suites) - len(failures)}/{len(suites)} suites passed, {skipped} tests skipped", flush=True)
 if failures:
   print("Failed suites: " + ", ".join(failures), flush=True)
 raise SystemExit(bool(failures))

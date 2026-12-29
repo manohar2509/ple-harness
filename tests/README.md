@@ -59,3 +59,5 @@ request and answer, to compare two versions of the harness.
 `../ple/runs/real14-gptoss` when they are present, and skips those cases otherwise.
 
 Passing tests do not establish engineering correctness or a score improvement.
+
+Also in `tests/`, each described by its first lines: `fake_mcp.py`, `scenarios_extra.py`, `scenarios_more.py`, `test_bad_request.py`, `test_call_labels.py`, `test_classify.py`, `test_context_mcp.py`, `test_coverage_rounds.py`, `test_false_faults.py`, `test_final_answer.py`, `test_general_fixes.py`, `test_image_memory.py`, `test_import_clean.py`, `test_malformed.py`, `test_manifest_base.py`, `test_mcp_apps.py`, `test_mcp_sessions.py`, `test_outages.py`, `test_paraphrases.py`, `test_protocol.py`, `test_reader_gaps.py`, `test_reading_choices.py`, `test_stage_crash.py`, `test_touched_speed.py`.

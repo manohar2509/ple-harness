@@ -15,14 +15,14 @@
 """Tool-calling harness for any OpenAI-compatible model endpoint.
 
 Connects to `MODEL_BASE_URL` using `MODEL_API_KEY` and `MODEL_NAME`. The model
-works in the task container through five built-in tools (`bash`, `read_file`,
-`write_file`, `edit_file`, `view_image`) plus the task's own MCP tools, and finishes when it
+works in the task container through built-in tools (`bash`, `read_file`,
+`write_file`, `edit_file`, `view_image` and others) plus the task's own MCP tools, and finishes when it
 provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
 Optional environment variables: `MAX_OUTPUT_TOKENS` (default `65536` for Gemini, else `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
+`COMPACT_AT_TOKENS` (default by model, see `config.py`), and `REASONING_EFFORT` (default `max`
 for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 """
 
