@@ -338,12 +338,15 @@ class Intake:
       meta = {"ls", "stat", "wc", "du", "file", "cd", "test", "[", "true", "pwd"}
       if segs and all((re.sub(r"^(?:\w+=\S+\s+)*", "", s).split()[:1] or [""])[0] in meta for s in segs):
         return
+    if isinstance(args, dict):  # what is written into a file opens nothing
+      args = {k: v for k, v in args.items() if k not in ("content", "old_text", "new_text")}
     try:
-      low = (args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)).lower()
+      low = (args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))[:20_000].lower()
     except (TypeError, ValueError):
       return
-    patterns = [p for p in re.findall(r"[\w.*?\[\]-]*[*?][\w.*?\[\]-]*", low)
-                if len(re.sub(r"\.[a-z0-9]{1,5}(?=\.|$)|[^a-z0-9]", "", p)) > 3]
+    # whole tokens first, then the ones with a wildcard: searching for the wildcard inside them is quadratic
+    patterns = [p for p in re.findall(r"[\w.*?\[\]-]+", low)
+                if ("*" in p or "?" in p) and len(re.sub(r"\.[a-z0-9]{1,5}(?=\.|$)|[^a-z0-9]", "", p)) > 3]
     for doc in self.intake.docs:
       if doc["path"] in self.touched:
         continue
