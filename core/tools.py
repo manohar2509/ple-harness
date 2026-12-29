@@ -54,7 +54,8 @@ _TRANSIENT_MCP = re.compile(
     r"HTTP (?:429|502|503)|connection (?:reset|refused|closed|aborted)|broken pipe|temporar",
     re.I,
 )
-_PERMANENT_STARTUP = re.compile(r"HTTP (?:401|403|404|405)\b", re.I)
+_PERMANENT_STARTUP = re.compile(r"HTTP (?:401|403|405)\b", re.I)  # a 404 may be an application still starting
+MCP_RETRY_SEC, MCP_RETRIES, MCP_RETRY_BUDGET = 30, 5, 30  # a server that failed at startup is tried again
 _BASE64_ALT = re.compile(
     r"\b(?:or|and/or|alternatively|instead)\b[^.\n]{0,40}\bbase-?64\b"
     r"|\bbase-?64\b[^.\n]{0,20}\b(?:or|instead)\b"
@@ -550,6 +551,55 @@ class MCPServer(taskbridge.MCPClient):
 class Tools:
   """The tools the model calls, and the task's MCP servers."""
 
+  async def register_mcp(self, server: MCPServer) -> None:
+    """Puts a started server's tools into the registry."""
+    for raw_tool in sorted(server.tools, key=lambda t: t["name"]):
+      t = dict(raw_tool)
+      if isinstance(raw_tool.get("inputSchema"), dict):
+        t["inputSchema"] = copy.deepcopy(raw_tool["inputSchema"])
+      for part in [p for parts in byte_parameters(t.get("inputSchema")).values() for p in parts]:
+        if FILE_ARGUMENT not in str(part.get("description", "")):
+          part["description"] = f"{part.get('description', '')} {FILE_ARGUMENT}".strip()
+      if getattr(self, "mcp_read_only", False) and not is_read_only(t):
+        continue
+      name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+      if not re.match(r"[A-Za-z_]", name):
+        name = "t_" + name  # a function name starts with a letter or an underscore
+      self.mcp[unique_name(name, self.mcp)] = (server, t)
+    complete = getattr(server, "catalog_complete", True)
+    status = "complete" if complete else "INCOMPLETE: " + getattr(server, "catalog_warning", "pagination did not finish")
+    self.mcp_catalog_status.append(f"{server.name}: {len(server.tools)} tools, {status}")
+    await self.session.log(f"MCP server {server.name}: {len(server.tools)} tools, {status}")
+
+  async def reconnect_mcp(self) -> None:
+    """Tries the servers that failed at startup again: not often, not for long, and at most a few times.
+
+    Their tools are reached through mcp_call, so that the tool list the model was given stays as it was.
+    """
+    pending = getattr(self, "mcp_pending", None)
+    if not pending or self.mcp_retries >= MCP_RETRIES:
+      return
+    now = asyncio.get_running_loop().time()
+    if now - self.mcp_tried_at < MCP_RETRY_SEC:
+      return
+    left = self.session.time_left()
+    budget = MCP_RETRY_BUDGET if left is None else min(MCP_RETRY_BUDGET, int(left - getattr(self, "finish_margin", 5)))
+    if budget < 1:
+      return
+    self.mcp_retries, self.mcp_tried_at = self.mcp_retries + 1, now
+    for server in list(pending):
+      server.timeout_sec = budget
+      try:
+        await asyncio.wait_for(server.start(), budget)
+      except (taskbridge.TaskError, RuntimeError, ValueError, TimeoutError, OSError) as exc:
+        await self.session.log(f"MCP server {server.name} still unavailable: {type(exc).__name__}: {str(exc)[:160]}")
+        continue
+      finally:
+        server.timeout_sec = 300
+      pending.remove(server)
+      self.mcp_catalog_status = [x for x in self.mcp_catalog_status if not x.startswith(f"{server.name}: unavailable")]
+      await self.register_mcp(server)
+
   def defer_mcp_tools(self, error: str) -> bool:
     """Recovers once from a demonstrated native MCP schema/menu refusal.
 
@@ -607,6 +657,8 @@ class Tools:
     await self.session.log(f"tool={name} argument_keys={keys} argument_chars={len(json.dumps(args))}")
     try:
       retry_after_observation = False
+      if name in ("mcp_call", "mcp_find"):
+        await self.reconnect_mcp()
       if name == "mcp_call":
         retry_after_observation = args.get("retry_after_observation") is True
         name, args = str(args.get("tool", "")), args.get("arguments", {})
@@ -1621,30 +1673,23 @@ class Tools:
             await asyncio.sleep(wait)
 
     self.mcp_catalog_status = []
+    self.mcp_pending, self.mcp_retries, self.mcp_read_only = [], 0, read_only
     for server, failure in await asyncio.gather(*(connect(spec) for spec in specs)):
       if failure:
         await self.session.log(f"MCP server {server.name} unavailable: {failure}")
         self.mcp_catalog_status.append(f"{server.name}: unavailable ({failure[:200]})")
+        self.mcp_pending.append(server)
+        self.mcp_tried_at = asyncio.get_running_loop().time()
         continue
-      for raw_tool in sorted(server.tools, key=lambda t: t["name"]):
-        t = dict(raw_tool)
-        if isinstance(raw_tool.get("inputSchema"), dict):
-          t["inputSchema"] = copy.deepcopy(raw_tool["inputSchema"])
-        for part in [p for parts in byte_parameters(t.get("inputSchema")).values() for p in parts]:
-          if FILE_ARGUMENT not in str(part.get("description", "")):
-            part["description"] = f"{part.get('description', '')} {FILE_ARGUMENT}".strip()
-        name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
-        if not re.match(r"[A-Za-z_]", name):
-          name = "t_" + name  # a function name starts with a letter or an underscore
-        self.mcp[unique_name(name, self.mcp)] = (server, t)
-      complete = getattr(server, "catalog_complete", True)
-      status = "complete" if complete else "INCOMPLETE: " + getattr(server, "catalog_warning", "pagination did not finish")
-      self.mcp_catalog_status.append(f"{server.name}: {len(server.tools)} tools, {status}")
-      await self.session.log(f"MCP server {server.name}: {len(server.tools)} tools, {status}")
+      await self.register_mcp(server)
     if read_only:
       self.mcp = {n: v for n, v in self.mcp.items() if is_read_only(v[1])}
     if not self.mcp:
-      return "" if not specs else "Task MCP capabilities unavailable or empty. " + "; ".join(self.mcp_catalog_status)[:MCP_CATALOG_CHARS]
+      if not specs:
+        return ""
+      existing = {t["function"]["name"] for t in self.tools}
+      self.tools += [t for t in MCP_TOOLS if t["function"]["name"] not in existing]  # they try a late server again
+      return "Task MCP capabilities unavailable or empty. " + "; ".join(self.mcp_catalog_status)[:MCP_CATALOG_CHARS]
 
     functions = {}
     for name, (_, t) in self.mcp.items():

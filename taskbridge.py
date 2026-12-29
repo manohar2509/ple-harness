@@ -1207,9 +1207,8 @@ class MCPClient:
       MCPError: If the response is truncated, has an HTTP status >= 400, returns
         a JSON-RPC error object, or contains no matching response message.
     """
-    if self._needs_reinit and method != "initialize" and not _retried:
-      self._needs_reinit = False
-      await self.initialize()
+    if self._needs_reinit and method != "initialize" and not notify and not _retried:
+      await self._reopen(method)
     is_read = read_only or method in (
         "initialize", "tools/list", "resources/list", "prompts/list"
     )
@@ -1282,11 +1281,14 @@ class MCPClient:
       if session_expired:
         self.headers.pop("Mcp-Session-Id", None)
         if is_read:
-          await self.initialize()
+          await self._reopen(method)
           return await self.rpc(
               method, params, notify=notify, read_only=read_only, _retried=True
           )
+        # a change is not sent twice by itself; the next call opens a new session first
         self._needs_reinit = True
+        raise MCPError(f"{method}: HTTP {reply['status']}: the session was refused, so it did not run; send it again",
+                       outcome="rejected")
       outcome = "rejected" if reply["status"] in (400, 401, 403, 404, 405, 413, 415, 422) else "unknown"
       raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}", outcome=outcome)
     if notify:
@@ -1340,12 +1342,23 @@ class MCPClient:
       ]
     return found
 
+  async def _reopen(self, method: str) -> None:
+    """Opens a new session before `method` is sent; when that fails, the call was not sent."""
+    self._needs_reinit = True  # until it succeeds
+    try:
+      await self.initialize()
+    except MCPError as exc:
+      raise MCPError(f"{method}: no session could be opened, so it was not sent: {exc}", outcome="not_sent") from exc
+
   async def initialize(self) -> dict[str, Any]:
     """Performs the MCP `initialize` handshake and records the protocol version.
 
     Returns:
       The server's `initialize` result dictionary.
     """
+    # a new session is asked for without the old one's headers
+    self.headers.pop("Mcp-Session-Id", None)
+    self.headers.pop("MCP-Protocol-Version", None)
     result = await self.rpc(
         "initialize",
         {
@@ -1358,6 +1371,7 @@ class MCPClient:
     self.headers["MCP-Protocol-Version"] = (
         version if isinstance(version, str) and version else self.VERSION
     )
+    self._needs_reinit = False
     try:
       await self.rpc("notifications/initialized", notify=True)
     except MCPError as exc:
