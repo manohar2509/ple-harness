@@ -41,6 +41,13 @@ class Scan(unittest.TestCase):
     self.assertIn("PUMP ROOM", by["plan.dxf"]["passage"] + str(by["plan.dxf"]))
 
 
+class Outline(unittest.TestCase):
+  def test_a_long_document_lists_its_sections(self):
+    body = "".join(f"{n}. Section Heading {n}\n" + "The pump room wall is described here at length. \n" * 200 for n in range(1, 9))
+    index = scan({"spec.txt": body}, "Check the pump room.")
+    self.assertIn("1. Section Heading 1", index["docs"][0]["outline"])
+
+
 class Readers(unittest.TestCase):
   def test_a_pdf_with_no_library_at_all(self):
     with tempfile.NamedTemporaryFile(suffix=".pdf") as made:

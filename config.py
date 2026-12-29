@@ -651,6 +651,10 @@ and every scored or hard requirement in any grading section. Merge only true dup
 results by a quantity (the cheaper, shorter, lighter or less costly to run of two that comply is the better one), add \
 one last line: "SCORED: " and the task's own sentence that says so, word for word. A limit or a budget ranks nothing. \
 If the task names files to write, add a line "OUTPUTS: " and one JSON list, [{{"path": "as the task writes it", "optional": false}}]. \
+If the task states limits on its register or table rows, add a line "ROW_RULES: " and one JSON list of \
+[{{"rule": "whole|documents|clauses|numbers|rows|precision", "value": 1, "quote": "the task's words"}}] (whole: one wrong \
+value voids the row; documents, clauses, numbers: the most one row may carry; rows: the most rows read; precision: \
+wrong rows void the register). \
 No preamble, no commentary."""
 ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed so that none is missed. Answer"
              " each one explicitly in your deliverables (and the key ones in your final answer):\n")

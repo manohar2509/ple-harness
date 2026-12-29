@@ -282,6 +282,10 @@ for d in docs:
                 keep.add(j)
                 size += len(d["lines"][j][:300])
     d["passage"] = "\n".join("  " + d["lines"][j][:300] for j in sorted(keep))
+    if d.get("chars", 0) > 60000:  # a long document: where its sections are
+        sections = [l.strip()[:90] for l in d["lines"] if re.match(r"\s*(?:#{1,4} |\d{1,2}(?:\.\d{1,3}){0,2}\.? +[A-Z]|(?:PART|SECTION|CHAPTER|APPENDIX|ARTICLE) )", l)]
+        sections = [h for h in dict.fromkeys(sections) if len(h) < 90]
+        d["outline"] = sections[::max(len(sections) // 20, 1)][:20]
     del d["lines"]
 # the revision or date in a file's name, taken out, shows which files are issues of one document
 ISSUE = r"(?i)(?:^|(?<=[ _.-]))(?:rev(?:ision)?[ _.-]?[a-z0-9]{1,2}|r\d{1,2}|v\d{1,2}|(?:19|20)\d\d[-_]?\d\d[-_]?\d\d)(?=[ _.-]|$)"
@@ -674,6 +678,7 @@ class Intake:
         ("- [reference: search it] " if d.get("reference") else "- [long: read by section] " if d.get("long") else "- ")
         + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}{'; an older issue of ' + d['older_of'] if d.get('older_of') else ''}. Matching lines:\n"
         f"{d['passage']}"
+        + (f"\n  Sections: {' / '.join(d['outline'])}" if d.get("long") and d.get("outline") else "")
         for d in self.key if d["path"] not in self.opened
     )
     shown = [d["path"] for d in self.key if d["path"] in self.opened]

@@ -207,6 +207,21 @@ def outputs_named(said: str, brief: str) -> list[str]:
           and re.search(r"\.\w{2,5}$", e["path"]) and e["path"] in brief][:12]
 
 
+RULES_LINE = re.compile(r"[\W\d]*ROW_RULES\b\W*:\s*(\[.*)")
+RULE_NAMES = ("whole", "documents", "clauses", "numbers", "rows", "precision")
+
+
+def rules_said(said: str, brief: str) -> dict[str, int]:
+  """The row rules of the ROW_RULES line, only those whose quoted words stand in the brief."""
+  try:
+    listed = json.loads(said[:said.rindex("]") + 1])
+  except ValueError:
+    return {}
+  return {e["rule"]: int(e["value"]) for e in listed if isinstance(e, dict) and e.get("rule") in RULE_NAMES
+          and isinstance(e.get("value"), (int, float)) and e["value"] > 0 and len(str(e.get("quote") or "")) > 8
+          and stands_in(str(e["quote"]), brief)}
+
+
 SCORED_LINE = re.compile(r"[\W\d]*SCORED\b\W*:\W*(.+)")  # the last line that ASKS_PROMPT asks for, numbered or not
 
 
@@ -338,6 +353,7 @@ class Quality(Recheck):
           checks.command(
               self.session.workdir, START_MARK, task_brief(self), True,
               self.root() if self.root() != self.session.workdir else "", True, kept,
+              asked_rules=getattr(self, "asked_rules", None),
           ), self.gate_timeout(300)
       )
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
@@ -431,6 +447,10 @@ class Quality(Recheck):
       m = OUTPUTS_LINE.match(line)
       if m:
         self.asked_outputs = outputs_named(m[1], instruction)
+        continue
+      m = RULES_LINE.match(line)
+      if m:
+        self.asked_rules = rules_said(m[1], instruction)
         continue
       m = SCORED_LINE.match(line)
       if m:

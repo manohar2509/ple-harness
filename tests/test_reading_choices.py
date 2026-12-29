@@ -13,7 +13,7 @@ import solids  # noqa: E402
 import checks  # noqa: E402
 import clauses  # noqa: E402
 from core.util import named_outputs  # noqa: E402
-from stages.quality import outputs_named  # noqa: E402
+from stages.quality import outputs_named, rules_said  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 
@@ -92,6 +92,12 @@ class Outputs(unittest.TestCase):
     brief = "Deliver the memo (memo.docx) to the owner."
     said = '[{"path": "memo.docx", "optional": false}, {"path": "made_up.xlsx"}, {"path": "x.txt", "optional": true}]'
     self.assertEqual(["memo.docx"], outputs_named(said, brief))
+
+  def test_the_call_may_add_row_rules_it_can_quote(self):
+    brief = "The reviewer reads no more than the top forty entries of your table."
+    said = ('[{"rule": "rows", "value": 40, "quote": "no more than the top forty entries"},'
+            ' {"rule": "whole", "value": 1, "quote": "any wrong digit voids the line"}]')
+    self.assertEqual({"rows": 40}, rules_said(said, brief))
 
   def test_row_rules_and_register_words(self):
     self.assertEqual(1, checks.register_rules("A row with any incorrect value fails as a whole.").get("whole"))

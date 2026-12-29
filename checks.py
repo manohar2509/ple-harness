@@ -2893,6 +2893,7 @@ def command(
     workdir: str, mark: str, instruction: str = "", audit: bool = True,
     task_root: str = "", content: bool = True, kept: bool = False, basis: str = "", look: int = 1,
     extra_text: str = "",
+    asked_rules: dict[str, int] | None = None,
 ) -> str:
   """Returns the shell command that runs the checks in the task container.
 
@@ -2927,7 +2928,7 @@ def command(
   frule = formula_rule(instruction, extra_text)
   if frule:
     env += f"CHECK_FORMULAS={frule} "
-  rules = register_rules(instruction) if audit else {}
+  rules = {**(asked_rules or {}), **register_rules(instruction)} if audit else {}
   if rules:
     env += f"CHECK_REGISTER={shlex.quote(json.dumps(rules))} "
   if content:
