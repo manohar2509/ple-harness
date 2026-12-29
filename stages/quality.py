@@ -190,6 +190,13 @@ def announces_work(text: str) -> bool:
 OUTPUTS_LINE = re.compile(r"[\W\d]*OUTPUTS\b\W*:\s*(\[.*)")
 
 
+def changed_files(before: str, now: str) -> tuple[str, str]:
+  """The two delivered texts without the files that are the same in both."""
+  cut = lambda text: [part for part in re.split(r"(?m)^(?==== )", text) if part]
+  same = set(cut(before)) & set(cut(now))
+  return tuple("".join(p for p in cut(text) if p not in same) for text in (before, now))
+
+
 def outputs_named(said: str, brief: str) -> list[str]:
   """The required files of the OUTPUTS line, only those whose path stands in the brief: none is made up."""
   try:
@@ -661,7 +668,7 @@ class Quality(Recheck):
     if not doubts and not gaps:
       return ""
     self.review_sent = True
-    self.before_review = (files, answer) if KEPT_CHECK else ()
+    self.before_review = (await self.delivered_text(KEPT_CHARS), answer) if KEPT_CHECK else ()
     read = ("the task, the project's shorter documents, your files and your answer" if sources else
             "the task, the drawings you looked at, your files and your answer" if look else
             "the task, your files and your answer, but none of the project documents,")
@@ -682,6 +689,7 @@ class Quality(Recheck):
     now = (await self.delivered_text(KEPT_CHARS), answer)
     if now[1] == before[1] and now[0][:KEPT_CHARS] == before[0][:KEPT_CHARS]:
       return ""  # the review changed nothing
+    before, now = tuple((files, said) for files, said in zip(changed_files(before[0], now[0]), (before[1], now[1])))
     version = lambda v: f"FILES:\n{v[0][:KEPT_CHARS] or '(none readable)'}\n\nFINAL ANSWER:\n{v[1][:20000]}"
     text = await self.side_text(KEPT_PROMPT, f"REQUESTS:\n{asks}\n\n===== BEFORE =====\n{version(before)}\n\n===== AFTER =====\n{version(now)}", who="kept")
     asked = dict(enumerate(getattr(self, "asks", []), 1))

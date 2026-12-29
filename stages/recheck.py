@@ -34,6 +34,7 @@ from typing import Any
 
 import clauses
 import openai
+import checks
 import taskbridge
 from config import (LIMITS_PATH, LIMITS_PROSE, NOTE_CHARS, RECHECK, RECHECK_AGAIN, RECHECK_AGAIN_ASK, RECHECK_AGAIN_NOTE, RECHECK_AGAIN_SEC,
                     RECHECK_AGAIN_TURNS, RECHECK_BACK, RECHECK_BACK_ROUNDS, RECHECK_BACK_TURNS, RECHECK_CLAUSES, RECHECK_DIR, RECHECK_HALF,
@@ -121,15 +122,40 @@ class Recheck(Improve):
 
     The check is an extra: an error inside it is logged, and the run goes on with the delivery as it was.
     """
+    kept = await self.checker_files()
     try:
       return await self.checked_note()
     except taskbridge.Cancelled:
+      try:
+        await self.undo_changes()
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass  # the cancel has to go through
       raise
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"independent check failed: {type(exc).__name__}: {str(exc)[:200]}")
       self.checkers = ()
       await self.undo_changes()
       return ""
+    finally:
+      await self.restore_files(kept)
+
+  async def checker_files(self) -> dict[str, bytes]:
+    """The worker's checker and basis as they are now: a second agent may write over them."""
+    kept = {}
+    for path in (LIMITS_PATH, checks.BASIS_PATH):
+      try:
+        kept[path] = await self.session.read_file(path)
+      except (taskbridge.TaskError, OSError):
+        pass
+    return kept
+
+  async def restore_files(self, kept: dict[str, bytes]) -> None:
+    for path, data in kept.items():
+      try:
+        if await self.session.read_file(path) != data:
+          await self.session.write_file(path, data.decode("utf-8"))
+      except (taskbridge.TaskError, OSError, UnicodeDecodeError):
+        pass
 
   async def checked_note(self) -> str:
     if self.again_due():

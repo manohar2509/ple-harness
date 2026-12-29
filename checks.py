@@ -141,7 +141,7 @@ def xlsx_rows(z):
 
 # The numbers a text states, as values (it needs re).
 NUMBERS = r'''
-NUMBER = re.compile(r"(?<![A-Za-z0-9.])-\d+(?:\.\d+)*|\d+(?:\.\d+)*|\.\d+")  # 5.3.2 is one token: a clause, not a value
+NUMBER = re.compile(r"(?<![A-Za-z0-9.])-\d+(?:\.\d+)*(?:[eE][+-]?\d+(?![\w.]))?|\d+(?:\.\d+)*(?:[eE][+-]?\d+(?![\w.]))?|\.\d+")  # 5.3.2 is one token: a clause, not a value
 SCI_NUM = re.compile(r"(?<![A-Za-z0-9.])([-\u2212]?\d+(?:\.\d+)?)(?:[eE]([+\u2212-]?\d{1,3})|\s+[eE]([+\u2212-]\d{1,3})|\s*[x\u00d7*]\s*10\^?\s*([+\u2212-]?\d{1,3}))(?![\d.])")
 FRAC_NUM = re.compile(r"(?<![\d/.])(?:(\d{1,3})[ -])?(\d{1,3})/(\d{1,3})(?![\d/])")
 COMMON_DENOM = {2, 3, 4, 5, 6, 8, 10, 12, 16, 32, 64}
@@ -477,7 +477,7 @@ def moved_in(path):
         return start["complete"]
     return was[0] != os.path.getsize(path) or was[1] != digest(path)
 PLACEHOLDER = re.compile(
-    r"\bTODO\b|\bTBD\b|\bTBA\b|\bto be (?:determined|advised|completed)\b|\bFIXME\b|lorem ipsum|\bX{3,}\b|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
+    r"\bTODO\b|\bTBD\b|\bTBA\b|\bto be (?:determined|advised|completed)\b|\bFIXME\b|lorem ipsum|\bX{3,}\b(?!-?\d)|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
     r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
 # a template's fill-in blank, "[_____]", still in place: a document with one is not ready to issue
 BLANK = re.compile(r"\[[ \t]*_{3,}[ \t]*\]")
@@ -523,6 +523,11 @@ def check_text(name, path, text):
     for m in PLACEHOLDER.finditer(text):
         tok = m.group(0)
         if re.match(r"^(?:TBD|TBA|to be (?:determined|advised|completed))$", tok, re.I) and TBD_PROSE.match(text[m.end():m.end() + 60]):
+            continue
+        if (re.match(r"^(?:TBD|TBA|to be (?:determined|advised|completed))$", tok, re.I)
+                and os.path.splitext(path)[1].lower() in (".txt", ".md", ".docx", ".docm", ".html", ".pdf")
+                and not re.search(r"(?:[|:=][ \t*]*|(?:^|\n)[ \t*-]*)$", text[max(0, m.start() - 8):m.start()])):
+            note(path, f"{name}says '{tok}' in a sentence: state the value if a source gives it, else keep it as an open point")
             continue
         found.add(tok)
     if CONTENT:
@@ -843,9 +848,17 @@ def check_zip_layout(path, z, members):
         report(path, f"this is a {office} package renamed to .zip, not a deliverable archive;"
                " put the workbook/document itself inside the submission zip")
 
+# the place in a member's name that each item fills: pier_N.csv, pier_X.csv, sheet_#.pdf, <tag>.json
+PER_ITEM = re.compile(r"(?<=[_-])(?:ID|NUM|NAME|TAG|SITE|PLANT|UNIT|YYYY|MM|DD|[A-Z]|N+|n|#+|i|x|\w*ID)(?=[._/-]|$)|<[^<>]*>|\{[^{}]*\}|\[[^\]]*\]|[*?]+")
+
+def item_match(member, names):
+    """Whether one of `names` fills the places of a per-item member."""
+    shape = ".+".join(re.escape(part) for part in PER_ITEM.split(member.lower()))
+    return any(re.fullmatch("(?:.*/)?" + shape, n) for n in names)
+
 def is_pattern_member(member):
     return (any(ch in member for ch in "*?<>[]{}")
-            or bool(re.search(r"[_-](?:ID|NUM|NAME|TAG|SITE|PLANT|UNIT|YYYY|MM|DD)(?=[._/-]|$)", member)))
+            or bool(PER_ITEM.search(member)))
 
 def check_zip_spec(path, entries, spec):
     """The members the task lists for this zip: missing, at a different place inside it, or extra."""
@@ -864,7 +877,7 @@ def check_zip_spec(path, entries, spec):
                 continue
             inner = [n for n in files if "/" + m in "/" + n.lower()]
         else:
-            if m in low or (spec.get("per_item") and is_pattern_member(member)):
+            if m in low or (spec.get("per_item") and is_pattern_member(member) and item_match(member, low)):
                 continue
             inner = [n for n in files if n.lower().endswith("/" + m)]
         (nested if inner else missing).append((member, inner[0] if inner else ""))
@@ -1380,8 +1393,8 @@ NON_REG_SHEET = re.compile(r"^(?:cover|summary|overview|contents|toc|readme|chan
 def is_register_table(rows):
     for r in rows[:5]:
         h = [str(x).strip().lower() for x in r if str(x).strip()]
-        if len(h) < 3:
-            continue
+        if len(h) < 3 or any(re.match(r"(?:qty|quantity|count)\b", x) for x in h):
+            continue  # a takeoff counts things; its rows are not requirements
         has_doc = any(re.search(r"\b(?:document|source|doc|code|standard)\b", x) and not re.search(r"\b(?:doc_?id|source_?id|value_?source)\b", x) for x in h)
         has_ref = any(re.search(r"\b(?:clause|section|ref|reference|article|para)\b", x) for x in h)
         has_req = any(re.search(r"\b(?:requirement|limit|value|criterion|criteria|rule|description)\b", x) for x in h)

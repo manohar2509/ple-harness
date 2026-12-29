@@ -840,7 +840,7 @@ class Limits:
       models = report["models"]
     except (taskbridge.TaskError, ValueError, KeyError, TypeError) as exc:
       await self.session.log(f"contact test could not run ({type(exc).__name__}): {str(exc)[:200]}")
-      return [], [], 0
+      return [], ["The contact test did not finish, so nothing is known about clashes: test the solids yourself."], 0
     self.contacts_report = report
     must, look, total = [], [], 0
     for m in models:
@@ -892,10 +892,13 @@ class Limits:
     if not LIMITS_CHECK or self.limits_off or self.tool_calls_run == 0:
       return False
     left = self.session.time_left()
-    if left is not None and left < LIMITS_MIN_SEC:
+    # with a contact test to run as well, a round needs its ten minutes on top
+    if left is not None and left < LIMITS_MIN_SEC + (600 if solids.applies(task_brief(self)) else 0):
       return False
     names = self.required_outputs()
     file_names = [n for n in names if not n.endswith("/")]
+    if not names and getattr(self, "mcp", None) and not LIMIT_WORDS.search(task_brief(self)):
+      return False  # work done in the applications, with no bound stated: there is nothing for a checker to test
     if file_names:
       return any(posixpath.splitext(n)[1].lower() not in LIMITS_PROSE for n in file_names)
     # Folder-only or unnamed deliverables: skip if prompt clearly asks only for a prose memo/letter/review
