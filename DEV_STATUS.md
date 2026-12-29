@@ -14,6 +14,10 @@ Then, still offline: the gaps in T01, T02, T05, T06 and T17, and cards T13 to T1
 commit. Parts left out: T13 has 8 tests of my own, not the research's T1-T32 list, which is not on this machine; T15's joint
 logic ran on stand-in objects only (no IFC library here); T18 has no ROW_RULES line, precision rule, input-file exclusion or
 20-instruction corpus; T21 reads no annex letters; T14 adds no outline. Not run on any model.
+
+29 December, after these commits: a second `kit check --cancel-test` on Gemini 4 Hydrogen (approved by the user, guard at
+$0.95, about $0.07) passed model, listen, smoke, MCP and cancel; the guard refused no call. It shows the harness starts and
+answers, not that any card changes a score.
 Each fix has a test that failed before it.
 
 - A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).
