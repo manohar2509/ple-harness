@@ -783,9 +783,10 @@ class Quality(Recheck):
     left = self.session.time_left()
     first = not self.finish_rounds
     items = []
-    if announces_work(text):
-      items.append("Your reply announces work that is still to be done: do it now with your tools.")
     self.missing_left = missing = await self.missing_outputs()
+    # a long final memo may end on what happens next: with every required file there, that is part of the answer
+    if announces_work(text) and (len(text) <= 1500 or missing):
+      items.append("Your reply announces work that is still to be done: do it now with your tools.")
     found = (await self.code_faults(kept=True))[:25]
     # one that has gone back twice running is the worker's choice, or a mistake of the check: it holds up nothing more
     self.faults_told = {f: self.faults_told.get(f, 0) for f in found}

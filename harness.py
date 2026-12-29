@@ -332,7 +332,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       if wrote:
         head, continued, thought_out = "", 0, 0
       if text and self.tool_calls_run and self.narrations < NARRATE_ROUNDS and announces_work(text) and (
-          left is None or left > FINISH_CHECK_MIN_SEC):
+          left is None or left > FINISH_CHECK_MIN_SEC) and (len(text) <= 1500 or await self.missing_outputs()):
         # a reply that only says what it will do next: it is not the answer, so send it on without
         # using up a finish round; preserve a fallback copy in case the next model call fails.
         self.narrations += 1

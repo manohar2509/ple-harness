@@ -68,7 +68,8 @@ LONG = 60000    # characters: longer reference documents hold few clauses that m
 MAX_OWN = 150000  # above this, treat as reference material even without standard keywords
 REF_STD = re.compile(
     r"(?:^|[/._ -])(?:ufc|ufgs|cfr|ecfr|asce|nfpa|ibc|imc|ipc|ashrae|ieee|faa|ansi|aisc|aci|astm|asme|awwa|osha|api|std"
-    r"|iso|iec|en|bs|eurocode|csa|ul|fm|smacna|aashto|sdi|sji|aisi|aws)(?:$|[/._ -]|\d)", re.I)
+    r"|iso|iec|en|bs|eurocode|csa|ul|fm|smacna|aashto|sdi|sji|aisi|aws)(?:$|[/._ -]|\d)"
+    r"|(?:^|[/._ -])(?-i:AS(?:/NZS)?|NZS|DIN|JIS|GB|IS|NBC)[ _.-]?\d", re.I)
 REF_DIR = re.compile(r"(^|/)(?:ref(?:erence)?s?|standards?|std|codes?|rules?|regulations?|statutes?)(/|$)", re.I)
 CLOSEST = 60    # clauses taken from each long document by the task's words
 READ = 6_000_000
@@ -79,8 +80,8 @@ SKIP = re.compile(r"(^|/)(outputs?|submission|templates?)(/|$)|" + BRIEF.pattern
 KIND = (r"Sec(?:tion)?\.?|Art(?:icle)?\.?|Clause|Note|Table|Fig(?:ure)?\.?|Appendix|App\.?|Response|Item|Part"
         r"|Paragraph|Para\.?|RFI|Detail|Sheet")
 NUMBER = r"(?:[A-Z]{1,2}[.-]?)?\d{1,4}(?:[.-]\d{1,3}){0,5}[a-z]?(?:\([a-zA-Z0-9]{1,4}\))*"
-HEAD = re.compile(r"^\s*[\[(*#|]*\s*(?:(?P<kind>\u00a7|(?i:" + KIND + r"))\s*[:#]?\s*)?(?P<id>" + NUMBER
-                  + r"|\([a-z0-9]{1,4}\)(?:\([a-z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
+HEAD = re.compile(r"^\s*(?:[\[*#|]|\((?![a-zA-Z0-9]{1,4}\)))*\s*(?:(?P<kind>\u00a7|(?i:" + KIND + r"))\s*[:#]?\s*)?(?P<id>" + NUMBER
+                  + r"|\([a-zA-Z0-9]{1,4}\)(?:\([a-zA-Z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
 DATE_ID = re.compile(r"(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})")
 SCI_ID = re.compile(r"\d+(?:\.\d+)?[eE]$")
 # "A.", "1.", "a." and roman "i."/"ii."/"iv." below an article, as specifications number them: 2.2.A.1.a
@@ -377,6 +378,7 @@ def clauses(text, standard=None):
         text = re.sub(r"^([ \t]*[A-Z]-\d{1,3}\.?)[ \t]*\n+[ \t]*(?!(?i:" + KIND + r")\s*\d)(?=[A-Z][^\n]*(?:\.[ \t]*$|(?:[ \t]+\S+){5}))",
                       r"\1  ", text, flags=re.M)
     found, now, path, above = [], None, ["", "", "", "", ""], ""
+    parent, inside = "", ["", "", ""]  # the numbered heading a bare "(A)", "(1)" or "(a)" stands under
     for line in text.split("\n"):
         if drawn and re.match(r"\[layer |Shapes, by layer:", line):  # a note ends with its layer
             found, now, above = found + [now] * bool(now), None, line
@@ -401,7 +403,20 @@ def clauses(text, standard=None):
             if now:
                 found.append(now)
             kind = m["kind"] if m["kind"] and m["kind"] != "\u00a7" else ""
-            now = [(kind + " " if kind else "") + m["id"], m["text"].strip()]
+            number = m["id"]
+            if number.startswith("("):
+                marks = re.findall(r"\([a-z0-9A-Z]{1,4}\)", number)
+                level = 0 if marks[0][1:-1].isupper() else 1 if marks[0][1:-1].isdigit() else 2
+                if parent and len(marks) == 1:
+                    inside[level:] = [number] + [""] * (2 - level)
+                    number = parent + "".join(inside)
+                elif parent:
+                    number = parent + number
+            elif re.search(r"\d[.-]\d", number):
+                parent, inside = re.sub(r"(?:\([a-zA-Z0-9]{1,4}\))+$", "", number), ["", "", ""]
+                for mark in re.findall(r"\([a-zA-Z0-9]{1,4}\)", number):
+                    inside[0 if mark[1:-1].isupper() else 1 if mark[1:-1].isdigit() else 2] = mark
+            now = [(kind + " " if kind else "") + number, m["text"].strip()]
             if re.fullmatch(r"\d{1,3}(?:[.-]\d{1,3}){1,4}", m["id"]) and real(m["id"], now[1]):
                 path = [m["id"], "", "", "", ""]
             elif re.fullmatch(r"[A-Z]{1,2}[.-]\d{1,3}(?:[.-]\d{1,3})*", m["id"]) and real(m["id"], now[1]):
@@ -431,6 +446,10 @@ for doc, text in own.items():
     drawn = text.startswith("DXF drawing")  # its notes fix what the work starts from, also those that set no limit
     fullest = {}
     for clause, words in clauses(text, standard=False):
+        if drawn:  # every block of notes numbers from 1: a second note "1" is another note
+            base, n = clause, 2
+            while clause in fullest and fullest[clause] != words:
+                clause, n = base + " [" + str(n) + "]", n + 1
         if len(words) > len(fullest.get(clause, "")):
             fullest[clause] = words  # keep the fullest occurrence, not a TOC stub
     ruled = {clause for clause, words in fullest.items() if has_rule(words)}
@@ -601,7 +620,7 @@ def command(text_dir: str, left_out: list[str], instruction: str) -> str:
 def note(counts: dict[str, int], use: str = "") -> str:
   """What the worker is told about the list, or "" when it is too short to help; `use`: what to do with it, in other words."""
   own, cited, words = (counts.get(k, 0) for k in ("project", "cited", "words"))
-  if own + cited + words < 5:
+  if own + cited + words < 1:
     return ""
   return (
       f"\n\nRequirements list: {LIST_PATH} holds the numbered clauses that set a requirement in the project's own documents"

@@ -212,7 +212,7 @@ class Listing(unittest.TestCase):
         "(b) tag every bundle with its heat number, at most 1 per tag.\n"
         "3.4 The change of the paragraph above applies to all 4 of the buildings on the site. /3/\n"
         "3-5 Anchors shall be 3/4 in.\n")})
-    self.assertEqual(["2.1", "2.2", "3.1", "3.2", "3.3", "(a)", "(b)", "3.4", "3-5"], self.ids(rows))
+    self.assertEqual(["2.1", "2.2", "3.1", "3.2", "3.3", "3.3(a)", "3.3(b)", "3.4", "3-5"], self.ids(rows))
     self.assertIn("specified in UFC 3-501-01. The overall calculation", rows[0]["text"])
     rows = self.rows({"criteria/E-02.pdf": (
         "6. Anchorage. The roof diaphragm shall be tied across its depth in accordance with ASCE/SEI 7-22\n"
@@ -328,7 +328,7 @@ class Listing(unittest.TestCase):
       self.assertFalse(clauses.applies(text), text)
 
   def test_the_note(self):
-    self.assertEqual(clauses.note({"project": 2, "cited": 0, "words": 1}), "")
+    self.assertEqual(clauses.note({"project": 0, "cited": 0, "words": 0}), "")  # a short list is shown
     note = clauses.note({"project": 40, "cited": 3, "words": 200})
     self.assertIn(clauses.LIST_PATH, note)
     self.assertIn("200 clauses of the long standards", note)
@@ -482,6 +482,28 @@ class Listing(unittest.TestCase):
                "Look up values in the criteria table before sizing.",
                "An entry in the compliance log mentions Tuesday."):
       self.assertFalse(clauses.applies(no), no)
+
+
+class Styles(unittest.TestCase):
+  """A bare "(A)" or "(1)" is numbered under the heading it stands below."""
+
+  setUp, rows = Listing.setUp, Listing.rows
+
+  def ids(self, text):
+    return {r["clause"] for r in self.rows({"project/spec.txt": text})}
+
+  def test_electrical_code_style(self):
+    found = self.ids("210.19 Conductors - Minimum Ampacity\n(A) Branch circuits shall not be less than 10 AWG.\n"
+                     "(1) General conductors shall carry at least 125 percent.\n(a) Where derated, the load shall not exceed 80 percent.\n"
+                     "(2) Range circuits shall be at least 40 amperes.\n250.122 Size of Grounding Conductors\n"
+                     "(A) General conductors shall not be smaller than shown.\n")
+    self.assertTrue({"210.19(A)", "210.19(A)(1)", "210.19(A)(1)(a)", "210.19(A)(2)", "250.122(A)"} <= found, found)
+
+  def test_eurocode_style(self):
+    found = self.ids("6.2.5 Bending moment\n(1) The design value shall not exceed the resistance.\n"
+                     "(2) The resistance shall be at least the moment.\n(3) Fastener holes may be ignored below 10 percent.\n"
+                     "6.2.6 Shear\n(1) The shear force shall not exceed the resistance.\n")
+    self.assertTrue({"6.2.5(1)", "6.2.5(2)", "6.2.5(3)", "6.2.6(1)"} <= found, found)
 
 
 class Register(unittest.TestCase):

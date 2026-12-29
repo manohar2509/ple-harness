@@ -73,7 +73,7 @@ class TheList(unittest.TestCase):
     self.assertTrue(all(i["worth"] < 1.0 for i in items[1:]))
 
   def test_a_rule_of_the_task_that_speaks_of_money_ranks_by_bound(self):
-    bound = ["The feeders carry no crew loads above 2 kN.", "At least 2 crews work 30 ft apart."]
+    bound = ["The feeders carry no rental loads above 2 kN.", "At least 2 rental units work 30 ft apart."]
     others = ["For each item (RFP 1.4) the labor and the estimate roll-up to total project cost.", "The bid must be priced."]
     items = listed(report(rules=bound + others), [], TASK)
     self.assertEqual(bound, [i["words"] for i in items])

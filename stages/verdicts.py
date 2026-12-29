@@ -60,7 +60,7 @@ METHOD = re.compile(
 # what is about money or working time says nothing of what is built
 MONEY = re.compile(
     r"\$|\b(?:usd|dollars?|costs?|pric(?:e|es|ed|ing)|mark-?ups?|profit|surety|bond (?:rates?|premium)|escalation|overhead (?:rate|percent)|wages?|labou?r|fringe"
-    r"|tax(?:es)?|mobili[sz]ation|surcharges?|crews?|man-?hours?|(?-i:MH)(?!-?\d)|contingency|rental|invoices?|subcontract\w*|payroll)\b", re.I)
+    r"|tax(?:es)?|mobili[sz]ation|surcharges?|man-?hours?|rental|invoices?|subcontract\w*|payroll)\b", re.I)
 PRICES = re.compile(r"\b(?:wages?|cost estimat\w*|fuel prices?|price lists?|pricing|rate schedule)\b", re.I)  # titles of papers on nothing else
 # what a line of the worker's checker says of the papers themselves is the file check's business
 PAPERS = re.compile(r"\b(?:files?|sheets?|columns?|headers?|rows?|register|workbook|formulas?|zip|reports?|template)\b", re.I)
