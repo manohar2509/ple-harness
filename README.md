@@ -242,7 +242,7 @@ More checks follow, each with its own rounds:
   - The list holds the task's own rules, the rows of the worker's register that limit or
     forbid something, each with the words of its clause, and what only the worker's checker
     knows. The most telling come first, 64 at most; the log says how many fell off. What is
-    about money stays off it. One limit is the harness's own: the parts of the delivery agree.
+    about money counts for half. One limit is the harness's own: the parts of the delivery agree.
   - The checker measures the delivery with its own scripts and fills in a table with a line
     for each bound: item, value, bound, verdict, the words that decide. It works results out
     by the method that the documents give, with nothing added: the worker and the note to it
@@ -288,9 +288,9 @@ The run also ends in these cases:
   nothing to fix, the run ends.
 - **No words.** A run that ends with no answer text gets a closing message,
   built by code, that lists the named files that exist.
-- **Time almost up.** Three minutes before the deadline (or a quarter of a short
-  task's time), any stream in flight is cut and one tool-free call asks for the
-  closing summary. Shell commands are capped so they end before that.
+- **Time almost up.** Five to six minutes before the deadline (less on a short
+  task), any stream in flight is cut and a closing call asks for the summary;
+  only if it calls tools or says nothing is a second one made with tools off. Shell commands are capped so they end before that.
 
 ### Streaming, retries and providers
 Every model call is streamed. The following are retried with backoff (5 s to

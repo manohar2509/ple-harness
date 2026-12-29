@@ -3,6 +3,8 @@
 from pathlib import Path
 import re
 import sys
+import asyncio
+from unittest.mock import patch
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -29,6 +31,44 @@ class Pieces(unittest.TestCase):
     before = "=== a.md\nsame\n=== b.md\nold\n"
     now = "=== a.md\nsame\n=== b.md\nnew\n"
     self.assertEqual(("=== b.md\nold\n", "=== b.md\nnew\n"), changed_files(before, now))
+
+
+class Delivered(unittest.TestCase):
+  def test_the_checker_hears_of_data_files_the_report_does_not_name(self):
+    from stages.recheck import Recheck
+    agent = Recheck.__new__(Recheck)
+    agent.limits_report = {"paths": ["/app/output/feeders.csv"]}
+    agent.tree_files = ["output/feeders.csv", "output/model.ifc", "output/memo.md"]
+    self.assertEqual("- /app/output/feeders.csv\n- output/model.ifc", agent.delivered())
+
+
+class ContactCache(unittest.TestCase):
+  def test_unchanged_models_are_not_tested_twice(self):
+    from stages.limits import Limits
+    ran = []
+
+    class Session:
+      async def exec(self, command, timeout=120):
+        ran.append(command)
+        return {"exit_code": 0, "output": "123 45 /app/a.ifc"}
+
+      async def read_file(self, path):
+        return b'{"models": []}'
+
+      async def log(self, text):
+        pass
+
+    async def placed():
+      return True
+
+    agent = Limits.__new__(Limits)
+    agent.session, agent.place_contact_test = Session(), placed
+    agent.gate_timeout, agent.root = (lambda s: s), (lambda: "/app")
+    with patch("stages.limits.task_brief", lambda a: ""), patch("stages.limits.solids.report_command", lambda *a: "RUN"):
+      asyncio.run(agent.contacts_open())
+      agent.contacts_report = agent.contacts_report or {"models": []}
+      asyncio.run(agent.contacts_open())
+    self.assertEqual(1, ran.count("RUN"))
 
 
 if __name__ == "__main__":

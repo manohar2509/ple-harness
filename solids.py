@@ -22,6 +22,7 @@ tests for contact of any size, and gives the worker the same program to run whil
 
 import re
 import shlex
+from snippets import MOVED_IN
 
 TOOL_PATH = "/tmp/ple_work/contacts.py"
 REPORT_PATH = "/tmp/ple_work/contacts.json"
@@ -258,31 +259,9 @@ def shown(path, given=()):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+''' + MOVED_IN + r'''
 def _moved_in(p, root, manifest):
-    if not manifest:
-        return False
-    files = manifest.get("files", {}) if isinstance(manifest, dict) else {}
-    try:
-        sz = os.path.getsize(p)
-        if sz > 20_000_000:
-            return False
-        rel = os.path.relpath(p, manifest.get("base") or root)
-        if rel.startswith(".."):
-            return False
-        was = files.get(rel)
-        if was is None:
-            return bool(manifest.get("complete"))
-        if was[0] != sz:
-            return True
-        import hashlib
-        h = hashlib.sha256()
-        with open(p, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                h.update(block)
-        return was[1] != h.hexdigest()
-    except OSError:
-        return False
-
+    return came_after_the_start(p, (manifest or {}).get("base") or root, manifest)
 
 def supplied(root, since, manifest=None):
     """The GlobalIds of the parts in the models the task supplied: how they meet is not the worker's doing."""

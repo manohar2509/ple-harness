@@ -49,7 +49,7 @@ class Lookups(unittest.TestCase):
     for nested in (True, False):
       root, manifest = self.layout(nested)
       names = {"os": os}
-      exec(embedded(script, ["_moved_in"]), names)
+      exec(embedded(script, ["came_after_the_start", "_moved_in"]), names)
       self.assertFalse(names["_moved_in"](os.path.join(root, "site.ifc"), root, manifest), nested)
       self.assertTrue(names["_moved_in"](os.path.join(root, "output.csv"), root, manifest), nested)
 
@@ -61,7 +61,7 @@ class Lookups(unittest.TestCase):
           root, manifest = self.layout(nested)
           names = {"os": os, "hashlib": __import__("hashlib"), "root": root, "start": manifest,
                    "start_files": manifest["files"]}
-          exec(embedded(script, ["digest", "moved_in"]), names)
+          exec(embedded(script, ["digest", "came_after_the_start", "moved_in"]), names)
           self.assertFalse(names["moved_in"](os.path.join(root, "site.ifc")))
           self.assertTrue(names["moved_in"](os.path.join(root, "output.csv")))
 

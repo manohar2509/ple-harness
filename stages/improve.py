@@ -32,6 +32,7 @@ import taskbridge
 from config import (IMPROVE, IMPROVE_ENOUGH_SEC, IMPROVE_GAIN, IMPROVE_LINE, IMPROVE_MIN_SEC, IMPROVE_MIN_SHARE, IMPROVE_NOTE, IMPROVE_ROUNDS,
                     PUT_BACK_NOTE, SCRATCH_DIR, START_MARK, VERSION_DIR)
 from stages.limits import Limits
+from snippets import MOVED_IN
 
 # Runs in the task container. argv: save, same or swap, then the task folder, the start mark, the
 # scratch folder, the folder of the saved version, the start manifest and the folder it was made in.
@@ -60,16 +61,9 @@ def _sha256(p):
             h.update(block)
     return h.hexdigest()
 
+''' + MOVED_IN + r'''
 def moved_in(p):
-    if not _start or os.path.getsize(p) > 20_000_000:
-        return False
-    rel = os.path.relpath(p, listed_from)
-    if rel.startswith(".."):
-        return False
-    was = _start_files.get(rel)
-    if was is None:
-        return bool(_start.get("complete"))
-    return was[0] != os.path.getsize(p) or was[1] != _sha256(p)
+    return came_after_the_start(p, listed_from, _start)
 
 def tree(top, written):
     """{path under `top`: size} of the files there; `written`: only those the run wrote or changed."""
@@ -130,7 +124,8 @@ def shipped(rel, start):
     return not start.get("complete") and not re.search(r"(?:^|/)(?:outputs?|submission|deliverables?)/", path)
 
 if action == "save":
-    print(json.dumps({"files": len(save(store))}))
+    made = save(store)
+    print(json.dumps({"files": len(made), "paths": sorted(made)[:60]}))
 elif action == "same":
     was, now = saved(), tree(root, True)
     print(json.dumps({"same": set(was) == set(now) and all(digest(os.path.join(root, r)) == was[r] for r in now)}))
@@ -191,7 +186,10 @@ class Improve(Limits):
                                        + f" <<'PLE_VERSION'\n{VERSION_SCRIPT}\nPLE_VERSION", self.gate_timeout(300))
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         raise ValueError(str(result.get("output", "")).strip()[-200:] or "it did not complete")
-      return json.loads(str(result.get("output", "")).strip().splitlines()[-1])
+      told = json.loads(str(result.get("output", "")).strip().splitlines()[-1])
+      if action == "save":
+        self.tree_files = told.get("paths") or []
+      return told
     except (taskbridge.TaskError, ValueError, IndexError) as exc:
       await self.session.log(f"versions: {action} did not work ({type(exc).__name__}): {str(exc)[:200]}")
       return None

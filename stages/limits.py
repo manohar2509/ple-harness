@@ -34,6 +34,7 @@ from config import (LIMITS_AGREE, LIMITS_ASK, LIMITS_BACK, LIMITS_CHECK, LIMITS_
                     LIMITS_PATH, LIMITS_PROSE, LIMITS_REPORT, LIMITS_ROUNDS, LIMITS_STILL, LIMITS_RUN_SEC, OBJECTIVE, START_MARK,
                     LIMIT_WORDS, SCORE_CUE)
 from core.util import unwrap, task_brief
+from snippets import MOVED_IN
 
 # Runs in the task container. argv: the task folder, the start mark, the checker, the seconds it
 # may take, where the report goes, the folder of text copies, the prose extensions (JSON), the task text.
@@ -59,16 +60,9 @@ def digest(path):
             h.update(block)
     return h.hexdigest()
 
+''' + MOVED_IN + r'''
 def moved_in(path):
-    if not start or os.path.getsize(path) > 20_000_000:
-        return False
-    name = os.path.relpath(path, start.get("base") or root)
-    if name.startswith(".."):
-        return False
-    was = start_files.get(name)
-    if was is None:
-        return bool(start.get("complete"))
-    return was[0] != os.path.getsize(path) or was[1] != digest(path)
+    return came_after_the_start(path, (start or {}).get("base") or root, start)
 
 report = {"state": "", "lines": 0, "fails": [], "left_out": [], "empty": [], "bad": [], "untested": [],
           "unquoted": [], "unread": [], "blind": False, "rewrote": [], "error": "", "files": [], "source": "", "output": "",
@@ -831,17 +825,24 @@ class Limits:
     """What the contact test finds in the delivered models: what must be settled, what is worth a look, and how many pairs."""
     if not await self.place_contact_test():  # written again: the worker may have changed its copy
       return [], [], 0
+    models_now = ""  # what the models hold: the same ones are not tested twice
     try:
-      result = await self.session.exec(
+      made = await self.session.exec(f"find {shlex.quote(self.root())} -type f -iname '*.ifc' -exec cksum {{}} + 2>/dev/null | sort", 120)
+      models_now = str(made.get("output", "")).strip() if made.get("exit_code", 0) == 0 else ""
+    except taskbridge.TaskError:
+      pass
+    cached = models_now and models_now == getattr(self, "contacts_key", "") and self.contacts_report
+    try:
+      result = {"exit_code": 0} if cached else await self.session.exec(
           solids.report_command(self.root(), START_MARK, task_brief(self)), self.gate_timeout(600))
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         raise ValueError(str(result.get("output", ""))[-200:] or "it did not complete")
-      report = json.loads((await self.session.read_file(solids.REPORT_PATH)).decode("utf-8", "replace"))
+      report = self.contacts_report if cached else json.loads((await self.session.read_file(solids.REPORT_PATH)).decode("utf-8", "replace"))
       models = report["models"]
     except (taskbridge.TaskError, ValueError, KeyError, TypeError) as exc:
       await self.session.log(f"contact test could not run ({type(exc).__name__}): {str(exc)[:200]}")
       return [], ["The contact test did not finish, so nothing is known about clashes: test the solids yourself."], 0
-    self.contacts_report = report
+    self.contacts_report, self.contacts_key = report, models_now
     must, look, total = [], [], 0
     for m in models:
       # joints of one run and members that bear on each other are designed, unless the task counts every contact

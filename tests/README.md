@@ -1,7 +1,8 @@
 # Tests
 
-They run the real `serve.py` and the real OpenAI client against a fake model
-server, with a real shell and real task-side scripts. No paid model or key;
+They run the real harness (`harness.Agent`) and the real OpenAI client against a
+fake model server, with a real shell and real task-side scripts; `test_protocol.py`
+runs the evaluator's protocol through `serve_forever`. No paid model or key;
 the scenarios use loopback HTTP/WebSocket servers.
 
 ```bash

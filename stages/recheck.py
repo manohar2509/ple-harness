@@ -235,7 +235,12 @@ class Recheck(Improve):
   def delivered(self) -> str:
     """The paths of the delivered files without the written reports, one to a line."""
     report = self.limits_report or {}
-    return "\n".join(f"- {path}" for path in report.get("paths") or report.get("files", []))
+    listed = list(report.get("paths") or report.get("files", []))
+    # and the data files that the saved copy of the run's work holds, which the checker's report may not name
+    listed += [p for p in getattr(self, "tree_files", [])
+               if re.search(r"(?i)\.(?:ifc|dxf|dwg|csv|xlsx|json|xml|geojson|inp)$", p)
+               and not any(str(have).endswith(p) for have in listed)]
+    return "\n".join(f"- {path}" for path in listed)
 
   def check_papers(self) -> str:
     """What every checker gets: the task, the paths of the delivered files and the workspace note."""

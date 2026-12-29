@@ -12,6 +12,7 @@ import re
 import shlex
 
 from intake import OLD_NAME
+from snippets import MOVED_IN
 
 # what one run of the code checks looks at: files, the size of a file, the members of a
 # zip; the rest is reported UNKNOWN
@@ -465,17 +466,10 @@ def digest(path):
             h.update(block)
     return h.hexdigest()
 
+''' + MOVED_IN + r'''
 def moved_in(path):
-    # an old time but not the file the task shipped with: copied or moved here
-    if not start or os.path.getsize(path) > 20_000_000:
-        return False
-    name = os.path.relpath(path, start.get("base") or root)
-    if name.startswith(".."):
-        return False
-    was = start_files.get(name)
-    if was is None:
-        return start["complete"]
-    return was[0] != os.path.getsize(path) or was[1] != digest(path)
+    return came_after_the_start(path, (start or {}).get("base") or root, start)
+
 PLACEHOLDER = re.compile(
     r"\bTODO\b|\bTBD\b|\bTBA\b|\bto be (?:determined|advised|completed)\b|\bFIXME\b|lorem ipsum|\bX{3,}\b(?!-?\d)|\[(?:insert|add|your|name|date|tbd)\b[^\]\n]{0,40}\]"
     r"|<(?:insert|your|name|date|value|placeholder)[^<>\n]{0,40}>", re.I)
