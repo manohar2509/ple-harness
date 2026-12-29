@@ -389,13 +389,12 @@ EVENTS_PATH = "/tmp/ple_work/events.jsonl"
 # how many documents the workspace scan names as key, with their matching lines
 KEY_DOCS = 12
 NOTE_CHARS = 40_000 if WIDE else 18_000  # the longest list of the workspace that the model is given
-# A long document (over REFERENCE_CHARS characters of text) or one in a folder
-# of standards, codes, criteria or references is reference material: the model
-# searches it for the clauses it needs rather than reading it whole.
+# Reference material is what the document is, not where it is filed or how long it is: a published standard
+# (its title or file name starts with the body and number) or a file in a library of standards. The model
+# searches such a file. A long project document (over REFERENCE_CHARS characters) is read section by section.
 REFERENCE_CHARS = 60000
 REFERENCE_FOLDERS = re.compile(
-    r"(?:^|/)(?:library|libraries|standards?|codes?|criteria|references?|regulations?|cfr|"
-    r"manuals?|handbooks?|guides?|guidance|public[_ -]?(?:docs|documents|standards))(?:/|$)", re.I)
+    r"(?:^|/)(?:library|libraries|standards?|cfr|regulations?|public[_ -]?(?:docs|documents|standards))(?:/|$)", re.I)
 # documents are ranked by the task's terms per this many characters of text, so a
 # long regulation that mentions every term ranks below a short project document
 RANK_NORM_CHARS = 20000
@@ -487,13 +486,19 @@ _QUANTITY = (r"(?:costs?|prices?|weight|tonnage|mass|lengths?|routes?|paths?|qua
 _OPT_QUANTITY = (r"(?:" + _QUANTITY[3:-1] + r"|life[- ]?cycle|npv|lcoe|emissions?|fuel|waste|downtime|throughput|yield)")
 _SAME_SENTENCE = r"(?:[^.;\n]|\.(?=\d))"
 OBJECTIVE = re.compile(
-    rf"\b(?:minimi[sz]|maximi[sz])(?:e|es|ing)\b{_SAME_SENTENCE}{{0,90}}?\b{_OPT_QUANTITY}\b"
+    rf"\b(?:minimi[sz]|maximi[sz]|optimi[sz])(?:e|es|ing|ed)\b{_SAME_SENTENCE}{{0,90}}?\b{_OPT_QUANTITY}\b"
     r"|\bas (?:short|light|cheap|low|small|compact|economical|few)(?:ly)? as (?:is )?(?:practica\w+|possible|reasonabl\w+)"
     rf"|\b(?:lowest|least|cheapest|smallest|shortest|highest|greatest)[- ](?:[\w*-]+ ){{0,3}}?\**{_QUANTITY}\b"
     rf"|\b(?:cheap|light|short|small|low|high)(?:er|est)\b(?! bound){_SAME_SENTENCE}{{0,90}}\b(?:scores?|wins?|prefer\w*|credit\w*|better|best)\b"
     rf"|\b(?:divided by|ratio of)\b{_SAME_SENTENCE}{{0,60}}?\b(?:costs?|prices?|weight|tonnage|mass|lengths?)\b"
     r"|\bobjective (?:credit|score|function|value|term)\b"
+    rf"|\b(?:ranked|judged|scored) (?:by|on)\b{_SAME_SENTENCE}{{0,60}}?\b{_OPT_QUANTITY}\b"
+    r"|\bproportional to [A-Za-z_]+ ?/ ?[A-Za-z_]+"
     r"|\bmin\(1(?:\.0)?,[^()\n]{1,60}/ ?[A-Za-z_][^()\n]{0,60}\)", re.I)
+LIMIT_WORDS = re.compile(r"\b(?:shall|must|not exceed|at most|at least|satisf\w+|governs?)\b", re.I)
+SCORE_CUE = re.compile(
+    r"\bscor\w+|\bcredit|\brank\w*|\bwins?\b|\bobjective\b|\bbetter\b|\bmin\(1|\bproportional to\b|\boptimi[sz]|\bminimi[sz]|\bmaximi[sz]"
+    r"|\bas \w+ as (?:is )?(?:practica|possible|reasonabl)|\b(?:lowest|least|cheapest)[- ](?:[\w-]+ ){0,3}?(?:cost|price|weight|tonnage)", re.I)
 # how the worker's limits checker prints the total of the delivered design (stages/limits.py reads it)
 OBJECTIVE_LINE = '{{"objective": "what the task counts", "value": 1234.5, "unit": "m", "better": "lower"}}'
 

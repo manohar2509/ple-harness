@@ -31,7 +31,8 @@ from intake import OLD_NAME
 import solids
 import taskbridge
 from config import (LIMITS_AGREE, LIMITS_ASK, LIMITS_BACK, LIMITS_CHECK, LIMITS_FORM, LIMITS_MIN_SEC, LIMITS_MOST, LIMITS_OBJECTIVE,
-                    LIMITS_PATH, LIMITS_PROSE, LIMITS_REPORT, LIMITS_ROUNDS, LIMITS_STILL, LIMITS_RUN_SEC, OBJECTIVE, START_MARK)
+                    LIMITS_PATH, LIMITS_PROSE, LIMITS_REPORT, LIMITS_ROUNDS, LIMITS_STILL, LIMITS_RUN_SEC, OBJECTIVE, START_MARK,
+                    LIMIT_WORDS, SCORE_CUE)
 from core.util import unwrap
 
 # Runs in the task container. argv: the task folder, the start mark, the checker, the seconds it
@@ -741,7 +742,8 @@ def scored_quantity(instruction: str, most: int = 3) -> list[str]:
   found = []
   for sentence in re.split(r"(?<=[.;!?])[*_)\"]*\s+|\n+", unwrap(instruction)):
     m = OBJECTIVE.search(sentence)
-    if m:
+    # "the smallest size that satisfies ..." and "the highest velocity shall not exceed ..." are limits, not scores
+    if m and (not LIMIT_WORDS.search(sentence) or SCORE_CUE.search(sentence)):
       sentence = " ".join(sentence.split()).strip("*#-> ")
       if len(sentence) > 320:  # the part around the words that matter
         at = max(0, sentence.find(" ".join(m.group(0).split())) - 120)

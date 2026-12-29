@@ -479,6 +479,16 @@ def project_scopes(paths: list[str], instruction: str) -> tuple[dict[str, set[st
   return scopes, hints
 
 
+# a title or file name that starts with the body and number of a published standard
+STANDARD_ID = re.compile(
+    r"^\W{0,3}(?:ASCE(?:/SEI)?|ACI|AISC|ASTM|ASHRAE|ASME|AWS|AWWA|IEEE|NFPA|NEC|IBC|IECC|IEC|ISO|EN|BS|API|ANSI|TIA|UL|FM|UFC|UFGS|"
+    r"AASHTO|SMACNA|CSA|DIN|JIS|AS/NZS|[0-9]{1,2}[ _]?CFR)(?![A-Za-z])[ _.-]{0,3}(?:Std[ _.]*)?[A-Z]?[0-9]")
+def is_standard(d: dict[str, Any], libraries: Any) -> bool:
+  """Whether a document is a published standard or lies in a library of them."""
+  names = (str(d.get("title") or ""), posixpath.basename(d["path"]))
+  return any(STANDARD_ID.match(name) for name in names) or bool(libraries.search(d["path"]))
+
+
 class Intake:
   """What the scan found, and which of those documents the model has opened."""
 
@@ -566,7 +576,8 @@ class Intake:
       d["named"] = any(self.named_path(p) for p in [d["path"]] + list(d.get("copies") or []))
       chars = max(int(d.get("chars") or 0), 1)
       d["rank"] = d["score"] * (min(1.0, math.sqrt(rank_chars / chars)) if rank_chars else 1.0)
-      d["reference"] = bool(reference) and (chars > reference[0] or bool(reference[1].search(d["path"])))
+      d["reference"] = bool(reference) and not d["named"] and is_standard(d, reference[1])
+      d["long"] = bool(reference) and not d["reference"] and chars > reference[0]
     ranked = sorted(self.docs, key=lambda d: (not d["named"], -d["rank"]))
     def relevant(d):
       if d["named"]:
@@ -622,7 +633,7 @@ class Intake:
     ]
     # a key document already shown whole (the preflight's task.md) is named, not quoted again
     hits = "\n".join(
-        ("- [reference: search it] " if d.get("reference") else "- ")
+        ("- [reference: search it] " if d.get("reference") else "- [long: read by section] " if d.get("long") else "- ")
         + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}. Matching lines:\n"
         f"{d['passage']}"
         for d in self.key if d["path"] not in self.opened
