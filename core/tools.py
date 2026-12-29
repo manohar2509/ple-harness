@@ -481,7 +481,10 @@ class MCPServer(taskbridge.MCPClient):
     Returns:
       Formatted text output (prefixed with `error: ` if `isError` is set).
     """
-    reads = is_read_only(next((t for t in getattr(self, "tools", []) if t.get("name") == name), {"name": name}))
+    tool = next((t for t in getattr(self, "tools", []) if t.get("name") == name), {"name": name})
+    hints = tool.get("annotations")
+    # sent again after a passing failure: a read, or a change that the server says is the same when repeated
+    reads = is_read_only(tool, arguments) or (isinstance(hints, dict) and hints.get("idempotentHint") is True)
     for attempt in range(2 if reads else 1):
       try:
         result = await self.call_tool(name, arguments)

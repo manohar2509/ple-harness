@@ -347,11 +347,11 @@ class ProtocolBudgetGatewayFixes(unittest.TestCase):
     for name in mutators:
       t = {"name": name}
       self.assertFalse(is_read_only(t), name)
-      self.assertFalse(taskbridge.MCPClient._is_read_only_tool(t), name)
+      self.assertFalse(taskbridge.is_read_only(t), name)
     for name in ["download_file", "openproject_get_work_package", "jira_comment_list", "docs_file_read"]:
       t = {"name": name}
       self.assertTrue(is_read_only(t), name)
-      self.assertTrue(taskbridge.MCPClient._is_read_only_tool(t), name)
+      self.assertTrue(taskbridge.is_read_only(t), name)
     # 2-key read data record with "error" field is content, not failure
     self.assertEqual("", reported_failure({"structuredContent": {"id": 1, "error": "timeout"}}, reads=True))
 

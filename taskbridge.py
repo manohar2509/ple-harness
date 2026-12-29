@@ -54,6 +54,8 @@ import urllib.parse
 from websockets.asyncio.server import serve as _ws_serve
 from websockets.exceptions import ConnectionClosed
 
+from classify import is_read_only
+
 # Limits the evaluator enforces (docs/protocol.md). It counts a message past one
 # of them as malformed, or closes the connection.
 MAX_FRAME = 16 << 20  # one message, in either direction
@@ -1127,60 +1129,6 @@ class MCPClient:
     self.catalog_tools: list[dict[str, Any]] = []
     self._needs_reinit = False
 
-  @staticmethod
-  def _is_read_only_tool(tool: dict[str, Any]) -> bool:
-    """Stdlib-only read-only check so taskbridge.py has no dependency on core/."""
-    ann = tool.get("annotations")
-    hint = ann.get("readOnlyHint") if isinstance(ann, dict) else None
-    if isinstance(hint, bool):
-      return hint
-    name = str(tool.get("name") or "")
-    if re.search(
-        r"(?:^|[_-])(?:check[_-]?in|check[_-]?out|sign[_-]?in|sign[_-]?out"
-        r"|log[_-]?in|log[_-]?out|opt[_-]?in|opt[_-]?out|clock[_-]?in|clock[_-]?out)(?:$|[_-])",
-        name, re.I,
-    ):
-      return False
-    low = [w.lower() for w in re.findall(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])", name)]
-    if not low:
-      return False
-    read_words = frozenset({
-        "get", "list", "search", "find", "read", "query", "describe", "show",
-        "fetch", "check", "view", "lookup", "count", "status", "preview", "browse",
-        "inspect", "calculate", "compute", "validate", "verify", "download",
-    })
-    write_words = frozenset({
-        "send", "create", "add", "insert", "update", "edit", "write", "delete",
-        "remove", "close", "submit", "post", "put", "patch", "reply", "forward",
-        "upload", "move", "copy", "set", "mark", "assign", "approve", "reject",
-        "save", "cancel", "archive", "rename", "merge", "run", "execute", "apply",
-        "import", "append", "replace", "clear", "reset", "publish", "invite", "share",
-        "lock", "unlock", "commit", "push", "stage", "sign", "book", "order", "pay",
-        "charge", "transfer", "trigger", "start", "stop", "restart", "enable", "disable",
-        "install", "deploy", "schedule", "claim", "release", "grant", "revoke",
-        "tag", "label", "flag", "pin", "star", "restore", "convert", "generate", "render",
-        "build", "compile", "train", "sync", "refresh", "retry", "resolve", "complete",
-        "manage", "modify", "change", "format", "store", "drop", "purge", "wipe", "erase",
-        "destroy", "notify", "persist", "attach", "detach", "clone", "fork", "duplicate",
-        "confirm", "allocate", "finalize", "escalate", "dismiss", "upsert", "acknowledge",
-        "mkdir", "export", "repair", "fix", "clean", "adjust", "toggle",
-        "vote", "rate", "subscribe", "unsubscribe", "pause", "resume", "abort", "kill",
-        "terminate", "refund", "redeem", "reserve", "renew", "activate", "deactivate",
-        "reopen", "revert", "rollback", "extract", "unzip", "backup", "migrate", "seed",
-    })
-    ambig_verbs = frozenset({"record", "log", "file", "comment", "issue", "open", "link"})
-    if any(w in write_words for w in low):
-      return False
-    if low[0] in ambig_verbs:
-      return False
-    if len(low) >= 2 and low[0] not in read_words and low[1] in ambig_verbs:
-      if len(low) < 3 or low[2] not in (read_words - {"status", "check", "preview"}):
-        return False
-    for i in range(1, len(low)):
-      if low[i] in ambig_verbs and low[i - 1] in ("and", "then"):
-        return False
-    return any(w in read_words for w in low)
-
   async def rpc(
       self,
       method: str,
@@ -1216,7 +1164,7 @@ class MCPClient:
       tname = params.get("name")
       tool = next((t for t in self.catalog_tools if t.get("name") == tname), None)
       if tool is not None:
-        is_read = self._is_read_only_tool(tool)
+        is_read = is_read_only(tool, params.get("arguments"))
     message = {
         "jsonrpc": "2.0",
         "method": method,

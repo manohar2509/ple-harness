@@ -442,7 +442,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       tool_def = self.mcp[mcp_name][1]
       if "download" in str(tool_def.get("name", "")).lower():
         return False
-      return is_read_only(tool_def)
+      return is_read_only(tool_def, args if name in self.mcp else args.get("arguments"))
     return False
 
   def repeat_note(self, name: str, args: Any, result: str) -> str:
