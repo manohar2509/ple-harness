@@ -9,6 +9,11 @@ It shows that Gemini takes the tool list for a one-tool application with no para
 Later on 29 December, offline and after that check (so not part of it): a hash-pinned requirements.lock and an import test
 (T10, without renaming the entry); one read/write classifier in classify.py (T12); prompt cleanup (T17); purpose labels on
 model calls (T27 item 6 only). 47 suites pass. The image builds. Not run on any model.
+
+Then, still offline: the gaps in T01, T02, T05, T06 and T17, and cards T13 to T16, T18 and T20 to T22, each in its own
+commit. Parts left out: T13 has 8 tests of my own, not the research's T1-T32 list, which is not on this machine; T15's joint
+logic ran on stand-in objects only (no IFC library here); T18 has no ROW_RULES line, precision rule, input-file exclusion or
+20-instruction corpus; T21 reads no annex letters; T14 adds no outline. Not run on any model.
 Each fix has a test that failed before it.
 
 - A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).
