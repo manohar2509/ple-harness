@@ -645,6 +645,14 @@ class Tools:
       self.rekey_view(result, tagged)
     return tagged
 
+  def named_spills(self) -> set[str]:
+    """The saved command outputs that a message of the conversation names."""
+    found: set[str] = set()
+    for m in getattr(self, "messages", []):
+      if isinstance(m.get("content"), str):
+        found.update(re.findall(r"cmd_[\w-]+\.txt", m["content"]))
+    return set(sorted(found)[-200:])
+
   async def dispatch_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.
 
@@ -941,7 +949,7 @@ class Tools:
           "        h = f.read(half_b).decode('utf-8', 'replace')\n"
           "        f.seek(max(0, sz - half_b))\n"
           "        t = f.read(half_b).decode('utf-8', 'replace')\n"
-          "    sys.stdout.write(f'{h}\\n[... {sz} bytes total; full output saved to {path} ...]\\n{t}')\n"
+          "    sys.stdout.write(f'{h}\\n[... {sz} bytes total; full output saved to {path}; read_file it for the rest ...]\\n{t}')\n"
           "else:\n"
           "    data = open(path, 'rb').read()\n"
           "    text = data.decode('utf-8', 'replace').replace('\\r\\n', '\\n')\n"
@@ -956,7 +964,7 @@ class Tools:
           "            while tail_c > 1000 and len(text[-tail_c:].encode('utf-8')) > byte_cap - len(text[:half_c].encode('utf-8')): tail_c = int(tail_c * 0.8)\n"
           "            h, t = text[:half_c], text[-tail_c:]\n"
           "            cut = max(0, len(text) - len(h) - len(t))\n"
-          "            sys.stdout.write(f'{h}\\n[... {cut} characters cut; full output saved to {path} ...]\\n{t}')\n"
+          "            sys.stdout.write(f'{h}\\n[... {cut} characters cut; full output saved to {path}; read_file it for the rest ...]\\n{t}')\n"
           "        else:\n"
           "            head, used_h, used_hb = [], 0, 0\n"
           "            for l in lines:\n"
@@ -977,9 +985,10 @@ class Tools:
           "                sys.stdout.write('\\n')\n"
           "            if tail:\n"
           "                sys.stdout.write('\\n'.join(tail))\n"
-          "# Prune oldest spilled cmd_*.txt files if cumulative size exceeds 100 MB.\n"
+          "# Prune oldest spilled cmd_*.txt files if cumulative size exceeds 100 MB, but none that the conversation names.\n"
+          f"keep = {self.named_spills()!r}\n"
           "try:\n"
-          "    cmds = sorted(((os.path.getmtime(p), os.path.getsize(p), p) for p in glob.glob(os.path.join(os.path.dirname(path), 'cmd_*.txt')) if p != path))\n"
+          "    cmds = sorted(((os.path.getmtime(p), os.path.getsize(p), p) for p in glob.glob(os.path.join(os.path.dirname(path), 'cmd_*.txt')) if p != path and os.path.basename(p) not in keep))\n"
           "    total = sz + sum(s for _, s, _ in cmds)\n"
           "    for _, s, p in cmds:\n"
           "        if total <= 100_000_000: break\n"
@@ -989,7 +998,7 @@ class Tools:
           "__PLE_CLIP__\n"
           "    else\n"
           f"      head -c {max(2000, min((READ_CHARS - 1000) // 2, 29000))} \"$__ple_out\"\n"
-          "      printf '\\n[... %s bytes cut; full output saved to %s ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
+          "      printf '\\n[... %s bytes cut; full output saved to %s; read_file it for the rest ...]\\n' \"${__ple_sz:-?}\" \"$__ple_out\"\n"
           f"      tail -c {max(2000, min((READ_CHARS - 1000) // 2, 29000))} \"$__ple_out\"\n"
           "    fi\n"
           "  fi\n"

@@ -712,12 +712,12 @@ class Gateway:
       return False  # the size is the trouble: another shape would not help
     rung = getattr(self, "ladder_rung", 0)
     native = [t for t in self.tools if t.get("function", {}).get("name") in getattr(self, "mcp", {})]
-    if rung < 1 and native:
-      self.ladder_rung, step = 1, "native task functions dropped; mcp_find and mcp_call reach them"
-      self.tools = [t for t in self.tools if t not in native]
-    elif rung < 2:
-      self.ladder_rung, step = 2, "optional request fields dropped"
+    if rung < 1:
+      self.ladder_rung, step = 1, "optional request fields dropped"
       self.stream_options_off, self.token_limit, self.effort = True, "max_tokens", {}
+    elif rung < 2 and native:
+      self.ladder_rung, step = 2, "native task functions dropped; mcp_find and mcp_call reach them"
+      self.tools = [t for t in self.tools if t not in native]
     elif rung < 3 and any(m.get("role") == "assistant" for m in self.messages):
       self.ladder_rung, step, self.flat_history = 3, "earlier turns sent as a plain record", True
     else:

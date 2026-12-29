@@ -860,6 +860,8 @@ class Quality(Recheck):
         self.addenda.append(text)
       self.session.final_message = "\n\n".join([full.rstrip()] + self.addenda)
     else:
+      if len(full) >= 600 and len(text) >= 600 and text != full and self.tool_calls_run > self.full_at and not getattr(self, "before_review", ()):
+        self.before_review = ("", full)  # a rewrite after more work: compared once for answers it took back
       self.addenda_to, self.addenda = "", []
       self.full_answer = self.session.final_message = text
       self.full_at = self.tool_calls_run

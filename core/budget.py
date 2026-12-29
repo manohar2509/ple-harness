@@ -174,6 +174,6 @@ class Budget:
       self.closing = False
     if not text:
       self.termination_reason = "the closing summary could not be completed before stopping"
-    if text and full and len(text) < len(full):  # a short summary adds to the complete answer, never replaces it
+    if text and full and full not in text and (len(full) >= 600 or len(text) < len(full)):  # the summary adds to the complete answer, never replaces it
       return self.session.final_message.rstrip() + "\n\n" + text
     return text or self.session.final_message

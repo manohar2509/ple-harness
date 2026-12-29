@@ -20,7 +20,10 @@ rate = next((r for k, r in RATES.items() if k in hint), None)
 
 calls = defaultdict(lambda: defaultdict(float))
 tools = defaultdict(lambda: [0, 0.0, 0])
+failed = []  # optional stages and loop passes that raised: each is a bug to read
 for line in open(sys.argv[1], errors="replace"):
+  if re.search(r"stage \w+ failed: |internal error \(\d+\): ", line):
+    failed.append(line.strip()[:200])
   m = re.search(r"call \d+ (\w+): prompt (\d+), cached (\d+).*?, out (\d+), effort (\S+), finish (\S+), ([\d.]+)s", line)
   if m:
     who = m.group(1)
@@ -44,3 +47,6 @@ for who, c in calls.items():
   print(f"{who:8} {int(c['n']):4} calls  prompt {int(c['prompt']):9}  cached {int(c['cached']):9} ({share:.0f}%)  out {int(c['out']):7}  {c['seconds']:.0f}s{usd}")
 for name, (n, secs, errs) in sorted(tools.items()):
   print(f"tool {name:18} {n:4} calls  {secs:7.1f}s  {errs} error(s)")
+print(f"stage failures: {len(failed)}")
+for line in failed[:20]:
+  print("  " + line)

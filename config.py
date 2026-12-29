@@ -514,7 +514,7 @@ and its governing documents, and the steps left.
 - Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
 checked. Where the task, or else they, give the method for a result (a model, a formula, the parts it counts), report \
 what it gives, with nothing added or left out: an effect that you think it misses is a second number, named as yours. \
-Invent no clauses or tables. A named but unsupplied standard may be recalled, marked so; project-printed item figures override recalled tables. \
+Invent no clause or table. A named but unsupplied standard may be recalled, marked so; project-printed item figures override recalled tables. \
 Time a sample before slow scripts (timeout_sec<=600). \
 Never invent a value or leave a placeholder, TODO or blank in a deliverable.
 - Write each deliverable early, exactly where and in the format the task asks (for a zip, its member names and \
@@ -555,8 +555,8 @@ bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it 
 the source's exact words that allow it). The rules in the task's own text count too: how it says the \
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
 where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
-that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; keep 3 % room on estimates and \
-measurements, and a gap between solids. Check every stage/state and all \
+that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; give estimates and \
+measurements 3 % room, solids a gap. Check every stage/state and all \
 governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
