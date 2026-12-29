@@ -79,10 +79,10 @@ BRIEF = re.compile(r"(^|/)(?:(?:task|instructions?)(?:\.(?:md|txt|rst|pdf|docx?)
 SKIP = re.compile(r"(^|/)(outputs?|submission|templates?)(/|$)|" + BRIEF.pattern, re.I)
 
 KIND = (r"Sec(?:tion)?\.?|Art(?:icle)?\.?|Clause|Note|Table|Fig(?:ure)?\.?|Appendix|App\.?|Response|Item|Part"
-        r"|Paragraph|Para\.?|RFI|Detail|Sheet")
+        r"|Paragraph|Para\.?|RFI|Detail|Sheet|Annex")
 NUMBER = r"(?:[A-Z]{1,2}[.-]?)?\d{1,4}(?:[.-]\d{1,3}){0,5}[a-z]?(?:\([a-zA-Z0-9]{1,4}\))*"
 HEAD = re.compile(r"^\s*(?:[\[*#|]|\((?![a-zA-Z0-9]{1,4}\)))*\s*(?:(?P<kind>\u00a7|(?i:" + KIND + r"))\s*[:#]?\s*)?(?P<id>" + NUMBER
-                  + r"|\([a-zA-Z0-9]{1,4}\)(?:\([a-zA-Z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
+                  + r"|(?<=Annex )[A-Z]\b|\([a-zA-Z0-9]{1,4}\)(?:\([a-zA-Z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
 DATE_ID = re.compile(r"(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})")
 SCI_ID = re.compile(r"\d+(?:\.\d+)?[eE]$")
 # "A.", "1.", "a." and roman "i."/"ii."/"iv." below an article, as specifications number them: 2.2.A.1.a

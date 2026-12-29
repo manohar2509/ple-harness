@@ -1710,7 +1710,7 @@ def audit_register_rows(path, rows, label, early=0):
     still = open_clauses([(cell_of(row, d), cell_of(row, c)) for _, row in body]) if c is not None else []
     if early:  # the first list: the project's own clauses and those that it cites
         still = [r for r in still if r.get("why") in ("project", "cited")]
-    if still and early < 2:
+    if still and early < 2 and not REG_RULES.get("precision"):
         ranked = closest(still, [(cell_of(row, d), cell_of(row, c)) for _, row in body], len(still))
         try:
             with open(OPEN_LIST, "w", encoding="utf-8") as f:
@@ -2801,6 +2801,10 @@ WHOLE_ROW = re.compile(
     r"|\brow (?:with|that has|that holds) (?:any|one|a single|an?) (?:incorrect|wrong|contradict\w+) (?:value|number|figure|entry)\b[^.;]{0,60}?\bfails?\b", re.I)
 
 
+PRECISION = re.compile(r"(?i)\bvoid(?:ed|s)?\b.{0,60}\bbelow\b|\bprecision\b.{0,40}\b(?:below|under|less than)\b"
+                       r"|\b(?:fewer|less) than \d+ ?(?:%|percent)\b.{0,60}\brows?\b.{0,30}\bcorrect\b")
+
+
 def register_rules(instruction: str) -> dict[str, int]:
   """What the task publishes about its register: the rows it reads, the clauses and numbers one row may carry, whether a
   row may name only one document, whether one wrong number costs the whole row, and whether the document cell is to hold
@@ -2821,6 +2825,8 @@ def register_rules(instruction: str) -> dict[str, int]:
     if rows:
       rules["rows"] = int(rows.group(1) or rows.group(2) or rows.group(3))
   sentences = re.split(r"(?<=[.;!?])\s+", text)
+  if any(re.search(r"(?i)\b(?:register|matrix|rows?)\b", s) and PRECISION.search(s) for s in sentences):
+    rules["precision"] = 1  # wrong rows cost the whole register: more of them are not asked for
   for sent in sentences:
     if not re.search(r"\b(?:row|rows|register|matrix|entry|entries|record)\b", sent, re.I):
       continue

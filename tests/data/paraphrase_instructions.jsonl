@@ -1,0 +1,20 @@
+{"text": "Write `output/summary.txt` with your findings.", "outputs": ["output/summary.txt"], "rules": {}}
+{"text": "Produce `output/calc.xls` showing each load case.", "outputs": ["output/calc.xls"], "rules": {}}
+{"text": "Produce `output/model.ifc` (IFC4 is the default schema).", "outputs": ["output/model.ifc"], "rules": {}}
+{"text": "Save the schedule to `output/schedule.csv`.", "outputs": ["output/schedule.csv"], "rules": {}}
+{"text": "Deliver `output/memo.docx` to the owner.", "outputs": ["output/memo.docx"], "rules": {}}
+{"text": "Create `output/layout.dxf` for the plant room.", "outputs": ["output/layout.dxf"], "rules": {}}
+{"text": "Export the drawing as `output/plan.pdf`.", "outputs": ["output/plan.pdf"], "rules": {}}
+{"text": "Write `output/results.json` and `output/report.md`.", "outputs": ["output/results.json", "output/report.md"], "rules": {}}
+{"text": "Submit `output/takeoff.xlsx`.", "outputs": ["output/takeoff.xlsx"], "rules": {}}
+{"text": "Generate `output/site.geojson` with every borehole.", "outputs": ["output/site.geojson"], "rules": {}}
+{"text": "Your answer goes in `output/check.py`.", "outputs": ["output/check.py"], "rules": {}}
+{"text": "Prepare `output/slides.pptx` for the review.", "outputs": ["output/slides.pptx"], "rules": {}}
+{"text": "Write `output/figure.svg` of the pump curve.", "outputs": ["output/figure.svg"], "rules": {}}
+{"text": "A row with any incorrect value fails as a whole.", "outputs": [], "rules": {"whole": 1}}
+{"text": "Only the first 120 rows are read.", "outputs": [], "rules": {"rows": 120}}
+{"text": "The register is limited to 80 entries.", "outputs": [], "rules": {"rows": 80}}
+{"text": "Each register row names only one document.", "outputs": [], "rules": {"documents": 1}}
+{"text": "A row cites at most 3 clauses and at most 8 numbers.", "outputs": [], "rules": {"clauses": 3, "numbers": 8}}
+{"text": "The register is voided if precision falls below 0.60.", "outputs": [], "rules": {"precision": 1}}
+{"text": "A score is zero when fewer than 60% of your register rows are correct.", "outputs": [], "rules": {"precision": 1}}
