@@ -241,7 +241,10 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         if isinstance(exc, OutOfTokens):
           await self.session.log(f"token budget: {exc}")
           return await self._exit(await self.finish("The token limit of this task is almost used up."))
-        return await self._exit(await self.finish("Time is almost up, and the model is not answering."))
+        answer = await self.finish("Time is almost up, and the model is not answering.")
+        if not answer and not self.output_reported and not any(m["role"] == "assistant" for m in self.messages):
+          raise  # no reply ever came: an error lets the evaluator run the task again
+        return await self._exit(answer)
       except CutOff:  # what it streamed is the answer if the summary call fails too
         if not self.session.final_message and narration_fallback:
           self.session.final_message = narration_fallback

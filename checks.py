@@ -243,8 +243,16 @@ _UNIT_BASE = {
 }
 _TEMP_UNITS = {"c", "\u00b0c", "degc", "f", "\u00b0f", "degf", "k"}
 _DELTA_TEMP = re.compile(r"\b(?:rise|drop|delta|\u0394|change|diff(?:erence)?|increase|decrease|gradient|range)\b", re.I)
+# the units that only their letters' case tells apart
+_CASED = {"mW": ("power", 0.001), "MW": ("power", 1e6), "mV": ("volt", 0.001), "MV": ("volt", 1e6), "mA": ("curr", 0.001),
+          "MA": ("curr", 1e6), "mPa": ("press", 0.001), "MPa": ("press", 1e6)}
+_UNIT_BASE.update(_CASED)
+_UNIT_BASE.update({"mm3": ("vol", 1e-9), "cm3": ("vol", 1e-6)})
 def _norm_unit(unit):
-    u = str(unit or "").lower().strip().replace("\u00b2", "2").replace("\u00b3", "3")
+    u = str(unit or "").strip().replace("\u00b2", "2").replace("\u00b3", "3")
+    if u in _CASED:
+        return u
+    u = u.lower()
     return re.sub(r"^deg\s+([cfk])$", r"deg\1", u)
 def _to_kelvin(val, u, delta=False):
     if u in ("c", "\u00b0c", "degc"):
@@ -1907,7 +1915,8 @@ def consistency():
             (_, (_, v1, u1)), (_, (_, v2, u2)) = place_items[idx1], place_items[idx2]
             if u1 and u2 and u1 != u2:
                 pair = _unit_pair(v1, u1, v2, u2)
-                return True if pair is None else differs(pair[0], pair[1])
+                # converted to one unit, only the share tells: 3 mm and 0.5 in are under any fixed floor in metres
+                return True if pair is None else abs(pair[0] - pair[1]) > 0.01 * max(abs(pair[0]), abs(pair[1]))
             return differs(v1, v2)
         for i in range(n):
             for j in range(i + 1, n):

@@ -78,8 +78,13 @@ def refused(text: str) -> bool:
   return bool(REFUSED.search(text) or DENIED.search(text) and not PARTLY.search(text))
 
 
+# names of files, fields and things the message is about: their words say nothing about the failure
+NAMES = re.compile(r"\S*[\\/]\S*|\b\w+(?:_\w+)+\b|\b[\w-]+\.[A-Za-z]{1,5}\b|[\"'][A-Z][\w ]*[\"']")
+
+
 def classify(body: str) -> str:
   """Returns `permanent`, `transient` or `unknown outcome` for an error text."""
+  body = NAMES.sub(" ", body)
   if UNKNOWN.search(body) or UNKNOWN_STAGE.search(body):
     return "unknown outcome"
   if TRANSIENT.search(body):

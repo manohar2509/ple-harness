@@ -907,12 +907,23 @@ class Quality(Recheck):
     done = [] if unknown else [p for p in self.required_outputs() if p not in missing]
     notes = self.own_notes if missing or not done else ""
     if not done and not notes:
-      return ""
+      written = await self.list_written()
+      return "Work ended without an answer. Files written: " + written + "." if written else ""
     await self.session.log("the run ended with no answer text; the closing message lists the files"
                            + (" and gives the last notes" if notes else ""))
     return (("Work ended. Files written: " + ", ".join(done) + "." if done else "The work stopped before it was finished.")
             + (f" Not found: {', '.join(sorted(missing))}." if missing else "")
             + ("\n\nNotes made during the work, not checked:\n" + notes if notes else ""))
+
+  async def list_written(self) -> str:
+    """The files this run wrote in the task folder, with their sizes; "" when none or it cannot be read."""
+    command = (f"cd {shlex.quote(self.root())} && find . -type f -newer {shlex.quote(START_MARK)} -not -path '*/.*'"
+               " | head -20 | while read -r f; do echo \"${f#./} ($(wc -c < \"$f\" | tr -d ' ') bytes)\"; done")
+    try:
+      ran = await self.session.exec(command, 30)
+    except taskbridge.TaskError:
+      return ""
+    return ", ".join(l for l in str(ran.get("output", "")).splitlines() if l.endswith(" bytes)")) if not ran.get("exit_code") else ""
 
   async def leave(self, text: str) -> str:
     """The one way out of the loop: the answer is settled and the status logged.

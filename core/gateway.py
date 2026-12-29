@@ -641,7 +641,8 @@ class Gateway:
       left = self.session.time_left()
       if wait is None:
         # with a deadline, keep trying at the longest wait while time remains
-        if left is None:
+        # a side call is not worth waiting out an outage for: the worker's own calls do that
+        if left is None or messages is not None:
           raise failure
         wait = RETRY_WAITS[-1]
       # the server's own request first, then spread the retries out
@@ -843,6 +844,12 @@ class Gateway:
     """
     if not self.effort or not re.search(r"(?:reasoning|thinking)[ ._-]?(?:effort|level|budget|config)", error, re.I):
       return False
+    # a thinking budget that does not fit the output limit asks for a larger limit, not for no thinking
+    if re.search(r"(?:thinking|reasoning)[ ._-]?budget", error, re.I) and re.search(r"max[ _]?(?:completion|output)?[ _]?tokens", error, re.I):
+      larger = min(65_536, 2 * (getattr(self, "max_output", 0) or 0))
+      if larger > self.output_ceiling:
+        self.output_ceiling = larger
+        return True
     sent = getattr(self, "sending_effort", {}).get("reasoning_effort")
     if sent and sent != self.effort.get("reasoning_effort"):
       # only the level of a side call was refused: such calls go at the worker's own level from here on
