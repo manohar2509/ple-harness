@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
@@ -39,6 +40,18 @@ class Scan(unittest.TestCase):
     self.assertEqual("spec_rev2.txt", by["spec_rev1.txt"].get("older_of"))
     self.assertNotIn("older_of", by["spec_rev2.txt"])
     self.assertIn("PUMP ROOM", by["plan.dxf"]["passage"] + str(by["plan.dxf"]))
+
+
+class Members(unittest.TestCase):
+  def test_a_zip_lists_what_it_holds_and_the_boilerplate_is_no_term(self):
+    self.assertNotIn("Zanzibar", " ".join(intake.terms_of("You are working in /x/Zanzibar.\nCheck the pump room.")))
+    with tempfile.TemporaryDirectory() as root:
+      with zipfile.ZipFile(Path(root, "in.zip"), "w") as z:
+        z.writestr("pumps/schedule.csv", "pump room,5\n")
+      task = "Check the pump room."
+      made = subprocess.run([sys.executable, "-c", intake.SCRIPT, root, tempfile.mkdtemp(), json.dumps(intake.terms_of(task)),
+                             "10000000", "60", task, "full", "[]"], capture_output=True, text=True, timeout=120, check=True)
+      self.assertEqual(["pumps/schedule.csv"], json.loads(made.stdout)["docs"][0]["members"])
 
 
 class Outline(unittest.TestCase):

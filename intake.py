@@ -36,6 +36,7 @@ LIBRARIES = ("numpy scipy pandas sympy shapely networkx matplotlib PIL openpyxl 
 COMMANDS = "soffice pdftotext pdftoppm tesseract convert unzip git gcc node gmsh freecadcmd"
 # the index goes through a file: printed output is cut off for large workspaces
 INDEX_PATH = "/tmp/ple_work/intake.json"
+INDEX_PART = "/tmp/ple_work/intake.part"  # a line per file as it is read: what is left when the scan is cut off
 
 # Runs in the task container with its own python3 and what is in readers.py. argv: the workspace, the
 # folder for the text copies, the terms (JSON), the most characters of copies, the seconds after which no
@@ -157,10 +158,16 @@ def primary_key(item):
     is_named = bool(named_hint) and (low in named_hint or os.path.basename(low) in named_bases
                                      or any(low.endswith("/" + n) for n in named_hint if "/" in n))
     return (size, not is_named, bool(OLD_PATH.search(rel)), -rev_rank(rel)[0], -rev_rank(rel)[1], rel)
+try:
+    part = open(os.path.join(os.path.dirname(out), "intake.part"), "w", encoding="utf-8")
+except OSError:
+    part = None
 # the small files first: if time or room runs out, it is on the long standards;
 # among equal-size duplicates, prefer named, non-OLD_PATH, higher-revision copy
 for size, path in sorted(found, key=primary_key):
     rel = os.path.relpath(path, root)
+    if part:
+        print(json.dumps(rel), file=part, flush=True)
     remaining = stop - time.time()
     if remaining < 5:
         other.append(rel)
@@ -286,6 +293,12 @@ for d in docs:
         sections = [l.strip()[:90] for l in d["lines"] if re.match(r"\s*(?:#{1,4} |\d{1,2}(?:\.\d{1,3}){0,2}\.? +[A-Z]|(?:PART|SECTION|CHAPTER|APPENDIX|ARTICLE) )", l)]
         sections = [h for h in dict.fromkeys(sections) if len(h) < 90]
         d["outline"] = sections[::max(len(sections) // 20, 1)][:20]
+    if d["path"].lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(os.path.join(root, d["path"])) as z:
+                d["members"] = [n for n in z.namelist() if not n.endswith("/")][:30]
+        except Exception:
+            pass
     del d["lines"]
 # the revision or date in a file's name, taken out, shows which files are issues of one document
 ISSUE = r"(?i)(?:^|(?<=[ _.-]))(?:rev(?:ision)?[ _.-]?[a-z0-9]{1,2}|r\d{1,2}|v\d{1,2}|(?:19|20)\d\d[-_]?\d\d[-_]?\d\d)(?=[ _.-]|$)"
@@ -395,6 +408,8 @@ def _rev_rank(path: str) -> tuple[int, int]:
 def terms_of(instruction: str, limit: int = 48, cutoff: str = "") -> list[str]:
   """Returns the identifiers, dates, names and word pairs the task mentions."""
   body = re.split(r"^#+\s*Where to put your answer", instruction, flags=re.M)[0]
+  # where the work happens is said the same way for every task, and names nothing in its documents
+  body = re.sub(r"(?im)^\s*you are (?:working|operating) in\b[^\n]*$", "", body)
   # a markdown heading names a section, not a term the documents would use
   body = re.sub(r"^#+[^\n]*$", "", body, flags=re.M)
   cutoff = cutoff or cutoff_date(instruction)
@@ -679,6 +694,7 @@ class Intake:
         + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}{'; an older issue of ' + d['older_of'] if d.get('older_of') else ''}. Matching lines:\n"
         f"{d['passage']}"
         + (f"\n  Sections: {' / '.join(d['outline'])}" if d.get("long") and d.get("outline") else "")
+        + ("\n  Holds: " + ", ".join(f"{d['path']}!{m}" for m in d["members"]) if d.get("members") else "")
         for d in self.key if d["path"] not in self.opened
     )
     shown = [d["path"] for d in self.key if d["path"] in self.opened]

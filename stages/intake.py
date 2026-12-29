@@ -290,7 +290,12 @@ class Intake:
         why = why or str(exc)[:200]
         await self.session.log(f"workspace scan {'skipped' if plain else 'failed, trying a plainer one'}: {why}")
     else:
-      self.messages.append({"role": "user", "content": NO_COPIES_NOTE.format(why=why, folder=intake.TEXT_DIR)})
+      try:
+        listed = [json.loads(l) for l in (await self.session.read_file(intake.INDEX_PART)).decode().splitlines()]
+      except (taskbridge.TaskError, ValueError, OSError):
+        listed = []
+      there = "\nFiles the scan reached before it stopped: " + ", ".join(listed[:200]) if listed else ""
+      self.messages.append({"role": "user", "content": NO_COPIES_NOTE.format(why=why, folder=intake.TEXT_DIR) + there})
       return
     self.intake.plain = used_plain
     self.intake.add_images(self.session.instruction)
