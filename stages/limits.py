@@ -61,7 +61,10 @@ def digest(path):
 def moved_in(path):
     if not start or os.path.getsize(path) > 20_000_000:
         return False
-    was = start_files.get(os.path.relpath(path, root))
+    name = os.path.relpath(path, start.get("base") or root)
+    if name.startswith(".."):
+        return False
+    was = start_files.get(name)
     if was is None:
         return bool(start.get("complete"))
     return was[0] != os.path.getsize(path) or was[1] != digest(path)

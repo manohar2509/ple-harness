@@ -58,7 +58,7 @@ for folder, dirs, names in os.walk(root):
             files[os.path.relpath(p, root)] = [size, hashlib.sha256(f.read()).hexdigest()]
 os.makedirs(os.path.dirname(out), exist_ok=True)
 with open(out, "w") as f:
-    json.dump({"complete": complete, "files": files}, f)
+    json.dump({"complete": complete, "base": os.path.abspath(root), "files": files}, f)
 '''
 
 
@@ -446,6 +446,10 @@ except (OSError, ValueError):
     start = None
 start_files = start["files"] if start else {}
 
+def listed_name(path):
+    # the name the start listing gives this path: it lists from the working folder, which may lie above the task folder
+    return os.path.relpath(path, (start or {}).get("base") or root)
+
 def digest(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -457,7 +461,10 @@ def moved_in(path):
     # an old time but not the file the task shipped with: copied or moved here
     if not start or os.path.getsize(path) > 20_000_000:
         return False
-    was = start_files.get(os.path.relpath(path, root))
+    name = os.path.relpath(path, start.get("base") or root)
+    if name.startswith(".."):
+        return False
+    was = start_files.get(name)
     if was is None:
         return start["complete"]
     return was[0] != os.path.getsize(path) or was[1] != digest(path)
@@ -854,7 +861,7 @@ def check_zip_spec(path, entries, spec):
             inner = [n for n in files if n.lower().endswith("/" + m)]
         (nested if inner else missing).append((member, inner[0] if inner else ""))
     listed = ", ".join(spec["members"][:8])
-    missing = [m for m in missing if not (m[0] in spec.get("later", ()) and m[0] in start_files)]
+    missing = [m for m in missing if not (m[0] in spec.get("later", ()) and listed_name(os.path.join(root, m[0])) in start_files)]
     if missing:
         what = (f"the task lists {len(spec['members'])} files for this zip ({listed}); missing from it: "
                 + ", ".join(m for m, _ in missing))
@@ -2197,7 +2204,7 @@ for wanted in named:
     path = os.path.join(root, wanted)
     if os.path.isfile(path) and not os.path.islink(path) and path not in changed:
         untouched.append(path)
-        was = start_files.get(os.path.relpath(path, root))
+        was = start_files.get(listed_name(path))
         if os.path.getsize(path) == 0:
             report(path, "the file is empty; the task names it as a deliverable")
         elif was and os.path.getsize(path) == was[0] and was[1] == digest(path):

@@ -218,7 +218,7 @@ def _moved_in(p, root, manifest):
         sz = os.path.getsize(p)
         if sz > 20_000_000:
             return False
-        rel = os.path.relpath(p, root)
+        rel = os.path.relpath(p, manifest.get("base") or root)
         if rel.startswith(".."):
             return False
         was = files.get(rel)
