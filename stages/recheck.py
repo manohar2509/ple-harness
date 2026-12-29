@@ -42,7 +42,7 @@ from config import (LIMITS_PATH, LIMITS_PROSE, NOTE_CHARS, RECHECK, RECHECK_AGAI
                     RECHECK_SLICE_PROMPT, RECHECK_SLICE_SOON, RECHECK_SLICE_STOP, RECHECK_SLICE_TABLE, RECHECK_SLICE_TURNS, RECHECK_SLICES,
                     RECHECK_SOON, RECHECK_STOP, RECHECK_STORE, RECHECK_TOOLS, RECHECK_TURNS, SCRATCH_DIR, VERSION_DIR, VIEW_IMAGES)
 from core.gateway import CutOff, OutOfTime, StreamBadRequest, StreamCut
-from core.util import parse_arguments, visible
+from core.util import parse_arguments, visible, task_brief
 from stages import verdicts
 from stages.improve import Improve
 
@@ -214,7 +214,7 @@ class Recheck(Improve):
   def check_papers(self) -> str:
     """What every checker gets: the task, the paths of the delivered files and the workspace note."""
     scan = self.intake.note(NOTE_CHARS) if self.intake else ""
-    return (f"TASK:\n{self.session.instruction}\n\nDELIVERED FILES (without the written reports, which argue for the work):\n{self.delivered()}"
+    return (f"TASK:\n{task_brief(self)}\n\nDELIVERED FILES (without the written reports, which argue for the work):\n{self.delivered()}"
             + (f"\n\nTHE WORKSPACE:\n{scan}" if scan else ""))
 
   def check_words(self) -> dict[str, str]:
@@ -248,7 +248,7 @@ class Recheck(Improve):
       listed = json.loads(await self.session.read_file(clauses.JSON_PATH)) if self.clauses_listed else []
     except (taskbridge.TaskError, OSError, ValueError):
       listed = []
-    items = verdicts.limit_list(self.limits_report or {}, listed if isinstance(listed, list) else [], self.session.instruction)
+    items = verdicts.limit_list(self.limits_report or {}, listed if isinstance(listed, list) else [], task_brief(self))
     if len(items) < RECHECK_SLICE_LEAST:
       return []
     slices = verdicts.cut(items, RECHECK_SLICES, RECHECK_SLICE)

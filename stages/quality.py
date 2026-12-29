@@ -37,7 +37,7 @@ from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES,
 from config import (REVIEW_BLIND, REVIEW_DOC_CHARS, REVIEW_DOCS_CHARS, REVIEW_DOCS_PATH, REVIEW_DRAWN, REVIEW_IMAGE_CHARS, REVIEW_IMAGES,
                     REVIEW_ENOUGH_SEC, REVIEW_GAPS, REVIEW_HEAD, REVIEW_MAX, REVIEW_MIN_SEC, REVIEW_MIN_SHARE, REVIEW_NOTE, REVIEW_OPEN_CHARS, REVIEW_PASS, REVIEW_PICTURES,
                     REVIEW_PROMPT, REVIEW_QUOTE, REVIEW_SEEN, REVIEW_SOURCES, REVIEW_UNOPENED)
-from core.util import TOOL_MARKUP, named_outputs, visible
+from core.util import TOOL_MARKUP, named_outputs, visible, task_brief
 from stages.recheck import Recheck
 
 # How the harness's closing status opens in the run log. The status never goes into
@@ -187,6 +187,19 @@ def announces_work(text: str) -> bool:
   return any(not WAITS_FOR_OTHERS.search(re.split(r"[.!?\n]", end[:m.start()])[-1]) for m in ANNOUNCES_WORK.finditer(end))
 
 
+OUTPUTS_LINE = re.compile(r"[\W\d]*OUTPUTS\b\W*:\s*(\[.*)")
+
+
+def outputs_named(said: str, brief: str) -> list[str]:
+  """The required files of the OUTPUTS line, only those whose path stands in the brief: none is made up."""
+  try:
+    listed = json.loads(said[:said.rindex("]") + 1])
+  except ValueError:
+    return []
+  return [e["path"] for e in listed if isinstance(e, dict) and isinstance(e.get("path"), str) and not e.get("optional")
+          and re.search(r"\.\w{2,5}$", e["path"]) and e["path"] in brief][:12]
+
+
 SCORED_LINE = re.compile(r"[\W\d]*SCORED\b\W*:\W*(.+)")  # the last line that ASKS_PROMPT asks for, numbered or not
 
 
@@ -316,7 +329,7 @@ class Quality(Recheck):
       result = await self.session.exec(
           f"rm -f {shlex.quote(checks.REPORT_PATH)}; " +
           checks.command(
-              self.session.workdir, START_MARK, self.session.instruction, True,
+              self.session.workdir, START_MARK, task_brief(self), True,
               self.root() if self.root() != self.session.workdir else "", True, kept,
           ), self.gate_timeout(300)
       )
@@ -352,7 +365,7 @@ class Quality(Recheck):
     itself asks for, are claims; a line that says a file is missing is not.
     """
     paths = []
-    asked = [p for p in named_outputs(self.session.instruction) if "/" not in p]
+    asked = [p for p in named_outputs(task_brief(self)) if "/" not in p]
     for line in text.splitlines():
       if DISCLAIMS.search(line):
         continue
@@ -402,12 +415,16 @@ class Quality(Recheck):
   async def list_asks(self) -> None:
     """Splits a long instruction into its separate requests and pins them under it."""
     self.asks = []
-    instruction = self.session.instruction or ""
+    instruction = task_brief(self)
     if not ASK_LIST or len(instruction) < ASK_MIN_CHARS:
       return
     text = await self.side_text(ASKS_PROMPT.format(limit=ASK_MAX), instruction[:60000], who="asks")
     asks, said = [], ""
     for line in text.splitlines():
+      m = OUTPUTS_LINE.match(line)
+      if m:
+        self.asked_outputs = outputs_named(m[1], instruction)
+        continue
       m = SCORED_LINE.match(line)
       if m:
         said = " ".join(m[1].split()).strip("*\"'\u201c\u201d ")

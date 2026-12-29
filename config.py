@@ -406,7 +406,7 @@ TURN_TEXT_CHARS = 12000
 # Files an instruction asks for: under output/ or submission/, or named after
 # "save ... as/to" or "named".
 FILE_NAME = (
-    r"[\w./-]*[\w-]\.(?:docx|docm|xlsx|xlsm|pptx|pptm|pdf|zip|csv|json|md|py|ifc|dxf|dwg|fcstd|step|stp|stl|obj|ply|svg)\b"
+    r"[\w./-]*[\w-]\.(?:docx|docm|xlsx|xlsm|pptx|pptm|pdf|zip|csv|json|md|txt|yml|yaml|html|xml|xls|geojson|kml|inp|shp|png|py|ifc|dxf|dwg|fcstd|step|stp|stl|obj|ply|svg)\b"
 )
 NAMED_OUTPUT = re.compile(
     rf"(?<![\w./-])((?:[\w./-]*/)?(?:outputs?|submission)/{FILE_NAME})"
@@ -416,7 +416,7 @@ NAMED_OUTPUT = re.compile(
 # a file the instruction names as optional, a default or something a program
 # writes is not a deliverable the task requires
 OPTIONAL_NEAR = re.compile(
-    r"optional|if present|if you want|may write|may also|default|writes? (?:it|them|this)?\s*(?:to|as)\b|when (?:it )?run|when executed|side file|not a gate",
+    r"optional|if present|if you want|may write|may also|by default|default (?:file|name|output|path)|writes? (?:it|them|this)?\s*(?:to|as)\b|when (?:it )?run|when executed|side file|not a gate",
     re.I,
 )
 # a shell command that makes an empty "office file" (touch, echo > x.xlsx)
@@ -649,6 +649,7 @@ why, where a fix belongs, what follows), every required file, section, sheet, co
 and every scored or hard requirement in any grading section. Merge only true duplicates. If the task ranks valid \
 results by a quantity (the cheaper, shorter, lighter or less costly to run of two that comply is the better one), add \
 one last line: "SCORED: " and the task's own sentence that says so, word for word. A limit or a budget ranks nothing. \
+If the task names files to write, add a line "OUTPUTS: " and one JSON list, [{{"path": "as the task writes it", "optional": false}}]. \
 No preamble, no commentary."""
 ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed so that none is missed. Answer"
              " each one explicitly in your deliverables (and the key ones in your final answer):\n")

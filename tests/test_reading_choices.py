@@ -10,6 +10,10 @@ import config  # noqa: E402
 import intake  # noqa: E402
 from stages.limits import scored_quantity  # noqa: E402
 import solids  # noqa: E402
+import checks  # noqa: E402
+import clauses  # noqa: E402
+from core.util import named_outputs  # noqa: E402
+from stages.quality import outputs_named  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 
@@ -68,6 +72,25 @@ class Clash(unittest.TestCase):
     self.assertTrue(script["rests"](beam, column, [0.0, 200.0, 200.0]))
     self.assertFalse(script["rests"](beam, column, [50.0, 200.0, 200.0]))
     self.assertFalse(script["rests"](thing(5), thing(6), [0.0, 100.0, 100.0]))
+
+
+class Outputs(unittest.TestCase):
+  def test_required_files_in_the_usual_wordings(self):
+    for text, path in (("Write `output/summary.txt`.", "output/summary.txt"), ("Produce `output/calc.xls`.", "output/calc.xls"),
+                       ("Produce `output/model.ifc` (IFC4 is the default schema).", "output/model.ifc"),
+                       ("Save the answer as findings.yaml.", "findings.yaml"), ("Write output/site.geojson.", "output/site.geojson")):
+      self.assertEqual([path], named_outputs(text), text)
+    self.assertEqual([], named_outputs("A side file output/extra.csv is optional."))
+
+  def test_the_call_may_add_only_what_the_brief_says(self):
+    brief = "Deliver the memo (memo.docx) to the owner."
+    said = '[{"path": "memo.docx", "optional": false}, {"path": "made_up.xlsx"}, {"path": "x.txt", "optional": true}]'
+    self.assertEqual(["memo.docx"], outputs_named(said, brief))
+
+  def test_row_rules_and_register_words(self):
+    self.assertEqual(1, checks.register_rules("A row with any incorrect value fails as a whole.").get("whole"))
+    self.assertTrue(clauses.applies("Deliver a code compliance table."))
+    self.assertTrue(clauses.applies("Write output/criteria.csv."))
 
 
 if __name__ == "__main__":

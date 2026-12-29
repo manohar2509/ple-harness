@@ -38,7 +38,7 @@ from intake import TEXT_DIR
 from readers import DRAWING
 from core.actions import is_read_only
 from core.schema import json_objects, model_schema
-from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments
+from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments, task_brief
 
 MCP_START_WAITS = (3, 6, 12, 24, 48)  # seconds between the attempts to start a task server
 _CALL_TIMEOUT: contextvars.ContextVar[int | None] = contextvars.ContextVar("mcp_call_timeout", default=None)
@@ -873,7 +873,8 @@ class Tools:
     path, and a name that resolves to a path the instruction also gives in full
     is listed once. A bare file name stays bare: it is looked for anywhere.
     """
-    names = named_outputs(self.session.instruction)
+    names = named_outputs(task_brief(self))
+    names += [p for p in getattr(self, "asked_outputs", []) if p not in names]
     if self.root() == self.session.workdir:
       return names
     out: list[str] = []

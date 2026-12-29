@@ -91,6 +91,13 @@ def unwrap(text: str) -> str:
   return re.sub(r"(?<!\n)\n(?![ \t]*(?:\n|[-*#|>]|\d+[.)]|```))[ \t]*", " ", text or "")
 
 
+def task_brief(agent: Any) -> str:
+  """The task as it was given: the instruction, and the task and brief files that carry the rest of it."""
+  instruction = agent.session.instruction or ""
+  extra = str(getattr(agent, "brief_text", "")).strip()
+  return instruction + "\n" + extra if extra and extra not in instruction else instruction
+
+
 def named_outputs(instruction: str) -> list[str]:
   """Returns the paths of the files `instruction` asks to be written."""
   instruction = unwrap(instruction)  # "you may write" can stand on the line above the file

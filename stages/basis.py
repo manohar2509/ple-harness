@@ -31,6 +31,7 @@ from typing import Any
 import checks
 import intake
 import taskbridge
+from core.util import task_brief
 from config import (BASIS_ASK, BASIS_ASKS, BASIS_CHECKS, BASIS_FIRST, BASIS_NEXT, BASIS_PATH, BASIS_REPORT, BASIS_UNOPENED,
                     BASIS_UNREAD, START_MARK)
 
@@ -162,7 +163,7 @@ class Basis:
     try:
       result = await self.session.exec(
           f"rm -f {shlex.quote(checks.REPORT_PATH)}; " + checks.command(
-              self.session.workdir, START_MARK, self.session.instruction, True,
+              self.session.workdir, START_MARK, task_brief(self), True,
               self.root() if self.root() != self.session.workdir else "", False, True, BASIS_PATH, check_num), 300)
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         raise ValueError(str(result.get("output", ""))[-200:])

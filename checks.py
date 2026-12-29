@@ -2772,7 +2772,8 @@ WHOLE_ROW = re.compile(
     r"\b(?:one|any|an?|every|each) (?:single |wrong |contradict\w+ )?(?:number|figure|value)\b[^.;]{0,140}?"
     r"\b(?:makes?|is|counts?|spoils?|must be)\b[^.;]{0,90}?\brow\b(?! (?:per|for each))"
     r"|\b(?:one|a|each|every) row (?:states?|holds?|carries) (?:exactly |only )?one requirement\b"
-    r"|\brow is credited with at most one\b", re.I)
+    r"|\brow is credited with at most one\b"
+    r"|\brow (?:with|that has|that holds) (?:any|one|a single|an?) (?:incorrect|wrong|contradict\w+) (?:value|number|figure|entry)\b[^.;]{0,60}?\bfails?\b", re.I)
 
 
 def register_rules(instruction: str) -> dict[str, int]:

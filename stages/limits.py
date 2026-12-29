@@ -33,7 +33,7 @@ import taskbridge
 from config import (LIMITS_AGREE, LIMITS_ASK, LIMITS_BACK, LIMITS_CHECK, LIMITS_FORM, LIMITS_MIN_SEC, LIMITS_MOST, LIMITS_OBJECTIVE,
                     LIMITS_PATH, LIMITS_PROSE, LIMITS_REPORT, LIMITS_ROUNDS, LIMITS_STILL, LIMITS_RUN_SEC, OBJECTIVE, START_MARK,
                     LIMIT_WORDS, SCORE_CUE)
-from core.util import unwrap
+from core.util import unwrap, task_brief
 
 # Runs in the task container. argv: the task folder, the start mark, the checker, the seconds it
 # may take, where the report goes, the folder of text copies, the prose extensions (JSON), the task text.
@@ -801,11 +801,11 @@ class Limits:
 
   def scored_words(self, most: int = 3) -> list[str]:
     """The task's own sentences that score a quantity on top of its limits."""
-    return scored_quantity(self.session.instruction, most) or self.scored
+    return scored_quantity(task_brief(self), most) or self.scored
 
   async def place_contact_test(self) -> bool:
     """Puts the contact test in the container when the task wants a 3D model free of clashes; whether it did."""
-    if not LIMITS_CHECK or not solids.applies(self.session.instruction):
+    if not LIMITS_CHECK or not solids.applies(task_brief(self)):
       return False
     try:
       await self.session.write_file(solids.TOOL_PATH, solids.SCRIPT)
@@ -820,7 +820,7 @@ class Limits:
       return [], [], 0
     try:
       result = await self.session.exec(
-          solids.report_command(self.root(), START_MARK, self.session.instruction), self.gate_timeout(600))
+          solids.report_command(self.root(), START_MARK, task_brief(self)), self.gate_timeout(600))
       if result.get("timed_out") or result.get("exit_code", 0) != 0:
         raise ValueError(str(result.get("output", ""))[-200:] or "it did not complete")
       report = json.loads((await self.session.read_file(solids.REPORT_PATH)).decode("utf-8", "replace"))
@@ -832,7 +832,7 @@ class Limits:
     must, look, total = [], [], 0
     for m in models:
       # joints of one run and members that bear on each other are designed, unless the task counts every contact
-      strict = STRICT_CONTACT.search(self.session.instruction or "")
+      strict = STRICT_CONTACT.search(task_brief(self))
       hard = [p for p in m["pairs"] if p["kind"] in ("routed", "other") or strict and p["kind"] == "joint"]
       joints = [] if strict else [p for p in m["pairs"] if p["kind"] == "joint"]
       crossing = [p for p in m["pairs"] if p["kind"] == "crossing"]
@@ -893,7 +893,7 @@ class Limits:
     """The report on the worker's checker, run on the delivered files; None when it could not be made."""
     seconds = max(1, self.gate_timeout(LIMITS_RUN_SEC + 60) - 60)
     args = (self.root(), START_MARK, LIMITS_PATH, str(seconds), LIMITS_REPORT, "/tmp/ple_work/text",
-            json.dumps(LIMITS_PROSE), (self.session.instruction or "")[:60000], checks.START_MANIFEST, checks.BASIS_PATH)
+            json.dumps(LIMITS_PROSE), task_brief(self)[:60000], checks.START_MANIFEST, checks.BASIS_PATH)
     try:
       result = await self.session.exec(
           f"rm -f {LIMITS_REPORT}; python3 - " + " ".join(shlex.quote(a) for a in args)

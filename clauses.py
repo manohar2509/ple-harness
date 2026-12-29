@@ -41,6 +41,7 @@ WANTS_REGISTER = re.compile(
     r"|\b(?:requirements?|constraints?|compliance|regulatory)[- _]?(?:checklist|tracker|schedule|list)\b"
     r"|\b(?:verification|code[- _]review)[- _]checklist\b"
     r"|\bbasis_of_design\b"
+    r"|\bcompliance[- _]table\b|\bcriteria\.(?:csv|xlsx)\b"
     r"|(?:(?:deliver|submit|provide|produce|file|create|build|write|include|prepare|output|compile|generate|maintain|attach|return)\b[^.\n]{0,40}"
     r"|[`*_]|^\s*(?:\d+[.)]|[-*|#])\s*`?)\b(?:(?:code|criteria)[- _]?(?:table|log|list|schedule)|compliance[- _]log)\b"
     r"|\b(?:(?:code|criteria)[- _]?(?:table|log|list|schedule)|compliance[- _]log)\.\w{2,5}\b"
