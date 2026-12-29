@@ -787,7 +787,7 @@ class Quality(Recheck):
     claimed = await self.claimed_missing(text, missing)
     if claimed:
       items.append("Your answer names files that do not exist: " + ", ".join(claimed[:12]))
-    unanswered = await self.soft("unanswered_asks", self.unanswered_asks(text), []) if first else []
+    unanswered = await self.soft("unanswered_asks", self.unanswered_asks(text), [])
     if unanswered:
       items.append("These requests of the task are not answered explicitly in your files or answer (add each,"
                    " with its number, unit and source, where it belongs; an action already taken in an application"
