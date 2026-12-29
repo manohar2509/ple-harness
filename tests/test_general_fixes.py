@@ -324,7 +324,7 @@ class ProtocolBudgetGatewayFixes(unittest.TestCase):
         calls.append((json.loads(body), dict(headers)))
         return self.replies.pop(0)
     sess = FakeSess([
-        {"status": 404, "headers": {"Mcp-Session-Id": "bad"}, "body": b"session not found"},
+        {"status": 404, "headers": {"Mcp-Session-Id": "bad"}, "body": b"not found"},
         {"status": 200, "headers": {"Mcp-Session-Id": "new_sid"}, "body": b'{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18"}}'},
         {"status": 202, "headers": {}, "body": b""},
         {"status": 200, "headers": {}, "body": b'{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}'},

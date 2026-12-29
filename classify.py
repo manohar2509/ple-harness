@@ -21,6 +21,7 @@ EXPORTS = frozenset({"export"})
 
 # a word that makes a tool change something, wherever it is in the name
 WRITE_WORDS = frozenset({
+    "recalculate", "dispatch",
     "send", "create", "add", "insert", "update", "edit", "write", "delete",
     "remove", "close", "submit", "post", "put", "patch", "reply", "forward",
     "upload", "move", "copy", "set", "mark", "assign", "approve", "reject",

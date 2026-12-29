@@ -24,7 +24,7 @@ schedule_inspection rate_vendor status_transition view_and_annotate find_or_crea
 search_and_replace inspect_and_repair check_and_fix status_toggle crm_log_status jira_comment_status
 tracker_link_check docs_file_preview log_time comment_on_issue open_ticket link_records export_report
 clock_in check_out sign_in upload_drawing generate_report render_view apply_changes submit_rfi
-assign_task publish_page mark_complete annotate_view transition_issue frobnicate_widget""".split()
+acknowledge_get_alerts sync_list_items refresh_view_data assign_task publish_page mark_complete annotate_view transition_issue frobnicate_widget""".split()
 
 
 class Corpus(unittest.TestCase):

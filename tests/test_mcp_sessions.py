@@ -68,11 +68,10 @@ class Sessions(unittest.TestCase):
     server.down = {"tools/list": 1}
     self.assertIn("office0__close_case", self.connect(server).mcp)
 
-  def test_after_a_refused_session_the_next_change_runs(self):
+  def test_a_change_refused_for_its_session_is_sent_once_more(self):
     server = Server()
     agent = self.connect(server)
     server.sessions.clear()
-    self.assertIn("did not run", self.call(agent, "close_case", id=1))
     self.assertIn("done", self.call(agent, "close_case", id=1))
     self.assertEqual(["close_case"], server.ran)
 
@@ -80,10 +79,10 @@ class Sessions(unittest.TestCase):
     server = Server()
     agent = self.connect(server)
     server.sessions.clear()
-    self.call(agent, "close_case", id=1)
     server.down = {"initialize": 1}
-    second = self.call(agent, "close_case", id=3)
-    self.assertNotIn("unknown outcome", second)
+    first = self.call(agent, "close_case", id=1)
+    self.assertNotIn("unknown outcome", first)
+    self.assertEqual([], server.ran)
     self.assertIn("done", self.call(agent, "close_case", id=2))
     self.assertEqual(["close_case"], server.ran)
 

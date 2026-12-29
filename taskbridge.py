@@ -1228,7 +1228,9 @@ class MCPClient:
       )
       if session_expired:
         self.headers.pop("Mcp-Session-Id", None)
-        if is_read:
+        # A refusal that names the session ran nothing, so even a change is sent once more; a bare 404 may
+        # be about the thing asked for, and a change is then left to the model.
+        if is_read or re.search(r"session", body, re.I):
           await self._reopen(method)
           return await self.rpc(
               method, params, notify=notify, read_only=read_only, _retried=True
