@@ -25,6 +25,7 @@ OLD_NAME = (r"(?<!of_)(?<!of )(?<!of-)(?<!not_)(?<!not )(?<!not-)(?<!non_)(?<!no
             r"super[sc]ed(?:ed|ing)"
             r"|(?:^|/)[\d._ -]*(?<!of_)(?<!of )(?<!of-)(?<!not_)(?<!not )(?<!not-)super[sc]ed(?:ed|ing)(?=/)"
             r"|obsolete|withdrawn|cancell?ed|outdated|deprecated"
+            r"|(?:^|/)[\d._ -]*(?:previous|prior[ _-]issues?|void|replaced|older)(?=/)"
             r"|archived(?![a-z])|(?:^|/)[\d._ -]*archives?(?:[ ._-]*\d+)?(?=/)"
             r"|(?<![a-z])old(?=\W?(?:\.[a-z0-9]{1,5})?(?:/|$)|[ _-]+(?:versions?|revs?|revisions?|issues?|files?|cop(?:y|ies)"
             r"|drafts?|drawings?|docs?|documents?)(?![a-z]))")
@@ -44,10 +45,17 @@ SCRIPT = readers.source() + r'''
 INDEX_STDOUT, sys.stdout = sys.stdout, sys.stderr
 
 root, out, terms, quota, stop, scope_instruction = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4]), time.time() + int(sys.argv[5]), sys.argv[6]
+import importlib.util
+had = {n for n in ("pymupdf", "fitz") if importlib.util.find_spec(n)}  # asked before the plain pass hides them
 if sys.argv[7] == "plain":
     SLOW_AFTER, sys.modules["pymupdf"], sys.modules["fitz"] = 0, None, None
 named_hint = set(n.lower().lstrip("./") for n in (json.loads(sys.argv[8]) if len(sys.argv) > 8 else []))
 named_bases = {os.path.basename(n) for n in named_hint}
+try:  # a file that needs more than this raises MemoryError and is listed as not read, instead of ending the scan
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, resource.getrlimit(resource.RLIMIT_AS)[1]))
+except (ImportError, ValueError, OSError):
+    pass
 SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 LIMIT = 400_000  # the characters of a document that are ranked
 COPY_LIMIT = 5_000_000  # those of its text copy on disk
@@ -123,11 +131,22 @@ for folder, dirs, files in os.walk(root):
         path = os.path.join(folder, name)
         if os.path.islink(path) or not os.path.isfile(path) or re.fullmatch(r"(?i)(?:sha\d+|md5|check)sums?(?:\.txt)?", name):
             continue
-        if len(found) < MOST:
-            found.append((os.path.getsize(path), path))
-        else:
-            omitted += 1
-            omitted_dirs.add(os.path.relpath(folder, root))
+        found.append((os.path.getsize(path), path))
+if len(found) > MOST:  # one from each top folder in turn, so that no folder is left out whole
+    by_folder = {}
+    for entry in found:
+        by_folder.setdefault(os.path.relpath(entry[1], root).split(os.sep)[0], []).append(entry)
+    queues, found = list(by_folder.values()), []
+    n = 0
+    while len(found) < MOST:
+        found += [q[n] for q in queues if n < len(q)][:MOST - len(found)]
+        n += 1
+    taken = {e[1] for e in found}
+    for q in queues:
+        for _, path in q:
+            if path not in taken:
+                omitted += 1
+                omitted_dirs.add(os.path.relpath(os.path.dirname(path), root))
 docs, other, kinds, scanned, partly, seen, written = [], [], {}, [], {}, {}, 0
 disk = os.statvfs(out)
 quota = min(quota, disk.f_bavail * disk.f_frsize // 2)  # leave room for the work itself
@@ -142,7 +161,8 @@ def primary_key(item):
 # among equal-size duplicates, prefer named, non-OLD_PATH, higher-revision copy
 for size, path in sorted(found, key=primary_key):
     rel = os.path.relpath(path, root)
-    if time.time() > stop:
+    remaining = stop - time.time()
+    if remaining < 5:
         other.append(rel)
         kinds[rel] = "not read: the scan ran out of time; read_file reads it"
         continue
@@ -157,7 +177,8 @@ for size, path in sorted(found, key=primary_key):
         if digest in seen:
             seen[digest]["copies"].append(rel)
             continue
-        text = text_within(path, 60)
+        # text_within allows half as much again, so two thirds of what is left ends in time
+        text = text_within(path, max(1, min(60, int(remaining * 2 / 3))))
     except Exception as exc:
         text = None
         kinds[rel] = f"not read ({str(exc)[:80] or type(exc).__name__}): open it with bash if it matters"
@@ -220,6 +241,8 @@ for size, path in sorted(found, key=primary_key):
 for held in (docs, other, scanned):
     held.sort(key=lambda d: (d["path"] if isinstance(d, dict) else d).split("/"))
 count = {t: sum(t in d["hits"] for d in docs) for t in terms}
+# a term that half the documents hold ranks nothing
+common = {t for t in terms if len(docs) >= 6 and count[t] * 2 >= len(docs)}
 # a document's title: its first line with words that does not stand at the head of others too, as a letterhead does
 heads = {}
 for d in docs:
@@ -233,7 +256,7 @@ for d in docs:
     said += [l for l in title_lines if len(re.findall(r"[A-Za-z]", l)) > 3
              and not re.search(r"(?i)\bpage \d+|^\W*(?:\d{1,2} )?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\W+(?:\d{1,2}\W+)?\d{4}\W*$", l)]
     d["title"] = next((l for l in said if heads.get(l, 0) < 3), (said or [""])[0])[:90]
-    weight = {t: math.log(1 + len(docs) / count[t]) for t in d["hits"]}
+    weight = {t: 0.0 if t in common else math.log(1 + len(docs) / count[t]) for t in d["hits"]}
     d["score"] = round(sum(weight.values()), 2)
     if OLD_PATH.search(d["path"]):
         d["score"] = round(d["score"] / 3, 2)  # an archived or superseded file ranks below the governing ones
@@ -260,9 +283,21 @@ for d in docs:
                 size += len(d["lines"][j][:300])
     d["passage"] = "\n".join("  " + d["lines"][j][:300] for j in sorted(keep))
     del d["lines"]
+# the revision or date in a file's name, taken out, shows which files are issues of one document
+ISSUE = r"(?i)(?:^|(?<=[ _.-]))(?:rev(?:ision)?[ _.-]?[a-z0-9]{1,2}|r\d{1,2}|v\d{1,2}|(?:19|20)\d\d[-_]?\d\d[-_]?\d\d)(?=[ _.-]|$)"
+families = {}
+for d in docs:
+    stem, ext = os.path.splitext(os.path.basename(d["path"]))
+    if re.search(ISSUE, stem):
+        families.setdefault((re.sub(r"[ _.-]+", " ", re.sub(ISSUE, "", stem)).strip().lower(), ext.lower()), []).append(d)
+for issues in families.values():
+    newest = max(issues, key=lambda d: rev_rank(d["path"]))
+    for d in issues:
+        if d is not newest:
+            d["older_of"], d["score"] = newest["path"], round(d["score"] / 3, 2)
 # what the container has to work with: Python's own libraries and the commands, "-" before what is not there
 import importlib.util
-tools = {"python " + ".".join(map(str, sys.version_info[:2])): [n if importlib.util.find_spec(n) else "-" + n for n in LIBRARIES.split()],
+tools = {"python " + ".".join(map(str, sys.version_info[:2])): [n if n in had or importlib.util.find_spec(n) else "-" + n for n in LIBRARIES.split()],
          "commands": [n if shutil.which(n) else "-" + n for n in COMMANDS.split()]}
 print(json.dumps({"docs": docs, "other": other, "tools": tools, "kinds": kinds, "scanned": scanned, "partly": partly,
                   "omitted": omitted, "omitted_dirs": sorted(omitted_dirs)[:20], "scope_instruction": scope_instruction}), file=INDEX_STDOUT)
@@ -353,7 +388,7 @@ def _rev_rank(path: str) -> tuple[int, int]:
   return (0, 0)
 
 
-def terms_of(instruction: str, limit: int = 24, cutoff: str = "") -> list[str]:
+def terms_of(instruction: str, limit: int = 48, cutoff: str = "") -> list[str]:
   """Returns the identifiers, dates, names and word pairs the task mentions."""
   body = re.split(r"^#+\s*Where to put your answer", instruction, flags=re.M)[0]
   # a markdown heading names a section, not a term the documents would use
@@ -637,7 +672,7 @@ class Intake:
     # a key document already shown whole (the preflight's task.md) is named, not quoted again
     hits = "\n".join(
         ("- [reference: search it] " if d.get("reference") else "- [long: read by section] " if d.get("long") else "- ")
-        + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}. Matching lines:\n"
+        + f"{d['path']}{pages(d)} (mentions {', '.join(d['hits'][:6])}){self._doc_tags(d)}{'; an older issue of ' + d['older_of'] if d.get('older_of') else ''}. Matching lines:\n"
         f"{d['passage']}"
         for d in self.key if d["path"] not in self.opened
     )

@@ -2664,6 +2664,9 @@ def archive_specs(instruction: str) -> list[dict]:
   items = []
   for m in ITEM.finditer(instruction):
     name = _member(m.group("name"))
+    line = instruction[instruction.rfind("\n", 0, m.start("name")) + 1:].split("\n", 1)[0]
+    if re.search(r"(?i)\boptional(?:ly)?\b|\bif present\b|\bif you (?:wish|want)\b", line):
+      continue
     if name and (m.group("mark") or m.group("num")):
       items.append({"pos": m.start(), "end": m.end(), "num": int(m.group("num")) if m.group("num") else None,
                     "name": name})

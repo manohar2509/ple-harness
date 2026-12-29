@@ -606,7 +606,7 @@ def tidy(text):
     return re.sub(r"(?m)^(.{1,40})\n(?:\1\n){5,}", lambda m: f"{m.group(1)}\n[the same label {m.group(0).count(chr(10)) - 1} more times]\n", text)[:-1]
 
 def pdf_without_library(path):
-    """With poppler's word positions, or its plain text, or pypdf."""
+    """poppler, else pypdf."""
     if shutil.which("pdftotext"):
         try:
             made = subprocess.run(["pdftotext", "-bbox-layout", path, "-"], capture_output=True, timeout=90, check=True).stdout.decode("utf-8", "replace")
@@ -640,8 +640,49 @@ def pdf_without_library(path):
         made = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, text=True, timeout=90, check=True).stdout
         pages = made.split("\f")
         return "\n".join(f"[page {i + 1}]\n{page}" for i, page in enumerate(pages[:-1] if len(pages) > 1 and not pages[-1].strip() else pages))
-    from pypdf import PdfReader
-    return "\n".join(f"[page {i + 1}]\n{p.extract_text() or ''}" for i, p in enumerate(PdfReader(path).pages))
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        return pdf_bare(path)
+    reader = PdfReader(path)
+    pages = []
+    for i, p in enumerate(reader.pages):
+        try:
+            body = p.extract_text(extraction_mode="layout") or ""
+        except TimeoutError:
+            raise
+        except Exception:
+            body = p.extract_text() or ""
+        try:
+            body += "".join(f"\n[note: {x}]" for a in p.get("/Annots") or [] if (x := a.get_object().get("/Contents")))
+        except TimeoutError:
+            raise
+        except Exception:
+            pass
+        pages.append(f"[page {i + 1}]\n{body}")
+    try:
+        pages += [f"[field] {k}: {v['/V']}" for k, v in (reader.get_fields() or {}).items() if v.get("/V")]
+    except TimeoutError:
+        raise
+    except Exception:
+        pass
+    return "\n".join(pages)
+
+def pdf_bare(path):
+    import zlib
+    out = []
+    for stream in re.findall(rb"stream\r?\n(.*?)endstream", open(path, "rb").read(), re.S):
+        try:
+            stream = zlib.decompressobj().decompress(stream, 20_000_000)
+        except zlib.error:
+            pass
+        for block in re.findall(rb"BT\b(.*?)\bET\b", stream, re.S):
+            said = b"".join(re.findall(rb"\(((?:\\.|[^\\()])*)\)", block))
+            if said.strip():
+                out.append(re.sub(rb"\\([()\\])", rb"\1", said).decode("cp1252", "replace"))
+    if not out:
+        return "[page 1]\n(unrenderable)"
+    return "[page 1]\n" + "\n".join(out)
 
 # --- Office files --------------------------------------------------------------------------------
 def xml_tree(data):
@@ -884,7 +925,12 @@ class Word:
                 continue
             cells = []
             for tc in walk_cells(tr):
-                cells.append(flat(" ".join(x for x in self.blocks(tc) if x.strip())))
+                merged = tc.find("tcPr/vMerge")
+                above = rows[-1].split(" | ") if rows else []
+                if merged is not None and merged.get("val") != "restart" and len(cells) < len(above) and above[len(cells)]:
+                    cells.append(above[len(cells)].replace(" (merged)", "") + " (merged)")
+                else:
+                    cells.append(flat(" ".join(x for x in self.blocks(tc) if x.strip())))
                 span = tc.find("tcPr/gridSpan")
                 cells += [""] * (min(int(span.get("val") or 1), 40) - 1 if span is not None else 0)
             rows.append(" | ".join(cells).rstrip(" |"))
@@ -1439,7 +1485,7 @@ def mail_text(raw, truncated_bytes=0):
         out.append(f"[... {len(parts) - 30} more attachments/inline parts omitted]")
     return "\n".join(out)
 
-def packed(raw, att_names=None):
+def packed(raw, att_names=None, att_data=None):
     """The named streams of an old Office or Outlook file (a compound file): {name: bytes}."""
     size, small = 1 << struct.unpack_from("<H", raw, 30)[0], 1 << struct.unpack_from("<H", raw, 32)[0]
     sector = lambda n: raw[(n + 1) * size:(n + 2) * size]
@@ -1469,6 +1515,8 @@ def packed(raw, att_names=None):
             data = chain(first, shorter, lambda n: mini[n * small:(n + 1) * small]) if length < 4096 else chain(first, table, sector)
             blob = data[:length]
             found.setdefault(name, blob)
+            if att_data is not None and name.endswith("37010102"):
+                att_data.append(blob)
             if att_names is not None and name in ("__substg1.0_3707001F", "__substg1.0_3707001E"):
                 dec = blob.decode("utf-16-le" if name.endswith("001F") else "cp1252", "replace").strip("\0")
                 if dec:
@@ -1476,8 +1524,8 @@ def packed(raw, att_names=None):
     return found
 
 def msg_text(raw):
-    att_names = []
-    held = packed(raw, att_names)
+    att_names, files = [], []
+    held = packed(raw, att_names, files)
     get = lambda tag: (held.get(f"__substg1.0_{tag}001F", b"").decode("utf-16-le", "replace").strip("\0")
                        or held.get(f"__substg1.0_{tag}001E", b"").decode("cp1252", "replace").strip("\0"))
     head = [("From", get("0C1A") + " " + get("0C1F")), ("To", get("0E04")), ("Cc", get("0E03")), ("Subject", get("0037"))]
@@ -1491,7 +1539,9 @@ def msg_text(raw):
     if not seen_att and get("3707"):
         seen_att = [get("3707")]
     return "\n".join(lines + ([f"Date: {sent.group(1).strip()}"] if sent else []) + [body]
-                     + [f"[attachment: {n}]" for n in seen_att])
+                     + [f"[attachment: {n}]" for n in seen_att]
+                     + [f"[{n}, attached]\n{inside(n, d) or '(no text)'}"
+                        for n, d in zip(seen_att, files[:10])])
 
 def strings_of(raw, least=6):
     """The readable words in a binary file, when nothing better can open it."""
@@ -1713,16 +1763,20 @@ def cad_words(text):
 def dxf_parts(text):
     """(header values, {layer: how it is not shown}, {block: its entities}, entities) of an ASCII drawing; an entity
     is (kind, {code: values})."""
-    raw = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = (l.rstrip("\n") for l in io.StringIO(text, newline=None))
     header, layers, blocks, drawn = {}, {}, {}, []
-    section, now, name, block, tip, i = "", None, "", None, 0, 0
-    while i < len(raw) - 1:
-        code = raw[i].strip()
-        if not code and raw[i + 1].strip().isdigit():
-            i += 1
+    section, now, name, block, tip = "", None, "", None, 0
+    held = None
+    while True:
+        first = held if held is not None else next(lines, None)
+        val = next(lines, None)
+        held = None
+        if first is None or val is None:
+            break
+        code = first.strip()
+        if not code and val.strip().isdigit():
+            held = val
             continue
-        val = raw[i + 1]
-        i += 2
         if code == "0":
             tip = 0
             kind = val.strip()
@@ -2550,6 +2604,7 @@ def text_within(path, seconds):
 # the task container. argv: the file, or file!part for a part of a Word file or an archive; the path to
 # write, without an extension. It prints MADE, the file made, and what its pages are.
 DRAWING = r'''
+import io
 import os, re, shutil, subprocess, sys, tempfile, zipfile
 path, out = sys.argv[1:3]
 folder = tempfile.mkdtemp(prefix="ple_draw_")
