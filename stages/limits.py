@@ -753,6 +753,9 @@ def scored_quantity(instruction: str, most: int = 3) -> list[str]:
   return found[:most]
 
 
+STRICT_CONTACT = re.compile(r"\bany contact\b|\btouching counts\b|\b(?:must|may|shall) not touch\b", re.I)
+
+
 class Limits:
   """Runs the worker's limits checker at the finish and says what is still open."""
 
@@ -806,7 +809,10 @@ class Limits:
     self.contacts_report = report
     must, look, total = [], [], 0
     for m in models:
-      hard = [p for p in m["pairs"] if p["kind"] in ("routed", "other")]
+      # joints of one run and members that bear on each other are designed, unless the task counts every contact
+      strict = STRICT_CONTACT.search(self.session.instruction or "")
+      hard = [p for p in m["pairs"] if p["kind"] in ("routed", "other") or strict and p["kind"] == "joint"]
+      joints = [] if strict else [p for p in m["pairs"] if p["kind"] == "joint"]
       crossing = [p for p in m["pairs"] if p["kind"] == "crossing"]
       total += len(hard)
       shown = lambda pairs: "; ".join(
@@ -819,7 +825,11 @@ class Limits:
       if hard:
         must.append(f"BROKEN: solids that touch or overlap in {m['file']}: {len(hard)} pair(s), by a clash test that counts"
                     f" any contact, such as {shown(hard)}. A stated tolerance does not excuse them, as a clash test on"
-                    " meshes may have none: leave a real gap of 1 to 3 mm wherever two solids meet" + again)
+                    " meshes may have none: leave a real gap of 1 to 3 mm wherever two solids meet, unless the"
+                    " task says that they must touch" + again)
+      if joints:
+        look.append(f"{len(joints)} connected or bearing pair(s) in {m['file']} touch, such as {shown(joints)}: right where"
+                    " they are meant to join" + again)
       if crossing:
         look.append(f"{len(crossing)} run(s) in {m['file']} pass through a floor, wall or covering, such as {shown(crossing)}:"
                     " keep only those that the source allows" + again)

@@ -9,6 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import intake  # noqa: E402
 from stages.limits import scored_quantity  # noqa: E402
+import solids  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 
 def doc(path, chars, title="t"):
@@ -37,6 +39,35 @@ class Scored(unittest.TestCase):
     for text in ("Credit is proportional to C_min / C_yours.", "Designs are ranked by their life-cycle cost.",
                  "Optimise for minimum steel weight.", "Among designs that satisfy every limit, the lowest cost is wanted."):
       self.assertTrue(scored_quantity(text), text)
+
+
+class Clash(unittest.TestCase):
+  def test_the_contact_test_needs_a_real_clash_rule(self):
+    yes = ("No clashes between pipes and ducts are allowed in `model.ifc`.", "Deliver an IFC model free of collisions between services.",
+           "Route the busway in IFC. No two solids may overlap.", "The IFC ducts must not interpenetrate any beam.",
+           "Coordinate `model.ifc` without pipe clashes.", "Resolve every clash between services in the IFC model.")
+    no = ("Read the IFC. Tributary areas of adjacent beams must not overlap.",
+          "Read the IFC. The night shifts may overlap by one hour.", "Check whether the IFC lists collision loads.",
+          "Model the building in IFC with property sets.", "The IFC export is due; overlap of roles is fine.",
+          "Summarise the overlap between the two specifications for the IFC team.")
+    self.assertEqual([], [t for t in yes if not solids.applies(t)])
+    self.assertEqual([], [t for t in no if solids.applies(t)])
+
+  def test_connected_runs_and_bearing_members_are_joints(self):
+    script = {"__name__": "contacts"}
+    exec(solids.SCRIPT, script)
+    thing = lambda i, kind="IfcPipeSegment": SimpleNamespace(id=lambda: i, is_a=lambda k=None: kind if k is None else k == kind)
+    port = lambda i: SimpleNamespace(id=lambda: i, is_a=lambda k=None: k == "IfcPort")
+    p1, p2 = port(10), port(11)
+    rels = {"IfcRelNests": [SimpleNamespace(RelatingObject=thing(1), RelatedObjects=[p1]),
+                            SimpleNamespace(RelatingObject=thing(2), RelatedObjects=[p2])],
+            "IfcRelConnectsPorts": [SimpleNamespace(RelatingPort=p1, RelatedPort=p2)]}
+    model = SimpleNamespace(by_type=lambda name: rels.get(name, []))
+    self.assertEqual({frozenset((1, 2))}, script["joined"](model))
+    beam, column = thing(3, "IfcBeam"), thing(4, "IfcColumn")
+    self.assertTrue(script["rests"](beam, column, [0.0, 200.0, 200.0]))
+    self.assertFalse(script["rests"](beam, column, [50.0, 200.0, 200.0]))
+    self.assertFalse(script["rests"](thing(5), thing(6), [0.0, 100.0, 100.0]))
 
 
 if __name__ == "__main__":

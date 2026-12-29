@@ -31,9 +31,22 @@ _MODEL = re.compile(r"\bifc(?:4x3|4|2x3)?\b|\.ifc\b|\bifcopenshell\b", re.I)
 _CLASH = re.compile(r"\bclash\w*|\binterpenetrat\w*|\bcollisions?\b|\bcollid\w+|\boverlap(?:s|ping)?\b", re.I)
 
 
+_REQUIRE = re.compile(r"\b(?:no|not|none|nothing|never|zero|without|avoid\w*|resolv\w+)\b|\bfree (?:of|from)\b|-free\b", re.I)
+_PART = re.compile(r"\b(?:pipe|duct|tray|busway|conduit|element|solid|service|member|equipment|geometr\w*)s?\b", re.I)
+
+
 def applies(instruction: str) -> bool:
-  """Whether the task wants a 3D model whose solids must keep clear of one another."""
-  return bool(_MODEL.search(instruction or "") and _CLASH.search(instruction or ""))
+  """Whether the task wants a 3D model whose solids must keep clear of one another.
+
+  A clash word alone says nothing ("shifts may overlap", "tributary areas of beams"): within two sentences
+  there has to be a clash word, a word that forbids it and a thing that is built.
+  """
+  text = instruction or ""
+  if not _MODEL.search(text):
+    return False
+  sentences = [" ".join(s.split()) for s in re.split(r"(?<=[.;!?])\s+|\n\s*\n|\n\s*[-*]\s+", text)]
+  return any(_CLASH.search(two) and _REQUIRE.search(two) and _PART.search(two)
+             for two in (" ".join(sentences[i:i + 2]) for i in range(len(sentences))))
 
 
 # Runs in the task container, for the worker (`contacts.py model.ifc`, or a script that writes
@@ -52,6 +65,36 @@ NOISE_MM = 0.01  # an overlap smaller than this in a box test is rounding, not c
 MAX_MODELS = 8  # maximum delivered models tested before warning about skipped ones
 # parts of a building that a run may have to go through
 CROSSED = ("IfcCovering", "IfcSlab", "IfcWall", "IfcRoof", "IfcPlate", "IfcCurtainWall")
+
+
+# members that bear on one another by design
+BEARING = ("IfcBeam", "IfcColumn", "IfcFooting", "IfcSlab", "IfcMember", "IfcPlate", "IfcPile", "IfcWall")
+BEARING_MM = 1.0  # two such members that overlap by no more than this in some direction only rest on each other
+
+
+def joined(model):
+    """The pairs of element ids that the model itself says are connected: by an element relation or by ports."""
+    pairs, owner = set(), {}
+    for rel in model.by_type("IfcRelNests"):
+        for part in rel.RelatedObjects or ():
+            if part.is_a("IfcPort") and rel.RelatingObject:
+                owner[part.id()] = rel.RelatingObject.id()
+    for rel in model.by_type("IfcRelConnectsPortToElement"):
+        owner[rel.RelatingPort.id()] = rel.RelatedElement.id()
+    for rel in model.by_type("IfcRelConnectsPorts"):
+        a, b = owner.get(rel.RelatingPort.id()), owner.get(rel.RelatedPort.id())
+        if a and b:
+            pairs.add(frozenset((a, b)))
+    for rel in model.by_type("IfcRelConnectsElements"):
+        if rel.RelatingElement and rel.RelatedElement:
+            pairs.add(frozenset((rel.RelatingElement.id(), rel.RelatedElement.id())))
+    return pairs
+
+
+def rests(a, b, extents):
+    """Whether two structural members only touch, given the lengths by which their extents overlap."""
+    return (all(any(e.is_a(kind) for kind in BEARING) for e in (a, b))
+            and bool(extents) and min(extents) <= BEARING_MM)
 
 
 def contacts(path, given=(), mesh=True):
@@ -94,6 +137,7 @@ def contacts(path, given=(), mesh=True):
             if not shapes.next():
                 break
     by_id = {e.id(): e for e in solids}
+    connected = joined(model)
     name = lambda e: f"{e.Name or e.GlobalId} ({e.is_a()})"
     found = {}
 
@@ -111,13 +155,15 @@ def contacts(path, given=(), mesh=True):
         if len(key) < 2 or key in found or a not in by_id or b not in by_id:
             return
         ea, eb = by_id[a], by_id[b]
-        size = ""
+        size, extents = "", []
         if a in boxes and b in boxes:
             (la, ha, _), (lb, hb, _) = boxes[a], boxes[b]
-            size = " x ".join(f"{max(0.0, min(ha[k], hb[k]) - max(la[k], lb[k])):.2f}" for k in range(3)) + " mm"
+            extents = [max(0.0, min(ha[k], hb[k]) - max(la[k], lb[k])) for k in range(3)]
+            size = " x ".join(f"{x:.2f}" for x in extents) + " mm"
         routed = ea.is_a("IfcDistributionElement") or eb.is_a("IfcDistributionElement")
         kind = ("given" if ea.GlobalId in given and eb.GlobalId in given
-                else "crossing" if through(ea, eb) or through(eb, ea) else "routed" if routed else "other")
+                else "crossing" if through(ea, eb) or through(eb, ea)
+                else "joint" if key in connected or rests(ea, eb, extents) else "routed" if routed else "other")
         found[key] = {"a": name(ea), "b": name(eb), "overlap": size, "kind": kind}
 
     if mesh:
@@ -136,7 +182,7 @@ def contacts(path, given=(), mesh=True):
             lj, hj, _ = boxes[j]
             if all(min(hi[k], hj[k]) - max(li[k], lj[k]) > NOISE_MM for k in range(3)):
                 add(i, j)
-    order = {"routed": 0, "other": 1, "crossing": 2, "given": 3}
+    order = {"routed": 0, "other": 1, "crossing": 2, "joint": 3, "given": 4}
     return len(solids), sorted(found.values(), key=lambda p: (order[p["kind"]], p["a"], p["b"]))
 
 
@@ -337,12 +383,12 @@ def main(argv):
     pairs = report["pairs"]
     count = lambda kind: sum(p["kind"] == kind for p in pairs)
     print(f"{report['solids']} solids. Pairs that touch or overlap: {len(pairs)} ({count('routed')} with equipment or a"
-          f" run of a service, {count('other')} of other parts, {count('crossing')} runs through a floor, wall or covering)")
+          f" run of a service, {count('other')} of other parts, {count('crossing')} runs through a floor, wall or covering, {count('joint')} joints)")
     if report.get("rough"):
         print("The geometry library failed on this model: only solids that are boxes along the axes were compared.")
     for p in pairs[:200]:
         print(f"- {p['a']} x {p['b']}" + (f": extents overlap {p['overlap']}" if p["overlap"] else "")
-              + (" (passes through)" if p["kind"] == "crossing" else ""))
+              + (" (passes through)" if p["kind"] == "crossing" else " (a joint)" if p["kind"] == "joint" else ""))
     return 1 if pairs else 0
 
 

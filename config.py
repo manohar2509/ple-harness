@@ -561,7 +561,7 @@ the source's exact words that allow it). The rules in the task's own text count 
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
 where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
 that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; give estimates and \
-measurements 3 % room, solids a gap. Check every stage/state and all \
+measurements 3 % room. Check every stage/state and all \
 governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
