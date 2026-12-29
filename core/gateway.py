@@ -495,7 +495,8 @@ class Gateway:
       # side requests keep their own source, and a plain-text fallback must be
       # regenerated from that current source without restoring tool fields.
       source_messages = self.messages if messages is None else messages
-      active_messages = _plain_text_messages(source_messages) if plain_fallback else source_messages
+      flat = plain_fallback or getattr(self, "flat_history", False)
+      active_messages = _plain_text_messages(source_messages) if flat else source_messages
       if plain_nudge:
         active_messages = active_messages + [{
             "role": "user",
@@ -586,6 +587,9 @@ class Gateway:
             adjustments += 1
             no_tools = plain_fallback = True
             continue
+          if exc.status_code in (400, 422) and messages is None and await self.ladder(str(exc)):
+            adjustments += 1
+            continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           if exc.status_code == 402:
             await self.session.log(f"model call stopped by HTTP 402 (spend/credit cap): {str(exc)[:200]}")
@@ -606,6 +610,9 @@ class Gateway:
           if tool_choice == "none" and not plain_fallback:
             adjustments += 1
             no_tools = plain_fallback = True
+            continue
+          if messages is None and await self.ladder(str(exc)):
+            adjustments += 1
             continue
         raise
       # a connection error, a timeout, or a stream that errored or ended early
@@ -674,6 +681,33 @@ class Gateway:
       await self.session.log(f"shrink_request: dropped {dropped_unseen} unread image(s) as last resort")
       return True
     return False
+
+  async def ladder(self, error: str) -> bool:
+    """The last resort for a refusal whose wording no rule knows: each step is taken once in a run.
+
+    Args:
+      error: The refusal's message.
+
+    Returns:
+      True if the request changed and the call can be sent again.
+    """
+    if CONTEXT_FULL.search(error) or BODY_FULL.search(error):
+      return False  # the size is the trouble: another shape would not help
+    rung = getattr(self, "ladder_rung", 0)
+    native = [t for t in self.tools if t.get("function", {}).get("name") in getattr(self, "mcp", {})]
+    if rung < 1 and native:
+      self.ladder_rung, step = 1, "native task functions dropped; mcp_find and mcp_call reach them"
+      self.tools = [t for t in self.tools if t not in native]
+    elif rung < 2:
+      self.ladder_rung, step = 2, "optional request fields dropped"
+      self.stream_options_off, self.token_limit, self.effort = True, "max_tokens", {}
+    elif rung < 3 and any(m.get("role") == "assistant" for m in self.messages):
+      self.ladder_rung, step, self.flat_history = 3, "earlier turns sent as a plain record", True
+    else:
+      return False
+    await self.session.log(f"request refused ({error[:300]}); {step}")
+    self.event("ladder", rung=self.ladder_rung, message=error[:300])
+    return True
 
   async def remedy(self, error: str, side: bool = False) -> bool:
     """Adjusts request parameters for the next call after a bad request.

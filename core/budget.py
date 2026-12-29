@@ -44,6 +44,7 @@ class Budget:
     else:
       prompt, _, _, out = usage_counts(usage)
       self.tokens_used += prompt + out
+      self.output_reported = self.output_reported or out > 0
 
   def tokens_left(self) -> int | None:
     """Tokens this run may still use, or None where no budget is set."""

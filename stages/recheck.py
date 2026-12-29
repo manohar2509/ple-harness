@@ -48,7 +48,8 @@ from stages.improve import Improve
 
 # what a second agent takes over from the first: what the endpoint taught it, the task folder, the scan, the call numbers
 SHARED = ("context_window", "token_limit", "effort", "refused_efforts", "responses", "cache_off", "output_ceiling", "max_output",
-          "finish_margin", "margin_floor", "task_root", "intake", "calls_made", "tokens_used")
+          "finish_margin", "margin_floor", "task_root", "intake", "calls_made", "tokens_used", "stream_options_off",
+          "flat_history", "ladder_rung")
 
 # a line of the report that opens a point, in the forms models give it: "WRONG: x", "2. **TIGHT** - x", "[WRONG] x"
 OPENS = re.compile(r"[\s>#*_\u2022\d.)\[(-]*(?:(WRONG|TIGHT|AGREES?)\b|((?i:wrong|tight|agrees?))(?=[*_\])]*\s*[:\u2013\u2014]))"

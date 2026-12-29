@@ -70,6 +70,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
     self.refused_efforts: set[str] = set()  # levels the endpoint refused for a side call
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)  # the Responses API, not Chat Completions
     self.cache_off = False  # set once an endpoint refuses cache_control
+    self.stream_options_off = False
+    self.flat_history, self.ladder_rung = False, 0  # what the last resort for refusals has changed (Gateway.ladder)
     self.finish_margin = self.margin_floor = FINISH_MARGIN_SEC
     self.call_seconds: list[float] = []  # how long the last five calls of the worker took
     self.draft_marks = 0  # marks of the time reminder passed so far
@@ -81,6 +83,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
     self.saved_outputs = 0
     # counts
     self.calls_made = 0  # model calls logged so far
+    self.output_reported = False  # the endpoint has reported output: the task is then graded as it stands
     self.tool_calls_run = 0  # turns with tool calls
     self.tools_ok = 0  # tool calls that did not fail
     self.tools_used = 0  # tool calls with valid arguments
@@ -210,8 +213,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
           self.session.final_message = narration_fallback
         return await self._exit(await self.finish("Time is almost up."))
       except (openai.OpenAIError, StreamBadRequest, StreamCut) as exc:
-        # before the first reply, fail: the evaluator then runs the task again
-        if not any(m["role"] == "assistant" for m in self.messages):
+        # the evaluator runs a task again only when no output was ever reported: fail then, and only then
+        if not self.output_reported and not any(m["role"] == "assistant" for m in self.messages):
           raise
         if not self.session.final_message and narration_fallback:
           self.session.final_message = narration_fallback

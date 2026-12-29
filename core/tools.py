@@ -37,6 +37,7 @@ from core import errors
 from intake import TEXT_DIR
 from readers import DRAWING
 from core.actions import is_read_only
+from core.schema import json_objects, model_schema
 from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments
 
 MCP_START_WAITS = (3, 6, 12, 24, 48)  # seconds between the attempts to start a task server
@@ -288,7 +289,8 @@ MCP_TOOLS = [
         "Run one of the task's own tools.",
         ["tool", "arguments"],
         tool={"type": "string", "description": "The tool's name as listed."},
-        arguments={"type": "object"},
+        arguments={"type": "string",
+                   "description": 'The tool\'s arguments as one JSON object, for example {"id": 7}.'},
         retry_after_observation={
             "type": "boolean",
             "description": "Explicitly retry an identical mutation with an unknown outcome, only after a read-only MCP call established it did not happen.",
@@ -616,6 +618,7 @@ class Tools:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
+        args = json_objects(model_schema(t.get("inputSchema")), args)
         # Validate schema before reading/base64-encoding potentially multi-MB @path files.
         # If the only complaints are regex pattern mismatches while an @path placeholder
         # is present in a byte parameter, encode first and re-validate against the result.
@@ -1619,6 +1622,8 @@ class Tools:
           if FILE_ARGUMENT not in str(part.get("description", "")):
             part["description"] = f"{part.get('description', '')} {FILE_ARGUMENT}".strip()
         name = re.sub(r"[^A-Za-z0-9_-]", "_", f"{server.name}__{t['name']}")
+        if not re.match(r"[A-Za-z_]", name):
+          name = "t_" + name  # a function name starts with a letter or an underscore
         self.mcp[unique_name(name, self.mcp)] = (server, t)
       complete = getattr(server, "catalog_complete", True)
       status = "complete" if complete else "INCOMPLETE: " + getattr(server, "catalog_warning", "pagination did not finish")
@@ -1635,12 +1640,14 @@ class Tools:
       if len(desc) > 1024:
         marker = "... [truncated]"
         desc = desc[:1024 - len(marker)] + marker
+      parameters = model_schema(t.get("inputSchema"))
+      if parameters is None:
+        continue  # reached through mcp_call only
       functions[name] = {
           "type": "function", "function": {
               "name": name,
               "description": desc,
-              "parameters": {k: v for k, v in (t.get("inputSchema") or {}).items() if k != "$schema"}
-                  or {"type": "object", "properties": {}},
+              "parameters": parameters,
           },
       }
     # Keep the broker reachable even when every task function fits natively.
@@ -1670,7 +1677,7 @@ class Tools:
           ] or [n for (n, (s, x)), _ in ranked if s is server and is_read_only(x)]
           if readers and readers[0] not in ordered:
             ordered.append(readers[0])
-      for name in ordered:
+      for name in (n for n in ordered if n in functions):
         size = len(json.dumps(functions[name])) + 2
         if len(selected) >= limit:
           break
