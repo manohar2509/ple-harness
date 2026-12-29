@@ -1,14 +1,18 @@
 # Development status
 
-## 30 December: the rest of the task cards (branch `final-2026-12-29`)
+## 30 December: the task cards (branch `final-2026-12-29`)
 
-Errors and outages, context and MCP, verification and recheck, readers and scan, register rules and clause
-ids, and a protocol test. 55 of 55 suites pass. Nothing since `f18d0f3` has run on a real model.
+The offline gaps found by checking TASKS.md card by card are closed, except those below. 56 of 56 suites pass
+(1 test skipped). Nothing since `f18d0f3` has run on a real model.
 
-Not done: no resend of a refused write (T08) and an unknown leading verb can count as a read (T12), both
-against existing tests; more fake-application cases (T13); document outlines (T14); side-call ROW_RULES
-(T18); incremental scan index (T25); per-member zip index (T34); contact-test cache and delivery list from
-the version tree (T28, T29); one shared `moved_in`, a `WORK_DIR` setting and most test clean-up (T37-T40).
+Left on purpose: the checker keeps 3 GB of address space (T20; 2 GB may fail CAD libraries); a verb after an
+unknown first word still reads, as it cannot be told from an application prefix (T12); prompt wording pins stay
+until the wording changes (T38); big files are bounded by the scan's own memory cap, not a child process (T25).
+Not written: a synthetic IFC contact test (T15; no ifcopenshell here), a `WORK_DIR` setting (T39), a 200 MB
+drawing test (T25), and only part of the 32 fake-application cases (T13).
+
+Later, by the user's choice: paid runs (T03, T23, T24), artifacts, entry name and freeze (T10), writeup tooling
+and dead-code removal (T35, T36), and the writeup draft.
 
 ## 29 December: eleven fixes from the audit of b297e96 (branch final-2026-12-29)
 
