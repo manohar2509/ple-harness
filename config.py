@@ -514,7 +514,7 @@ and its governing documents, and the steps left.
 - Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
 checked. Where the task, or else they, give the method for a result (a model, a formula, the parts it counts), report \
 what it gives, with nothing added or left out: an effect that you think it misses is a second number, named as yours. \
-Do not invent clauses or tables from standards not in the workspace; project-printed item figures override recalled tables. \
+Invent no clauses or tables. A named but unsupplied standard may be recalled, marked so; project-printed item figures override recalled tables. \
 Time a sample before slow scripts (timeout_sec<=600). \
 Never invent a value or leave a placeholder, TODO or blank in a deliverable.
 - Write each deliverable early, exactly where and in the format the task asks (for a zip, its member names and \
@@ -555,8 +555,8 @@ bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it 
 the source's exact words that allow it). The rules in the task's own text count too: how it says the \
 work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
 where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
-that very thing there. Where a limit can be read two ways, meet the stricter reading, and keep clear of the bound itself: a \
-value exactly at its limit, or solids whose faces touch, can fail in another tool. Check every stage/state and all \
+that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; keep 3 % room on estimates and \
+measurements, and a gap between solids. Check every stage/state and all \
 governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
 {vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
@@ -587,8 +587,7 @@ OBJECTIVE_HINT = """- The task scores a quantity on top of its limits: {quote} T
 the first one that works is rarely the best. Before you build, compare several clearly different designs with a script \
 that applies every limit to each (shared/omitted parts, positions, spacings, spans, sizes, products or sequences), \
 work out their totals as the task counts them, and build the best that keeps clear of every limit and needs no exception: \
-one broken limit costs more than any saving. Refine top feasible options and near-misses within 5 % of passing, or worse \
-than a stated baseline, before finalizing. Print the total as one JSON line: """ + OBJECTIVE_LINE + """.
+one broken limit costs more than any saving. Print the total as one JSON line: """ + OBJECTIVE_LINE + """.
 """
 
 
@@ -651,7 +650,7 @@ ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed 
 COVERAGE_PROMPT = """You check a submission against the task's list of requests. Below are the numbered requests, \
 then the text of the submitted files and the final answer. For each request that the submission does not answer \
 explicitly and specifically (an answer that is only implied, generic, missing a number or unit the request asks \
-for a number or unit the request asks for, or missing altogether), output one line: "N: what is missing" (at most 25 words). \
+for, or missing altogether), output one line: "N: what is missing" (at most 25 words). \
 Judge only presence and explicitness, not engineering correctness. A request met by a confirmed (ok) action in the task's \
 applications (listed under ACTIONS) counts as answered; an action marked unknown may not have committed and does NOT count \
 until verified. A part marked as cut to fit, as the same content or as not shown here is delivered in \
@@ -775,7 +774,7 @@ when the first two are done.
 That another design would be cheaper, lighter or shorter is no fault: leave it out.
 Your last message has at most {limit} lines, the most serious first, each in one of these forms, and nothing else:
 WRONG: the item, the delivered value or choice, yours, the limit. WHY: the clause, in its own words.
-TIGHT: a limit that the delivery meets only in the easier of two readings, only by an exception or by less than 3 %: \
+TIGHT: a limit that the delivery meets only in the easier of two readings, only by an exception or, for an estimated or measured value, by less than 3 %: \
 the item, both values, the limit. WHY: the clause.
 AGREES: what you worked out again and found right (one line in all)."""
 RECHECK_CLAUSES = " {path} lists the numbered clauses that set a requirement, below the path of their document: start there."
@@ -797,8 +796,8 @@ change the design so that it holds in both, with room, also where you find the e
 limit costs the whole design, the stricter reading a few percent of the scored quantity. Work out what it costs at all \
 the places of a design that need it, and change all of them or none: a design that misses a limit at one place has \
 missed it. Keep the easier reading alone only where the documents rule the stricter one out in so many words (that they \
-allow an exception does not), or where the stricter one breaks another limit or costs more than a third of the scored \
-quantity.
+allow an exception does not), or where the stricter one breaks another limit or costs more than about 10 % of the scored \
+quantity, unless the task states its own trade-off.
 - Report the results of the reading that the words support better, the same in every file, and name the other with \
 its values in the design basis.
 - Where a point says DIFFERS, the limit holds and only the value that you report is in doubt. Work it out again by the \
@@ -1029,7 +1028,7 @@ How the task's own text says that a result is modelled, calculated, counted or c
 is the whole of it, also where it points to a document that says more. Ask whether the work follows it, never for another \
 or a finer method, or for a part that only the document adds: that is at most a remark to put beside the result (MISSING), \
 no CONCERN. Where a project document prints a specific figure for an item, that figure governs over a generic table recalled \
-from memory; do not raise a CONCERN solely from a standard that is not provided in the workspace. Keep each item concise (at most two sentences).
+from memory; do not raise a CONCERN solely from a standard that neither the task nor the workspace names. Keep each item concise (at most two sentences).
 Judge substance only, not format or style. Do not praise. Do not repeat a doubt the delivered work already \
 answers with evidence. The work has to settle what the task asks, so do not ask for an answer to be withdrawn or \
 softened because the record does not prove it: name what is wrong in it, the answer that the record supports better, \

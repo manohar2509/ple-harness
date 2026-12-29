@@ -176,8 +176,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
     scored = scored_quantity(brief_text, 2)
     objective_hint = ""
     if scored:
-      full_hint = OBJECTIVE_HINT.format(quote=" / ".join(scored))
-      objective_hint = full_hint if LIMITS_CHECK else full_hint.split(" The limits checker")[0] + "\n"
+      objective_hint = OBJECTIVE_HINT.format(quote=" / ".join(scored))
     solids_needed = False
     if left is None or left > self.finish_margin + 30:
       solids_needed = await self.soft("place_contact_test", self.place_contact_test(), False)
