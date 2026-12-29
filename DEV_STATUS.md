@@ -1,5 +1,19 @@
 # Development status
 
+## 29 December: eleven fixes from the audit of b297e96 (branch final-2026-12-29)
+
+Offline only: **nothing below has been measured on a model.** 44/44 suites pass on Python 3.12; `import serve` works.
+Each fix has a test that failed before it.
+
+- A refused request no longer ends the run: task tool schemas are declared in the subset endpoints take, the broker's arguments are a string, an unknown 400 gets a fixed fallback ladder (T01).
+- Neither does an unreadable stream event, a crashing stage or tool (T02), or repeated malformed tool calls (T11).
+- Supplied inputs no longer count as delivered in a nested task folder (T04). Long command output shows about 59,000 characters again (T06).
+- The coverage check survives a missing output at the first finish (T19). An exit that cannot verify keeps the newer files (T07).
+- The graded message stays the latest complete answer (T05). Not done: comparing answers after a long rewrite.
+- Task applications: no stale session id, a late server is reached (T08). A change refused for its session is still not resent by itself, unlike the card: an existing test guards that.
+- Large scans are viewed within memory (T09). Writing long content no longer stalls the event loop (T33).
+- Not done from T06: a saved output can still be pruned past 100 MB while a message names it.
+
 ## 26 December: what the second whole runs changed
 
 Two whole runs without a paid model (roof deck 0.369, cable sizing 0.86 to 0.90 with its written criteria not yet judged) each lost points to the harness itself:
