@@ -321,6 +321,8 @@ class Quality(Recheck):
     except (taskbridge.TaskError, ValueError) as exc:
       self.code_check_unknown = f"code checks could not run ({type(exc).__name__})"
       await self.session.log(self.code_check_unknown)
+      self.check_notes = ["The code checks could not run, so nothing is known about your files:"
+                          " open each deliverable once yourself."]
       return []
     # worth a look, but not a fault (rows that repeat one another, a short report)
     self.check_notes = [f[len("CHECK: "):] for f in faults if f.startswith("CHECK: ")]

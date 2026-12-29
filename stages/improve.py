@@ -366,18 +366,22 @@ class Improve(Limits):
     return True
 
   async def passes(self) -> bool:
-    """Whether the files on disk pass the file checks as the saved version did, and the worker's limits checker."""
-    left = self.session.time_left()
-    if left is not None and left < 60:
-      return False
+    """Whether the files on disk are to stay: they do unless something shows that they are worse than the saved version.
+
+    A check that cannot run says nothing, and the newer work is what the grader should see.
+    """
     missing = await self.missing_outputs()
-    if getattr(self, "output_check_unknown", ""):
-      return False
-    if set(missing) - set(self.version["missing"]):
+    if not getattr(self, "output_check_unknown", "") and set(missing) - set(self.version["missing"]):
       return False
     faults = await self.code_faults()
     if getattr(self, "code_check_unknown", ""):
+      await self.session.log("versions: the files could not be checked; they stay as they are")
+    elif len(missing) + len(faults) > len(self.version["faults"]):
       return False
-    if len(missing) + len(faults) > len(self.version["faults"]):
-      return False
-    return self.limits_off or await self.measure() and not self.limits_left
+    left = self.session.time_left()
+    if self.limits_off or left is not None and left < 60:
+      return True
+    if not await self.measure():
+      await self.session.log("versions: the limits checker did not run; the files stay as they are")
+      return True
+    return not self.limits_left

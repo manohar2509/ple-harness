@@ -362,6 +362,35 @@ class Versions(unittest.TestCase):
     self.assertEqual("Closing summary: F1 is 75 m.", asyncio.run(self.agent.leave(text)))
     self.assertIn("F1,75", self.path("output/feeders.csv").read_text())
 
+  def rework_then_exit(self, left=40, **broken):
+    self.session.instruction = TASK.replace("as short as practical", "drawn on one sheet")
+    self.design(80, 70)
+    self.assertEqual("", self.answer("First design."))
+    self.agent.tool_calls_run += 1
+    self.design(75, 70)
+    for name, value in broken.items():
+      setattr(self.agent, name, value)
+    self.session.left = left
+    self.agent.record_answer("Second design, reworked.")
+    return asyncio.run(self.agent.leave("Second design, reworked."))
+
+  def test_a_rework_that_cannot_be_verified_in_time_stays(self):
+    self.assertEqual("Second design, reworked.", self.rework_then_exit())
+    self.assertIn("F1,75", self.path("output/feeders.csv").read_text())
+
+  def test_a_checker_that_does_not_finish_does_not_bring_the_old_version_back(self):
+    async def no_report():
+      return False
+    self.assertEqual("Second design, reworked.", self.rework_then_exit(left=600, measure=no_report))
+    self.assertIn("F1,75", self.path("output/feeders.csv").read_text())
+
+  def test_code_checks_that_cannot_run_keep_the_files_and_say_so(self):
+    async def unknown(**kwargs):
+      self.agent.code_check_unknown = "code checks could not run"
+      return []
+    self.assertEqual("Second design, reworked.", self.rework_then_exit(left=600, code_faults=unknown))
+    self.assertIn("F1,75", self.path("output/feeders.csv").read_text())
+
   def test_time_up_while_only_scripts_ran_gives_the_saved_answer(self):
     self.design(80, 70)
     self.answer("First design, in full.")
