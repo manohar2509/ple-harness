@@ -21,6 +21,7 @@ import checks
 import hashlib
 import json
 import openai
+import traceback
 import taskbridge
 from typing import Any
 from config import (CONTEXT_TOKENS, CONTINUE_ROUNDS, EFFORT, EFFORT_ORDER, EMPTY_PERSIST, EMPTY_TIME_SHARE,
@@ -38,6 +39,9 @@ from stages.basis import Basis
 from stages.limits import scored_quantity
 from stages.intake import Intake
 from stages.quality import Quality, announces_work
+
+
+LOOP_RECOVERIES = 3  # how often the loop is taken up again after an unexpected exception
 
 
 class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, Quality):
@@ -114,7 +118,18 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         f" tools_used={self.tools_used}, tools_ok={self.tools_ok}"
     )
     await self.flush_events(force=True)
-    return await self.leave(text)
+    return await self.soft("leave", self.leave(text), text)
+
+  def answer_open_calls(self) -> None:
+    """Gives every tool call still without a result one, as an endpoint requires."""
+    answered = {m.get("tool_call_id") for m in self.messages if m.get("role") == "tool"}
+    for n in range(len(self.messages) - 1, -1, -1):
+      if self.messages[n].get("role") == "assistant":
+        for call in self.messages[n].get("tool_calls") or ():
+          if call.get("id") not in answered:
+            self.messages.append({"role": "tool", "tool_call_id": call.get("id"),
+                                  "content": "error: an internal failure; check whether this call took effect"})
+        return
 
   async def run(self) -> str:
     """Runs the tool-calling loop until the task is complete.
@@ -123,8 +138,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       The final answer: the model's own summary of the work.
     """
     self.session.on_close = lambda: self.flush_events(force=True)
-    self.mcp_note = await self.connect_mcp()
-    await self.find_task_root()
+    self.mcp_note = await self.soft("connect_mcp", self.connect_mcp())
+    await self.soft("find_task_root", self.find_task_root(), None)
     try:
       made = await self.session.exec(SETUP, 30)
       if str(made.get("output", "")).strip():
@@ -146,10 +161,10 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         {"role": "user", "content": self.session.instruction},
     ]
     if left is None or left > self.finish_margin:
-      await self.preflight_task_files()
+      await self.soft("preflight_task_files", self.preflight_task_files(), None)
     left = self.session.time_left()
     if left is None or left > self.finish_margin:
-      await self.preflight_named()
+      await self.soft("preflight_named", self.preflight_named(), None)
     left = self.session.time_left()
     brief_parts = [self.session.instruction, self.named_text]
     for msg in self.messages[2:]:
@@ -164,7 +179,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       objective_hint = full_hint if LIMITS_CHECK else full_hint.split(" The limits checker")[0] + "\n"
     solids_needed = False
     if left is None or left > self.finish_margin + 30:
-      solids_needed = await self.place_contact_test()
+      solids_needed = await self.soft("place_contact_test", self.place_contact_test(), False)
     self.messages[0]["content"] = SYSTEM.format(
         workdir=self.root(),
         folder_note=FOLDER_NOTE if self.task_root else "",
@@ -181,11 +196,29 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       self.pinned = 2
     left = self.session.time_left()
     if left is None or left > self.finish_margin:
-      await self.scan_workspace()
+      await self.soft("scan_workspace", self.scan_workspace(), None)
     left = self.session.time_left()
     if left is None or left > self.finish_margin:
-      await self.list_asks()
+      await self.soft("list_asks", self.list_asks(), None)
     self.time_total = self.session.time_left()
+    for recovery in range(LOOP_RECOVERIES + 1):
+      try:
+        return await self.work()
+      except (openai.OpenAIError, taskbridge.Cancelled):
+        raise  # a failure before the first reply is raised on purpose
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if not any(m.get("role") == "assistant" for m in self.messages):
+          raise
+        await self.session.log(f"internal error ({recovery + 1}): {type(exc).__name__}: {exc}\n"
+                               f"{traceback.format_exc()[-1500:]}")
+        self.event("stage_failed", stage="loop")
+        self.answer_open_calls()
+        self.messages.append({"role": "user", "content": "An internal check failed. Continue the task."})
+    self.termination_reason = "internal errors ended the run before completion could be confirmed"
+    return await self._exit(self.session.final_message)
+
+  async def work(self) -> str:
+    """The loop itself: model calls and tool calls until an answer is accepted."""
     head = ""  # the start of an answer cut off at the output limit
     continued = 0  # how often it was asked to go on
     empty = 0  # replies in a row with neither text nor a tool call
@@ -478,12 +511,12 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       meta_parts.append(f"{self.tokens_used / 1e6:.1f}/{TOKEN_BUDGET / 1e6:.0f}M tok")
     meta = f" [{' | '.join(meta_parts)}]"
     if left is not None:
-      self.add_to_last(f"\n[{int(left // 60)} minutes left]{meta}" + self.tokens_word() + await self.draft_reminder())
+      self.add_to_last(f"\n[{int(left // 60)} minutes left]{meta}" + self.tokens_word() + await self.soft("draft_reminder", self.draft_reminder()))
     else:
-      self.add_to_last(f"\n{meta.strip()}" + self.tokens_word() + await self.draft_reminder())
-    word = await self.basis_word(arguments)
+      self.add_to_last(f"\n{meta.strip()}" + self.tokens_word() + await self.soft("draft_reminder", self.draft_reminder()))
+    word = await self.soft("basis_word", self.basis_word(arguments))
     if word:
       self.add_to_last(word)
     self.attach_images()
     if self.next_tokens() > self.compact_at():
-      await self.compact()
+      await self.soft("compact", self.compact(), False)

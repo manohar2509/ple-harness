@@ -736,6 +736,11 @@ class Tools:
         RuntimeError,
     ) as exc:
       return f"error: {type(exc).__name__}: {exc}"
+    except taskbridge.Cancelled:
+      raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # a bug in a tool must not end the run
+      await self.session.log(f"tool {name} failed: {type(exc).__name__}: {exc}")
+      return f"error: {type(exc).__name__}: {exc}"
 
   async def with_files(self, tool: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     """The arguments of an MCP call with each `@path` in a base64 parameter replaced by that file.
@@ -1573,6 +1578,9 @@ class Tools:
   async def connect_mcp(self, read_only: bool = False) -> str:
     """Builds one bounded, frozen native menu plus a complete local MCP broker."""
     specs = sorted(self.session.mcp_servers, key=lambda s: (str(s.get("name", "")), str(s.get("url", ""))))
+    for spec in [s for s in specs if not (s.get("name") and s.get("url"))]:
+      await self.session.log(f"MCP server entry without a name or url skipped: {str(spec.get('name', ''))[:80]!r}")
+    specs = [s for s in specs if s.get("name") and s.get("url")]
     semaphore = asyncio.Semaphore(4)
 
     async def connect(spec):

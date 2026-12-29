@@ -413,6 +413,23 @@ def _plain_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
   return list(messages[:first]) + [{"role": "user", "content": "\n".join(lines)}]
 
 
+async def readable(stream: Any):
+  """The stream's events; one that cannot be read ends it as a cut stream, which is retried."""
+  events = stream.__aiter__()
+  while True:
+    try:
+      event = await events.__anext__()
+    except StopAsyncIteration:
+      return
+    except ValueError as exc:  # json.JSONDecodeError and pydantic's ValidationError
+      raise StreamCut(f"unreadable stream event: {exc}") from exc
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      if not type(exc).__module__.startswith(("httpx", "httpcore")):
+        raise
+      raise StreamCut(f"the stream broke: {type(exc).__name__}: {exc}") from exc
+    yield event
+
+
 class Gateway:
   """Calls the model: streaming, retries and fixes for endpoint refusals."""
 
@@ -1003,7 +1020,7 @@ class Gateway:
       self.check_request_bytes(body)
       stream = await client.chat.completions.create(**body)
       try:
-        async for chunk in stream:
+        async for chunk in readable(stream):
           reply.usage = chunk.usage or reply.usage
           if not chunk.choices:
             continue
@@ -1111,7 +1128,7 @@ class Gateway:
     self.check_request_bytes(body)
     stream = await client.responses.create(**body)
     try:
-      async for event in stream:
+      async for event in readable(stream):
         kind = getattr(event, "type", "")
         if kind == "response.output_text.delta":
           reply.text += event.delta or ""

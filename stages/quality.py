@@ -21,6 +21,7 @@ import intake
 import json
 import posixpath
 import re
+import traceback
 import readers
 import shlex
 import taskbridge
@@ -698,6 +699,18 @@ class Quality(Recheck):
     await self.session.log(f"ask coverage: {len(missing)} of {len(asks)} request(s) not answered explicitly")
     return missing[:15]
 
+  async def soft(self, stage: str, work: Any, default: Any = "") -> Any:
+    """An optional step's result, or `default` when it crashes: a bug in it must not end the run."""
+    try:
+      return await work
+    except taskbridge.Cancelled:
+      raise
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      trace = "".join(traceback.format_exc().splitlines(True)[-5:])
+      await self.session.log(f"stage {stage} failed: {type(exc).__name__}: {exc}\n{trace[:1500]}")
+      self.event("stage_failed", stage=stage)
+      return default
+
   async def finish_note(self, text: str) -> str:
     """The finish check: what the code finds unfinished when the model answers, or "" to accept.
 
@@ -721,12 +734,15 @@ class Quality(Recheck):
       await self.session.log(f"finish check: an answer before any tool ran, sent back ({self.start_rounds} of {START_ROUNDS})")
       return START_NOTE
     # a file fault that stays (the task may allow it, or the check may be wrong) holds up none of the others
-    note = await self.file_note(text) or await self.limits_note()
+    note = (await self.soft("file_note", self.file_note(text))
+            or await self.soft("limits_note", self.limits_note()))
     if not note:
-      await self.settle_version()  # the better of this version and the saved one goes on
+      await self.soft("settle_version", self.settle_version(), None)  # the better of this version and the saved one goes on
       said = getattr(self.session, "final_message", "") or text
-      note = (await self.improve_note() or await self.recheck_note() or await self.second_look(said)
-              or await self.answers_kept(said))
+      note = (await self.soft("improve_note", self.improve_note())
+              or await self.soft("recheck_note", self.recheck_note())
+              or await self.soft("second_look", self.second_look(said))
+              or await self.soft("answers_kept", self.answers_kept(said)))
       if note and self.put_back:
         note, self.put_back = self.put_back + "\n\n" + note, ""
       if note and self.looks_left:  # on lines that the worker has added to its checker since the last look
@@ -771,7 +787,7 @@ class Quality(Recheck):
     claimed = await self.claimed_missing(text, missing)
     if claimed:
       items.append("Your answer names files that do not exist: " + ", ".join(claimed[:12]))
-    unanswered = await self.unanswered_asks(text) if first else []
+    unanswered = await self.soft("unanswered_asks", self.unanswered_asks(text), []) if first else []
     if unanswered:
       items.append("These requests of the task are not answered explicitly in your files or answer (add each,"
                    " with its number, unit and source, where it belongs; an action already taken in an application"
