@@ -41,6 +41,7 @@ from stages.intake import Intake
 from stages.quality import Quality, announces_work
 
 
+MALFORMED_MAX = 8  # malformed tool calls in a row after which the model is taken to be stuck
 LOOP_RECOVERIES = 3  # how often the loop is taken up again after an unexpected exception
 
 
@@ -225,6 +226,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
     thought_out = 0  # those of them that the output limit cut off
     narration_fallback = ""  # latest reply held back by announces_work, kept if next call fails
     empty_retries = 0  # finish_note("") retries allowed after early file_note exit
+    malformed = 0  # malformed tool calls in a row
     while True:  # every exit goes through self._exit -> self.leave
       left = self.session.time_left()
       self.finish_margin = self.closing_margin()
@@ -292,7 +294,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         # <think> blocks pollute history.
         self.messages.append(reply.message())
       if reply.calls:
-        head, empty, continued, thought_out = "", 0, 0, 0
+        head, empty, continued, thought_out, malformed = "", 0, 0, 0, 0
         narration_fallback = ""
         self.empty_checked = False
         empty_retries = 0
@@ -340,16 +342,25 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
             "That reply says what you will do next. Do it now by calling your tools; answer only when the"
             " deliverables exist, and then give your complete final answer.")})
         continue
-      limit = EMPTY_PERSIST if left is not None and self.time_total and left > EMPTY_TIME_SHARE * self.time_total else 2
-      if reply.finish == "malformed_function_call" and empty < limit:
-        empty += 1
-        await self.session.log("model returned malformed_function_call; asking for smaller valid tool call")
-        self.messages.append({"role": "user", "content": (
-            "Your last tool call was malformed and did not execute. Retry with valid JSON arguments"
-            " (write large payloads in smaller chunks or via a short script).")})
+      if reply.finish == "malformed_function_call":
+        # counted apart from empty replies: this is mostly one large file written late in a run
+        malformed += 1
+        if malformed >= MALFORMED_MAX:
+          if not self.session.final_message and narration_fallback:
+            self.session.final_message = narration_fallback
+          return await self._exit(await self.finish("The model's tool calls keep failing."))
+        await self.session.log(f"model returned malformed_function_call ({malformed} in a row)")
+        note = ("Your last tool call was malformed and did not execute. Retry with valid JSON arguments"
+                " (write large payloads in smaller chunks or via a short script).")
+        if malformed >= 2:
+          self.effort_once = self.lower_effort("medium")
+          note = ("Your tool calls keep arriving malformed, and none of them ran. Do not pass a whole large file in one call:"
+                  " write it with bash in parts (cat >> file <<'EOF', about 200 lines at a time) or with a short Python script.")
+        self.messages.append({"role": "user", "content": note})
         continue
+      limit = EMPTY_PERSIST if left is not None and self.time_total and left > EMPTY_TIME_SHARE * self.time_total else 2
       if text:
-        empty = 0
+        empty = malformed = 0
         narration_fallback = ""
         self.record_answer(text)
         note = await self.finish_note(text)
