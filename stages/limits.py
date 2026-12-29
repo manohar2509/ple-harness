@@ -38,7 +38,7 @@ from core.util import unwrap
 # Runs in the task container. argv: the task folder, the start mark, the checker, the seconds it
 # may take, where the report goes, the folder of text copies, the prose extensions (JSON), the task text.
 LIMITS_SCRIPT = r'''
-import ast, csv, hashlib, html, io, json, os, re, signal, subprocess, sys, tokenize, zipfile
+import ast, csv, hashlib, html, io, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, tokenize, zipfile
 OLD_NAME = ''' + repr(OLD_NAME) + '\n' + checks.XLSX_ROWS + checks.NUMBERS + checks.UNITS_CONV + checks.CLAUSES + checks.WORDED + r'''
 root, mark, checker, seconds, report_path, text_dir, prose, instruction = sys.argv[1:9]
 manifest_path = sys.argv[9] if len(sys.argv) > 9 else ""
@@ -256,9 +256,24 @@ unique_names = sorted(n for n in everything_ids if "/" not in n and "!" not in n
 full_ids = sorted(n for n in everything_ids if "/" in n or "!" in n)
 env = dict(os.environ, LIMITS_SEEN=seen_path, PYTHONDONTWRITEBYTECODE="1",
            LIMITS_REALPATHS=json.dumps(real_map), LIMITS_NAMES=json.dumps(unique_names), LIMITS_IDS=json.dumps(full_ids))
+# the checker must not change what is graded: a copy of each delivered file is put back after it has run
+keep = tempfile.mkdtemp(prefix="limits_keep_")
+kept = {}
+for n, p in enumerate(files):
+    if os.path.isfile(p):
+        kept[p] = os.path.join(keep, str(n))
+        shutil.copy2(p, kept[p])
+
+def bounded():
+    for what, most in ((resource.RLIMIT_FSIZE, 200_000_000), (resource.RLIMIT_AS, 3 << 30)):
+        try:
+            resource.setrlimit(what, (most, most))
+        except (ValueError, OSError):
+            pass
+
 with open(out_path, "wb") as out, open(err_path, "wb") as err:
     run = subprocess.Popen(["python3", "-c", WRAP, checker], cwd=root, env=env, stdin=subprocess.DEVNULL,
-                           stdout=out, stderr=err, start_new_session=True)
+                           stdout=out, stderr=err, start_new_session=True, preexec_fn=bounded)
     try:
         code = run.wait(timeout=float(seconds))
     except subprocess.TimeoutExpired:
@@ -273,7 +288,14 @@ def read(p, size):
         return ""
 printed, error = read(out_path, 3_000_000), read(err_path, 200_000)
 report["output"] = printed[:8000]
-report["rewrote"] = [os.path.relpath(p, root) for p in files if state(p) != before[p]][:8]
+changed = [p for p in files if state(p) != before[p]]
+for p in changed:
+    if p in kept:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        shutil.copy2(kept[p], p)
+report["rewrote"] = [os.path.relpath(p, root) for p in changed][:8]
+shutil.rmtree(keep, ignore_errors=True)
+os.remove(out_path)
 if code is None:
     finish("error", error=f"it was still running after {seconds} seconds and was stopped; make it faster")
 if code and "Traceback (most recent call last)" in error:
@@ -950,7 +972,8 @@ class Limits:
       look.append("The checker never opens " + ", ".join(report["unread"]) + ": the same limits must hold in every"
                   " delivered file that states them")
     if report["rewrote"]:
-      look.append("The checker changed delivered files (" + ", ".join(report["rewrote"]) + "): it must only read them")
+      must.append("BROKEN: your checker changed delivered files (" + ", ".join(report["rewrote"]) + "). The harness put"
+                  " them back. A checker only reads: move any writing into the program that builds the files")
     return must, look
 
   def new_looks(self, look: list[str]) -> list[str]:

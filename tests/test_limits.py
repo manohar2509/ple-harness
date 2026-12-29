@@ -385,6 +385,7 @@ class LimitsCheck(unittest.TestCase):
     self.file("output/feeders.csv")
     self.checker("open('output/feeders.csv', 'a').write('F3,10\\n')\n", line())
     self.assertIn("changed delivered files (output/feeders.csv)", self.note())
+    self.assertNotIn("F3,10", Path(self.session.workdir, "output/feeders.csv").read_text())  # put back
 
   # --- the limits of the run's own register, and the words of the limits
   def test_a_register_limit_no_line_tests_is_named_once(self):
