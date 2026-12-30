@@ -60,6 +60,8 @@ WEAK_READS = frozenset({"status", "check", "preview"})
 CONNECTORS = frozenset({"and", "then", "or"})
 SQL_CHANGE = re.compile(r"(?is)^(?:\s|\(|--[^\n]*\n|/\*.*?\*/)*(?:(?:insert|update|delete|create|drop|alter|merge|truncate|replace|grant|revoke)\b"
                         r"|with\b.*?\b(?:insert|update|delete|merge)\b)")
+# a change after the first statement: "SELECT 1; DELETE FROM assets"; what stands in quotes or comments is no statement
+SQL_QUIET = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
 
 
 def name_words(name: str) -> list[str]:
@@ -75,7 +77,9 @@ def is_read_only(tool: dict[str, Any], args: Any = None) -> bool:
   if annotations.get("destructiveHint") is True:
     return False
   if isinstance(args, dict) and any(
-      isinstance(args.get(key), str) and SQL_CHANGE.match(args[key]) for key in ("query", "sql", "statement")):
+      isinstance(args.get(key), str) and (SQL_CHANGE.match(args[key]) or any(
+          SQL_CHANGE.match(part) or re.match(r"(?i)\s*(?:exec(?:ute)?|call)\b", part) for part in SQL_QUIET.sub(" ", args[key][:20000]).split(";")[1:]))
+      for key in ("query", "sql", "statement")):
     return False
   return _name_reads(str(tool.get("name") or ""))
 

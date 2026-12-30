@@ -259,8 +259,8 @@ class Intake:
     await self.session.log(f"preflight read {len(found)} named file(s)")
 
   def named_inputs(self) -> list[str]:
-    """The file names the instruction mentions, less the files it asks to be written."""
-    instruction = self.session.instruction
+    """The file names the task mentions, in its instruction and its brief files, less those it asks to be written."""
+    instruction = task_brief(self)
     write_paths, write_bases = self._write_filters(instruction)
     names = re.findall(
         r"(?<![\w/.-])((?:[\w.-]+/)*[\w.-]*[A-Za-z][\w.-]*\.(?:pdf|docx?|xlsx?|xlsm|csv|tsv|md|txt|json|ya?ml|"
@@ -299,7 +299,7 @@ class Intake:
       self.messages.append({"role": "user", "content": NO_COPIES_NOTE.format(why=why, folder=intake.TEXT_DIR) + there})
       return
     self.intake.plain = used_plain
-    self.intake.add_images(self.session.instruction)
+    self.intake.add_images(task_brief(self))
     self.intake.root = self.root()
     self.credit_preflight()
     self.messages.append({"role": "user", "content": self.intake.note(NOTE_CHARS) + await self.list_clauses()})
@@ -319,7 +319,7 @@ class Intake:
       return ""
     left_out = [d["path"] for d in self.intake.docs if not self.intake.project_allowed(d["path"])]
     try:
-      result = await self.session.exec(clauses.command(intake.TEXT_DIR, left_out, instruction), 300)
+      result = await self.session.exec(clauses.command(intake.TEXT_DIR, left_out, task_brief(self)), 300)
       counts = json.loads(str(result.get("output", "")).strip().splitlines()[-1])
       note = clauses.note(counts, BASIS_NOTE if BASIS_FIRST else "")
     except (taskbridge.TaskError, ValueError, IndexError, AttributeError, TypeError) as exc:

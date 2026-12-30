@@ -183,6 +183,16 @@ def json_objects(declared: Any, value: Any) -> Any:
     return value
   if isinstance(value, float) and value.is_integer() and declared.get("type") == "integer":
     return int(value)
+  options = declared.get("anyOf")
+  if isinstance(options, list):  # "an object or a number": the object came as text, as its own branch asked
+    if isinstance(value, str):
+      if any(o.get("type") == "string" and not o.get(MARK) for o in options):
+        return value  # a string is a value of its own here, and stays one
+      marked = next((o for o in options if o.get(MARK)), None)
+      return json_objects(marked, value) if marked else value
+    for option in options:
+      if option.get("type") == {dict: "object", list: "array"}.get(type(value)):
+        return json_objects(option, value)
   if isinstance(value, str) and declared.get(MARK):
     try:
       parsed = json.loads(value, strict=False)

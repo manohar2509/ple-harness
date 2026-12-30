@@ -244,6 +244,8 @@ SPACED = re.compile(r"\bspac(?:ed|ings?)\b|\bon cent(?:er|re)|\bo\.?c\b|\bapart\
 LENGTHS = {"ft", "in", "m", "mm", "cm"}
 FEET_INCHES = re.compile(r"(\d+)\s*(?:ft|feet|foot|')\s*-?\s*(\d+(?:\.\d+)?)\s*(?:in(?:ch(?:es)?)?\b|\")")  # 8 ft 6 in is one length
 CASE = re.compile(r"\b(?:where|when|if|then|unless|needs?|requires?)\b", re.I)  # "a guy where > 5 deg" is the case of a rule, not a bound
+# "< 5 m" is broken by 5 m itself; "<= 5 m" and "not more than 5 m" are not
+STRICT = re.compile(r"(?<![<>=-])[<>](?![=>])|(?<!not )(?<!no )\b(?:less|fewer|more|greater) than\b", re.I)
 # sizes whose number falls as the thing gets thicker, "8 AWG" or "22 gage", and "#8", which is a wire or a bar: they do not compare as numbers
 GAUGE = re.compile(r"\d\s*-?\s*(?:awg|ga(?:u?ge)?)\b|#\s*\d|\bawg\s*#?\s*\d", re.I)
 UNITS = {"feet": "ft", "foot": "ft", "'": "ft", "inches": "in", "inch": "in", '"': "in", "degrees": "deg", "degree": "deg", "\u00b0": "deg",
@@ -315,13 +317,17 @@ def quantity(cell: str) -> tuple[str, float, str] | None:
   before, _, after = text.partition(found[0])
   unit = re.match(r"\s*(?!m(?:in|ax)imum)(deg\s?[cfk]|[a-z%\u00b0'\"]+[23\u00b2\u00b3]?(?:/[a-z0-9]+)?)", after.lower())  # 90 min is a time, 36 in min a bound
   low = f" {before} {after[unit.end():] if unit else after} ".lower()
-  if re.search(r"<|\u2264|\bmax|at most|(?:not|no) (?:more|exceed|over|greater|longer|above)|up to|within", low):
+  if re.search(r"<|\u2264|\bmax|at most|(?:not|no) (?:more|exceed|over|greater|longer|above)|up to|within|(?<!not )(?<!no )\b(?:less|fewer) than\b", low):
     sign = "<="
-  elif re.search(r">|\u2265|\bmin(?:imum)?\b|at least|(?:not|no) (?:less|under|closer|below|fewer|shorter)", low):
+  elif re.search(r">|\u2265|\bmin(?:imum)?\b|at least|(?:not|no) (?:less|under|closer|below|fewer|shorter)|(?<!not )(?<!no )\b(?:more|greater) than\b", low):
     sign = ">="
   else:
     sign = "=" if "=" in before or "exactly" in low else ""
   name = (unit[1].replace("\u00b2", "2").replace("\u00b3", "3") if unit else "")
+  if unit:  # mW and MW, mPa and MPa: only the case of the letters tells them apart
+    cased = after[unit.start(1):unit.end(1)].replace("\u00b2", "2").replace("\u00b3", "3")
+    if cased in _shared["_CASED"]:
+      return sign, float(found[0]), cased
   name = re.sub(r"^deg\s+([cfk])$", r"deg\1", name)
   return sign, float(found[0]), UNITS.get(name, name)
 
@@ -333,12 +339,18 @@ def room(row: dict[str, str]) -> float | None:
     return None
   is_delta = bool(_DELTA_TEMP.search(f"{row.get('bound', '')} {row.get('why', '')} {row.get('item', '')}"))
   pair = _unit_pair(value[1], value[2], bound[1], bound[2], temp_delta=is_delta)
-  if pair is None or not pair[1]:
+  if pair is None:
     return None
   v_num, b_num = pair
-  over = (v_num - b_num) / abs(b_num)
-  if abs(over) < 1e-3:
-    return 0.0  # the bound itself, as far as a rounded value tells
+  if b_num:
+    over = (v_num - b_num) / abs(b_num)
+  else:  # a bound of nothing has no share to measure by: any difference is the whole of it
+    over = float((v_num > 0) - (v_num < 0))
+  count = not value[2] and not bound[2] and v_num == int(v_num) and b_num == int(b_num)  # pieces are not rounded
+  if abs(over) < 1e-3 and not count:
+    return -1e-9 if STRICT.search(row["bound"]) and v_num == b_num else 0.0  # the bound itself, as far as a rounded value tells
+  if not over:
+    return -1e-9 if STRICT.search(row["bound"]) else 0.0
   return -over if bound[0] == "<=" else over if bound[0] == ">=" else -abs(over)
 
 

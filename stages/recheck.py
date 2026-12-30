@@ -38,7 +38,7 @@ import checks
 import taskbridge
 from config import (LIMITS_PATH, LIMITS_PROSE, NOTE_CHARS, RECHECK, RECHECK_AGAIN, RECHECK_AGAIN_ASK, RECHECK_AGAIN_NOTE, RECHECK_AGAIN_SEC,
                     RECHECK_AGAIN_TURNS, RECHECK_BACK, RECHECK_BACK_ROUNDS, RECHECK_BACK_TURNS, RECHECK_CLAUSES, RECHECK_DIR, RECHECK_HALF,
-                    RECHECK_MAX, RECHECK_MIN_SEC, RECHECK_NEAR, RECHECK_NOTE, RECHECK_PROMPT, RECHECK_REPLY, RECHECK_SEC, RECHECK_SHARE,
+                    RECHECK_GRACE_SEC, RECHECK_MAX, RECHECK_MIN_SEC, RECHECK_NEAR, RECHECK_NOTE, RECHECK_PROMPT, RECHECK_REPLY, RECHECK_SEC, RECHECK_SHARE,
                     RECHECK_SLICE, RECHECK_SLICE_LEAST, RECHECK_SLICE_LIST, RECHECK_SLICE_LOOK, RECHECK_SLICE_MAX, RECHECK_SLICE_OTHERS,
                     RECHECK_SLICE_PROMPT, RECHECK_SLICE_SOON, RECHECK_SLICE_STOP, RECHECK_SLICE_TABLE, RECHECK_SLICE_TURNS, RECHECK_SLICES,
                     RECHECK_SOON, RECHECK_STOP, RECHECK_STORE, RECHECK_TOOLS, RECHECK_TURNS, SCRATCH_DIR, VERSION_DIR, VIEW_IMAGES)
@@ -335,7 +335,8 @@ class Recheck(Improve):
         found, rows, goes_on = await self.hear(f"{n} of {len(checkers)}, after the rework", peer, turns,
                                                self.share_ends(ends, len(checkers) - n + 1), before)
         points += found
-        if not goes_on or not rows or any(r["verdict"] == "OPEN" for r in rows):
+        if (not goes_on or not rows or any(r["verdict"] == "OPEN" for r in rows)
+            or {i["id"] for i in peer.items} - {r["limit"] for r in rows}):
           all_clean = False
         if not goes_on:
           break
@@ -376,9 +377,11 @@ class Recheck(Improve):
     if not rows:
       await self.session.log(f"independent check {which}: WARNING verdicts table is empty after {rounds} round(s)")
     open_ids = {r["limit"] for r in rows if r["verdict"] == "OPEN"}
-    if open_ids:
-      unverified = [f"UNVERIFIED: {i['id']} ({i['source'][:80]}): {i['words'][:120]} remained OPEN"
-                    for i in peer.items if i["id"] in open_ids]
+    held = {r["limit"] for r in rows}
+    unverified = [f"UNVERIFIED: {i['id']} ({i['source'][:80]}): {i['words'][:120]} "
+                  + ("remained OPEN" if i["id"] in open_ids else "was never checked")
+                  for i in peer.items if i["id"] in open_ids or rows and i["id"] not in held]
+    if unverified:  # a limit without a line is no pass
       self.unverified_limits = list(getattr(self, "unverified_limits", ()) or ()) + unverified
     found = verdicts.findings(peer.items, rows, peer.table, before) + others
     self.event("recheck_table", check=which, limits=len(peer.items), lines=len(rows), lacking=len(lacking),
@@ -467,6 +470,16 @@ class Recheck(Improve):
       return "", isinstance(exc, (CutOff, StreamCut))
 
   async def converse(self, turns: int, stop_at: float | None) -> str:
+    """Runs the check (talk_through) with its tools, too, cut to end by `stop_at` seconds left on the clock."""
+    held = getattr(self, "finish_margin", 0.0)
+    if stop_at is not None:  # commands and application calls end before the finish margin
+      self.finish_margin = max(held, stop_at - RECHECK_GRACE_SEC)
+    try:
+      return await self.talk_through(turns, stop_at)
+    finally:
+      self.finish_margin = held
+
+  async def talk_through(self, turns: int, stop_at: float | None) -> str:
     """Runs this agent's tools until it answers. After `turns` calls, or at `stop_at` seconds left, it has to.
 
     A model does not count its own calls: it is told when half of them are used, and when few are left. One
@@ -477,6 +490,8 @@ class Recheck(Improve):
     call is a good end too where the harness reads a table: it writes the last lines.
     """
     half, soon, stop = self.turn_words
+    # no call of the check, retries included, runs on into the time of the repairs
+    cut = {} if stop_at is None else {"reserve": self.finish_margin}
     first, step = turns // 3, max(3, turns // 8)  # after how many calls the table is looked at
     bare = len(await self.without_line())  # how many limits had no line when it was last looked at
     silent = 0
@@ -485,9 +500,9 @@ class Recheck(Improve):
       last = turn == turns or silent > 1 or stop_at is not None and left is not None and left < stop_at
       if last:
         self.messages.append({"role": "user", "content": stop})
-      reply = await self.complete("auto")
+      reply = await self.complete("auto", **cut)
       if last and reply.calls and not self.table:  # it would go on, but what it says is the result
-        reply = await self.complete("none")
+        reply = await self.complete("none", **cut)
         reply.calls.clear()
       text = visible(reply.text or "")
       if not reply.calls and (last or text):

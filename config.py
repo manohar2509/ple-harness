@@ -809,6 +809,7 @@ RECHECK_CLAUSES = " {path} lists the numbered clauses that set a requirement, be
 RECHECK_HALF = """{used} of your {turns} turns are used. Which limits on what is built or arranged have you not yet worked out \
 for every item they apply to? Do these next; prices, rates and other copied values come last."""
 RECHECK_NEAR = 6  # turns before the last at which it is told to come to its report
+RECHECK_GRACE_SEC = 45  # how far the last call of a check may run past its end: the report has to come out
 RECHECK_SOON = "{left} turns are left. Finish the limit you are on, then report in the form asked for."
 RECHECK_STOP = "Stop here. Report now what you have found so far, in the form asked for, and nothing else."
 RECHECK_NOTE = """Before you finish: a checking engineer who has seen none of your notes or programs took the choices in your \

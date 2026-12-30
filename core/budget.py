@@ -124,10 +124,18 @@ class Budget:
     full = getattr(self, "full_answer", "")
     if full and self.session.final_message == full and self.tool_calls_run == getattr(self, "full_at", -1):
       return full  # nothing has changed since the complete answer: a summary could only be a poorer one
+    absent = []
+    if (left is None or left > 90) and hasattr(self, "missing_outputs"):
+      try:
+        absent = await self.missing_outputs()
+      except Exception as exc:  # pylint: disable=broad-exception-caught  # the closing has to go on
+        await self.session.log(f"closing: the output check did not run ({type(exc).__name__})")
     self.messages.append({
         "role": "user",
         "content": (
-            f"{why} Stop working now and answer with your final summary: the"
+            (f"These files that the task asks for do NOT exist: {', '.join(absent[:8])}. Say so plainly, and never describe"
+             " a file as written or delivered unless you saw it being written. " if absent else "")
+            + f"{why} Stop working now and answer with your final summary: the"
             " direct answers and key results, each deliverable and where it is,"
             " and anything left unfinished. Do not call any tools."
         ),
@@ -176,6 +184,8 @@ class Budget:
       self.closing = False
     if not text:
       self.termination_reason = "the closing summary could not be completed before stopping"
+    if absent:  # said by the harness too: a model has claimed files that were never written
+      text = (f"Not delivered: {', '.join(absent[:8])} did not exist when the work stopped.\n\n" + (text or self.session.final_message)).rstrip()
     if text and full and full not in text and (len(full) >= 600 or len(text) < len(full)):  # the summary adds to the complete answer, never replaces it
       return self.session.final_message.rstrip() + "\n\n" + text
     return text or self.session.final_message

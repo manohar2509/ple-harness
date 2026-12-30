@@ -139,11 +139,19 @@ elif action == "swap":
     except (OSError, ValueError):
         start = {}
     now = save(store + ".other")
-    for rel in was:
-        put(os.path.join(held, rel), os.path.join(root, rel))
-    for rel in now:
-        if rel not in was and not shipped(rel, start):
-            os.remove(os.path.join(root, rel))  # its copy is in the other version
+    try:
+        for rel in was:
+            put(os.path.join(held, rel), os.path.join(root, rel))
+        for rel in now:
+            if rel not in was and not shipped(rel, start):
+                os.remove(os.path.join(root, rel))  # its copy is in the other version
+    except OSError as exc:  # a full disk half way must not leave a mix of the two
+        for rel in was:
+            if rel not in now and os.path.isfile(os.path.join(root, rel)) and not shipped(rel, start):
+                os.remove(os.path.join(root, rel))
+        for rel in now:
+            put(os.path.join(store + ".other", "files", rel), os.path.join(root, rel))
+        sys.exit(f"the swap stopped and was undone: {exc}")
     try:
         with open(os.path.join(store, "meta.json")) as f:
             meta = json.load(f)
@@ -201,7 +209,8 @@ class Improve(Limits):
       return False
     clashes, _, self.contact_pairs = await self.contacts_open()
     self.limits_report = report
-    self.limits_left = clashes + self.limits_open(report)[0]
+    # a rewrite that was put back says nothing about the design: limits_note leaves it out too
+    self.limits_left = clashes + [m for m in self.limits_open(report)[0] if not m.startswith("BROKEN: your checker changed")]
     return True
 
   def standing(self) -> tuple[int, float | None]:

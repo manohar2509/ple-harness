@@ -34,7 +34,7 @@ from config import (SOLIDS_HINT, ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, AS
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.telemetry import ACTOR
 from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES, EARLY_SHARE, FAULT_ROUNDS, FINISH_CHECK_MIN_SEC,
-                    FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, WAITS_FOR_OTHERS)
+                    FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, TOKEN_BUDGET, WAITS_FOR_OTHERS)
 from config import (REVIEW_BLIND, REVIEW_DOC_CHARS, REVIEW_DOCS_CHARS, REVIEW_DOCS_PATH, REVIEW_DRAWN, REVIEW_IMAGE_CHARS, REVIEW_IMAGES,
                     REVIEW_ENOUGH_SEC, REVIEW_GAPS, REVIEW_HEAD, REVIEW_MAX, REVIEW_MIN_SEC, REVIEW_MIN_SHARE, REVIEW_NOTE, REVIEW_OPEN_CHARS, REVIEW_PASS, REVIEW_PICTURES,
                     REVIEW_PROMPT, REVIEW_QUOTE, REVIEW_SEEN, REVIEW_SOURCES, REVIEW_UNOPENED)
@@ -298,9 +298,10 @@ class Quality(Recheck):
     grade, so it is told at each of DRAFT_SHARES of the time.
     """
     left = self.session.time_left()
-    if left is None or not self.time_total:
-      return ""
-    used = 1 - left / self.time_total
+    used = 0.0 if left is None or not self.time_total else 1 - left / self.time_total
+    of = "time"
+    if TOKEN_BUDGET and self.tokens_used / TOKEN_BUDGET > used:  # tokens can run out long before the clock
+      used, of = self.tokens_used / TOKEN_BUDGET, "token limit"
     passed = sum(used >= share for share in DRAFT_SHARES)
     if passed <= self.draft_marks:
       return ""
@@ -308,8 +309,8 @@ class Quality(Recheck):
     missing = await self.missing_outputs()
     if not missing:
       return ""
-    await self.session.log(f"time: {round(100 * used)}% used with no {', '.join(missing[:8])}; the model is told to write a first version")
-    return (f"\n[{round(100 * used)}% of the time is used and the task still has no " + ", ".join(missing[:8])
+    await self.session.log(f"{of}: {round(100 * used)}% used with no {', '.join(missing[:8])}; the model is told to write a first version")
+    return (f"\n[{round(100 * used)}% of the {of} is used and the task still has no " + ", ".join(missing[:8])
             + ". Write a complete first version now from what you know, then improve it in the time left.]")
 
   async def find_misplaced(self, missing: list[str]) -> None:
@@ -377,7 +378,7 @@ class Quality(Recheck):
     faults = [f for f in faults if not f.startswith(("CHECK: ", "UNKNOWN: "))]
     # writing no file is a fault only where the task names a file or a folder for
     # them (a task done through its application tools may write none)
-    instruction = self.session.instruction
+    instruction = task_brief(self)
     if not (named_outputs(instruction) or re.search(r"\b(?:outputs?|submission)/", instruction)):
       faults = [f for f in faults if f != checks.NO_FILES]
     await self.session.log(
@@ -595,7 +596,7 @@ class Quality(Recheck):
     if not self.review_due():
       return ""
     budget = min(200000, 3 * max(4000, self.compact_at() - 3000))
-    instruction = (self.session.instruction or "")[:budget // 4]
+    instruction = task_brief(self)[:budget // 4]
     asks = "\n".join(f"{i}. {a}" for i, a in enumerate(getattr(self, "asks", []), 1))[:3000]
     done = [a for a in getattr(self, "actions", {}).values() if a.get("status") in ("ok", "unknown")]
     def _fmt_act(a: dict[str, Any], arg_cap: int = 160, res_cap: int = 200) -> str:

@@ -144,7 +144,7 @@ seen_paths = [desc for _, (ident, desc) in sorted(where.items()) if ident in mea
 report["paths"] = seen_paths[:40]
 for p in files:
     try:
-        if os.path.getsize(p) <= 20_000_000:
+        if os.path.getsize(p) <= 2_000_000_000:
             report["file_hashes"][os.path.relpath(p, root)] = digest(p)
     except OSError:
         pass
@@ -253,6 +253,12 @@ env = dict(os.environ, LIMITS_SEEN=seen_path, PYTHONDONTWRITEBYTECODE="1",
 # the checker must not change what is graded: a copy of each delivered file is put back after it has run
 keep = tempfile.mkdtemp(prefix="limits_keep_")
 kept = {}
+held_before = {}
+for p in files:
+    try:
+        held_before[p] = digest(p)
+    except OSError:
+        pass
 for n, p in enumerate(files):
     try:
         if os.path.isfile(p) and os.path.getsize(p) <= 100_000_000:
@@ -286,11 +292,18 @@ def read(p, size):
 printed, error = read(out_path, 3_000_000), read(err_path, 200_000)
 report["output"] = printed[:8000]
 changed = [p for p in files if state(p) != before[p]]
+altered = []
 for p in changed:
-    if p in kept:
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        shutil.copy2(kept[p], p)
-report["rewrote"] = [os.path.relpath(p, root) for p in changed][:8]
+    try:
+        if p in kept:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            shutil.copy2(kept[p], p)
+        if held_before.get(p) != digest(p):
+            altered.append(p)
+    except OSError:
+        altered.append(p)
+report["rewrote"] = [os.path.relpath(p, root) for p in changed if p not in altered][:8]
+report["altered"] = [os.path.relpath(p, root) for p in altered][:8]
 shutil.rmtree(keep, ignore_errors=True)
 os.remove(out_path)
 if code is None:
@@ -844,6 +857,12 @@ class Limits:
       return [], ["The contact test did not finish, so nothing is known about clashes: test the solids yourself."], 0
     self.contacts_report, self.contacts_key = report, models_now
     must, look, total = [], [], 0
+    self.contacts_gaps = gaps = []  # what the test never saw: said with a note that goes back anyway, no reason for a round of its own
+    if report.get("state", "ran") != "ran":
+      gaps.append(f"The contact test could not run here ({str(report['state'])[:120]}), so nothing is known about clashes:"
+                  " test the solids yourself.")
+    if report.get("skipped"):
+      gaps.append("The contact test never read " + ", ".join(report["skipped"][:8])[:600] + ": test those solids yourself.")
     for m in models:
       # joints of one run and members that bear on each other are designed, unless the task counts every contact
       strict = STRICT_CONTACT.search(task_brief(self))
@@ -992,6 +1011,9 @@ class Limits:
     if report["rewrote"]:
       must.append("BROKEN: your checker changed delivered files (" + ", ".join(report["rewrote"]) + "). The harness put"
                   " them back. A checker only reads: move any writing into the program that builds the files")
+    if report.get("altered"):
+      must.append("ALTERED: your checker changed delivered files that could not be put back (" + ", ".join(report["altered"])
+                  + "). Build them again with the program that makes them, then check that they open. A checker only reads")
     return must, look
 
   def new_looks(self, look: list[str]) -> list[str]:
@@ -1107,7 +1129,7 @@ class Limits:
     self.limits_sent = True
     self.limits_at = self.tool_calls_run
     self.limits_named |= named
-    listed = "\n".join(f"- {i}" for i in items)
+    listed = "\n".join(f"- {i}" for i in items + list(getattr(self, "contacts_gaps", ())))
     if still:
       self.limits_asked_again = True
       return LIMITS_STILL.format(items=listed)

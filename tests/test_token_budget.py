@@ -129,7 +129,10 @@ class TokenBudget(unittest.TestCase):
       asyncio.run(a.complete())
     self.assertEqual([], sent, "nothing was sent")
     a.last_version = AsyncMock(return_value=False)
-    self.assertEqual("Summary: result.csv holds 12 rows.", asyncio.run(a.finish("The token limit of this task is almost used up.")))
+    answer = asyncio.run(a.finish("The token limit of this task is almost used up."))
+    self.assertTrue(answer.endswith("Summary: result.csv holds 12 rows."), answer)
+    self.assertTrue(answer.startswith("Not delivered: output/result.csv"), "no file was written, whatever the summary says")
+    self.assertIn("do NOT exist: output/result.csv", sent[0][-1]["content"])
     self.assertIn("token limit", sent[0][-1]["content"])
 
   def test_a_checker_leaves_room_for_the_repairs(self):

@@ -540,7 +540,8 @@ class MCPServer(taskbridge.MCPClient):
             await asyncio.sleep(1.0)
             continue
       break
-    self.images = []  # the images of this result, taken by the agent after the call
+    # held by this call alone: another call of the same server can run while a resource is being saved
+    images: list[tuple[str, str]] = []
     parts = []
     if getattr(self, "renewed", False):
       self.renewed = False
@@ -565,7 +566,7 @@ class MCPServer(taskbridge.MCPClient):
       elif kind == "image" and isinstance(item.get("data"), str):
         size = len(item["data"]) * 3 // 4
         if size <= MAX_VIEW_BYTES:
-          self.images.append((str(item.get("mimeType") or ""), item["data"]))
+          images.append((str(item.get("mimeType") or ""), item["data"]))
           parts.append(f"[image {item.get('mimeType', '')}, {size} bytes]")
         else:
           parts.append(f"[image {item.get('mimeType', '')}, {size} bytes: too large to show]")
@@ -584,9 +585,10 @@ class MCPServer(taskbridge.MCPClient):
     text = "\n".join(parts) or "(no content)"
     rich = any(isinstance(item, dict) and item.get("type") != "text" for item in content)
     failure = "" if result.get("isError") else errors.reported_failure(result, reads)
+    self.images = images  # the last result's, for a caller that asks the server
     return MCPResult(
         f"error: {text}" if result.get("isError") or failure else text,
-        images=self.images,
+        images=images,
         # kept apart only when it holds something the text does not: media, unknown
         # blocks, or metadata other than FastMCP's own mark on a wrapped value
         raw=result if rich or any(k != "fastmcp" for k in result.get("_meta") or {}) else None,

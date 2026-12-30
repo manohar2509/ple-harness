@@ -322,7 +322,10 @@ families = {}
 for d in docs:
     stem, ext = os.path.splitext(os.path.basename(d["path"]))
     if re.search(ISSUE, stem):
-        families.setdefault((re.sub(r"[ _.-]+", " ", re.sub(ISSUE, "", stem)).strip().lower(), ext.lower()), []).append(d)
+        # the same name in two projects is two documents; a folder that only says old or new is no project
+        place = "/".join(p for p in os.path.dirname(d["path"]).split("/")
+                         if p and not re.match(r"(?i)[\d._ -]*(?:archived?|superseded|previous|prior[ _-]issues?|old(?:er)?|void|replaced|current|latest|issued?|rev(?:ision)?[ _.-]?\w{0,3}|r\d+|v\d+)$", p)).lower()
+        families.setdefault((place, re.sub(r"[ _.-]+", " ", re.sub(ISSUE, "", stem)).strip().lower(), ext.lower()), []).append(d)
 for issues in families.values():
     newest = max(issues, key=lambda d: rev_rank(d["path"]))
     for d in issues:

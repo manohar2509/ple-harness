@@ -2202,6 +2202,15 @@ GUIDE = re.compile(r"(?m)^[ \t]*\*{3,}[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*\bNOTE:|(?
                    r"|\[(?:select|insert|specify|retain|delete)\b[^\]\n]{0,80}\]"
                    r"|^[ \t]*(?:Retain|Delete|Include)\b[^\n]{0,80}\b(?:if|where)\b", re.I)
 
+def guide_leftovers(path, text, label):
+    # a specification by its headings, or because the task folder holds a guide specification to edit; the same for
+    # text, DOCX and PDF: the reader sees no difference between them
+    guided = any(re.search(r"(?i)guide[ _-]?spec|ufgs|masterspec", str(n)) for n in start_files)
+    if guided or re.search(r"(?m)^\W*(?:SECTION \d\d ?\d\d ?\d\d|PART [123]\b)", text):
+        left = [" ".join(m.group(0).split())[:60] for m in GUIDE.finditer(text)]
+        if left:
+            report(path, label + f"{len(left)} leftover(s) of a guide specification, to resolve or remove: {'; '.join(left[:4])}")
+
 def check(path, data, name=""):
     ext = os.path.splitext(name or path)[1].lower()
     label = f"{os.path.basename(name)} inside it: " if name else ""
@@ -2270,6 +2279,8 @@ def check(path, data, name=""):
                     if REGISTER_AUDIT and not NON_REG_SHEET.match(sheet.strip()) and (
                         is_reg_book or "register" in sheet.lower() or is_register_table(rows)):
                         audit_register_rows(path, rows, f"{label}sheet {sheet}: ")
+        if ext in (".xlsx", ".xlsm") and any(n.startswith("xl/externalLinks/") for n in z.namelist()):
+            note(path, label + "the workbook takes values from another file, which whoever opens it does not have")
         if CONTENT and ext in (".docx", ".docm"):
             raw = z.read("word/document.xml").decode("utf-8", "replace")
             # Namespace prefixes are aliases, not document validity criteria.
@@ -2277,6 +2288,7 @@ def check(path, data, name=""):
             # reject an otherwise valid document merely because it uses ns0:.
             body = re.sub(r"<[^>]+>", "", re.sub(r"</(?:\w+:)?p>", "\n", raw))
             short_report(path, label, html.unescape(body), 0, "document")
+            guide_leftovers(path, html.unescape(body), label)
             remember(path, label, text_pairs(html.unescape(body)))
             _check_template(path, name, ext, data, label)
         check_text(label, path, html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</(?:(?:[\w.-]+:)?p|si|c)>", "\n", xml))))
@@ -2294,6 +2306,7 @@ def check(path, data, name=""):
             short_report(path, label, text, pages, "PDF")
             if text:
                 check_text(label, path, text)
+                guide_leftovers(path, text, label)
                 remember(path, label, text_pairs(text))
     elif ext in TEXT:
         text = data.decode("utf-8", "replace")
@@ -2303,12 +2316,8 @@ def check(path, data, name=""):
             except ValueError as exc:
                 report(path, label + f"invalid JSON: {exc}")
         check_text(label, path, text)
-        # a specification by its headings, or because the task folder holds a guide specification to edit
-        guided = any(re.search(r"(?i)guide[ _-]?spec|ufgs|masterspec", str(n)) for n in start_files)
-        if ext in (".md", ".txt") and (guided or re.search(r"(?m)^\W*(?:SECTION \d\d ?\d\d ?\d\d|PART [123]\b)", text)):
-            left = [" ".join(m.group(0).split())[:60] for m in GUIDE.finditer(text)]
-            if left:
-                report(path, label + f"{len(left)} leftover(s) of a guide specification, to resolve or remove: {'; '.join(left[:4])}")
+        if ext in (".md", ".txt"):
+            guide_leftovers(path, text, label)
         if CONTENT and ext != ".csv":
             remember(path, label, text_pairs(text))
         if ext == ".csv":
