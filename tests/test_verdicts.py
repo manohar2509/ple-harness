@@ -247,7 +247,7 @@ WRONG: F9 is off the list"""
 
   def test_the_findings_come_by_limit_and_the_broken_ones_first(self):
     points = verdicts.findings(self.items(), [
-        row(value="88.5 m"), row(item="F2", value="60 m", stated="55 m", verdict="DIFFERS"), row(item="F5", value="60 m", stated="55 m"),
+        row(value="88.5 m", verdict="TIGHT"), row(item="F2", value="60 m", stated="55 m", verdict="DIFFERS"), row(item="F5", value="60 m", stated="55 m"),
         row("L02", item="F3", value="3.4 m", bound="<= 3 m", stated="3.0 m", verdict="BREAKS", why='"supported every 3 m"'),
         row("L02", item="F4", value="3.2 m", bound="<= 3 m", verdict="BREAKS")])
     self.assertEqual(3, len(points))
@@ -333,7 +333,7 @@ WRONG: F9 is off the list"""
     before = [row(item="F1", value="95 m", verdict="BREAKS"), row(item="F2", value="96 m", verdict="BREAKS"), row(item="F3", value="89 m", verdict="TIGHT"),
               row(item="F4", value="60 m", stated="55 m", verdict="DIFFERS"), row(item="F6", value="50 m")]
     now = [row(item="feeder F1", value="95 m", verdict="BREAKS"), row(item="F2", value="93 m", verdict="BREAKS"), row(item="F3 to the end", value="88.9 m", verdict="TIGHT"),
-           row(item="F4", value="61 m", stated="55 m", verdict="DIFFERS"), row(item="F6", value="89.5 m")]
+           row(item="F4", value="61 m", stated="55 m", verdict="DIFFERS"), row(item="F6", value="89.5 m", verdict="TIGHT")]
     broken, tight = verdicts.findings(self.items()[:1], now, "", before)
     self.assertTrue(broken.startswith("WRONG: ") and "F1 " in broken and "F2 " in broken, broken)
     self.assertTrue(tight.startswith("TIGHT: ") and "F6 " in tight and "F3" not in tight, tight)  # F6 held with room before

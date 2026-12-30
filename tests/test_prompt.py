@@ -13,7 +13,8 @@ def check(name, ok, detail=""):
 
 # --- the worker's prompt: short, and about the work the graders score
 fields = dict(workdir="/filesystem/task", folder_note=config.FOLDER_NOTE, image_tool=", view_image", mcp=config.MCP_DIRECT,
-              vision=config.VISION_HINT, solids="", objective="", minutes=240)
+              vision=config.VISION_HINT, solids="", objective="", minutes=240, register=config.REGISTER_HINT,
+              limits=config.LIMITS_HINT.replace("{{", "{").replace("}}", "}"))
 keys = set(re.findall(r"(?<!{){(\w+)}(?!})", config.SYSTEM))
 check("prompt: exactly the fields the harness fills", keys == set(fields), str(sorted(keys)))
 system = config.SYSTEM.format(**fields)

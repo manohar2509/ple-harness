@@ -21,6 +21,7 @@ What the copy cannot express goes into the descriptions.
 import json
 from typing import Any
 
+MARK = "x-json-object"  # on a text field that stands for an object; never sent to the model
 JSON_OBJECT = "JSON object:"  # marks a free-form object that the model is asked to send as text
 KEPT = ("minItems", "maxItems", "minimum", "maximum", "minLength", "maxLength", "pattern", "default")
 FORMATS = ("date-time", "int32", "int64", "float", "double")
@@ -31,7 +32,25 @@ class _Recursive(Exception):
   """A schema that refers to itself cannot be written out."""
 
 
-def model_schema(schema: Any) -> dict[str, Any] | None:
+def model_schema(schema: Any, marked: bool = False) -> dict[str, Any] | None:
+  """The model's copy of a schema, or None where the tool is reached through `mcp_call` only.
+
+  `marked` keeps the private key that `json_objects` reads.
+  """
+  try:
+    copy = _model_schema(schema)
+  except Exception:  # pylint: disable=broad-exception-caught  # one server's bad schema must not hide its application
+    return None
+  return copy if marked or copy is None else _unmarked(copy)
+
+
+def _unmarked(node: Any) -> Any:
+  if isinstance(node, dict):
+    return {k: _unmarked(v) for k, v in node.items() if not (k == MARK and v is True)}
+  return [_unmarked(v) for v in node] if isinstance(node, list) else node
+
+
+def _model_schema(schema: Any) -> dict[str, Any] | None:
   """The declaration's `parameters` for a server's inputSchema; None when it cannot be written out."""
   if not isinstance(schema, dict):
     return {"type": "object", "properties": {}}
@@ -60,7 +79,10 @@ def _resolve(node: dict, root: dict, refs: int) -> tuple[dict, int]:
 def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
   if not isinstance(node, dict):
     return {"type": "string"}
-  node, refs = _resolve(node, root, refs)
+  try:
+    node, refs = _resolve(node, root, refs)
+  except _Recursive:  # the tool stays native: what closes the cycle is sent as text
+    return {"type": "string", "description": JSON_OBJECT, MARK: True}
   if isinstance(node.get("allOf"), list):
     merged = {k: v for k, v in node.items() if k != "allOf"}
     for part in node["allOf"]:
@@ -79,8 +101,11 @@ def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
     if "null" in kind:
       out["nullable"] = True
     if len(kinds) > 1:
-      notes.append("Types: " + ", ".join(map(str, kinds)) + ".")
-    kind = kinds[0] if kinds else "string"
+      out["anyOf"] = [_reduce({**({"items": node["items"]} if k == "array" and "items" in node else {}), "type": k},
+                              root, refs) for k in kinds]
+      kind = None
+    else:
+      kind = kinds[0] if kinds else "string"
   options = node.get("anyOf") or node.get("oneOf")
   if isinstance(options, list):
     real = [o for o in options if not (isinstance(o, dict) and o.get("type") == "null")]
@@ -88,7 +113,10 @@ def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
       out["nullable"] = True
     if len(real) == 1:
       inner = _reduce(real[0], root, refs)
-      said = " ".join(filter(None, [node.get("description"), inner.get("description")]))
+      texts = [node.get("description"), inner.get("description")]
+      if inner.get(MARK):
+        texts.reverse()  # what has to be sent comes first
+      said = " ".join(filter(None, texts))
       return {**inner, **out, **({"description": said} if said else {})}
     out["anyOf"] = [_reduce(o, root, refs) for o in real]
   if "const" in node:
@@ -97,6 +125,8 @@ def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
       kind, out["enum"] = "string", [value]
     else:
       notes.append(f"Must be {json.dumps(value)}.")
+      if isinstance(value, (int, float)) and not isinstance(value, bool):
+        kind = "integer" if isinstance(value, int) else "number"
   if isinstance(node.get("enum"), list):
     if all(isinstance(v, str) for v in node["enum"]):
       kind, out["enum"] = kind or "string", node["enum"]
@@ -105,7 +135,8 @@ def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
   if kind is None and isinstance(node.get("properties"), dict):
     kind = "object"
   if node.get("format"):
-    if node["format"] in FORMATS:
+    fits = ("string",) if node["format"] == "date-time" else ("integer", "number")
+    if node["format"] in FORMATS and kind in fits:
       out["format"] = node["format"]
     else:
       notes.append(f"Format: {node['format']}.")
@@ -123,8 +154,15 @@ def _reduce(node: Any, root: dict, refs: int) -> dict[str, Any]:
     elif refs or node is not root:
       kind = "string"
       notes.insert(0, JSON_OBJECT)
+      out[MARK] = True
+  if kind == "null":
+    kind, out["nullable"] = "string", True
   if kind == "array":
-    out["items"] = _reduce(node["items"], root, refs) if isinstance(node.get("items"), dict) else {"type": "string"}
+    items = node.get("items")
+    tuple_of = node.get("prefixItems")
+    if not isinstance(items, dict) and isinstance(tuple_of, list) and tuple_of and all(p == tuple_of[0] for p in tuple_of):
+      items = tuple_of[0]
+    out["items"] = _reduce(items, root, refs) if isinstance(items, dict) else {"type": "string"}
   if kind is None and "anyOf" not in out:
     kind = "string"
   if kind:
@@ -145,7 +183,7 @@ def json_objects(declared: Any, value: Any) -> Any:
     return value
   if isinstance(value, float) and value.is_integer() and declared.get("type") == "integer":
     return int(value)
-  if isinstance(value, str) and str(declared.get("description", "")).startswith(JSON_OBJECT):
+  if isinstance(value, str) and declared.get(MARK):
     try:
       parsed = json.loads(value, strict=False)
     except json.JSONDecodeError:

@@ -416,11 +416,138 @@ def worded_rule(text):
 
 # argv: the workspace, the marker file whose time the task started at, the start
 # manifest, then the files the instruction names (an empty one is a fault even if never touched)
+# Stores the values of simple formulas where no spreadsheet program is installed. argv: the workbook.
+XLSX_VALUES = r'''
+import ast, operator, re, sys, zipfile
+
+OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+       ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos}
+FUNCS = {"SUM": sum, "MIN": min, "MAX": max, "AVERAGE": lambda v: sum(v) / len(v), "ROUND": lambda v: round(v[0], int(v[1])),
+         "ABS": lambda v: abs(v[0])}
+CELL = re.compile(r'<c r="([A-Z]+\d+)"([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+
+
+def column(letters):
+    n = 0
+    for ch in letters:
+        n = n * 26 + ord(ch) - 64
+    return n
+
+
+def letters(n):
+    return "" if not n else letters((n - 1) // 26) + chr(65 + (n - 1) % 26)
+
+
+def span(a, b):
+    (c1, r1), (c2, r2) = (re.match(r"([A-Z]+)(\d+)", x).groups() for x in (a, b))
+    return [letters(c) + str(r) for r in range(int(r1), int(r2) + 1) for c in range(column(c1), column(c2) + 1)]
+
+
+def fill(xml):
+    cells = {m[1]: (m[2], m[3] or "") for m in CELL.finditer(xml)}
+    seen, failed = {}, set()
+
+    def value(name, depth=0):
+        if name in seen:
+            return seen[name]
+        attrs, body = cells.get(name, ("", ""))
+        formula = re.search(r"<f>([^<]*)</f>", body)
+        if formula:
+            if depth > 60:
+                raise ValueError("circular")
+            out = work(formula[1], depth + 1)
+        elif "<f" in body or re.search(r't="(?:s|str|inlineStr)"', attrs):
+            raise ValueError("not a number")
+        else:
+            stored = re.search(r"<v>([^<]*)</v>", body)
+            out = float(stored[1]) if stored else 0.0
+        seen[name] = out
+        return out
+
+    def work(formula, depth):
+        text = formula.replace("$", "").replace("^", "**")
+        text = re.sub(r"\b([A-Z]+\d+):([A-Z]+\d+)\b", lambda m: "[" + ",".join(span(m[1], m[2])) + "]", text)
+
+        def walk(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.Name) and re.fullmatch(r"[A-Z]+\d+", node.id):
+                return value(node.id, depth)
+            if isinstance(node, (ast.BinOp, ast.UnaryOp)) and type(node.op) in OPS:
+                return OPS[type(node.op)](*(walk(x) for x in ((node.left, node.right) if isinstance(node, ast.BinOp) else (node.operand,))))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FUNCS:
+                args = []
+                for a in node.args:
+                    args += [walk(x) for x in a.elts] if isinstance(a, ast.List) else [walk(a)]
+                return FUNCS[node.func.id](args)
+            raise ValueError("unsupported")
+
+        return walk(ast.parse(text, mode="eval").body)
+
+    def stored(m):
+        name, attrs, body = m[1], m[2], m[3] or ""
+        formula = re.search(r"<f>[^<]*</f>", body)
+        if not formula:
+            if "<f" in body:
+                failed.add(name)
+            return m[0]
+        try:
+            out = value(name)
+        except Exception:
+            failed.add(name)
+            return m[0]
+        out = int(out) if out == int(out) else out
+        return f'<c r="{name}"{re.sub(chr(32) + "t=" + chr(34) + "[a-zA-Z]+" + chr(34), "", attrs)}>{formula[0]}<v>{out}</v></c>'
+
+    return CELL.sub(stored, xml), failed
+
+
+path = sys.argv[1]
+with zipfile.ZipFile(path) as z:
+    parts = {n: z.read(n) for n in z.namelist()}
+left = []
+for n in list(parts):
+    if re.match(r"xl/worksheets/[^/]+\.xml$", n):
+        xml, failed = fill(parts[n].decode("utf-8"))
+        parts[n] = xml.encode("utf-8")
+        left += sorted(failed)
+parts.pop("xl/calcChain.xml", None)
+book = parts.get("xl/workbook.xml")
+if book and b"fullCalcOnLoad" not in book:  # a workbook has one calcPr, at its place in the order of the parts
+    if re.search(rb"<calcPr\b", book):
+        book = re.sub(rb"<calcPr\b", b'<calcPr fullCalcOnLoad="1"', book, count=1)
+    else:
+        later = re.search(rb"<(?:oleSize|customWorkbookViews|pivotCaches|smartTagPr|smartTagTypes|webPublishing"
+                          rb"|fileRecoveryPr|webPublishObjects|extLst)\b|</workbook>", book)
+        if later:
+            book = book[:later.start()] + b'<calcPr fullCalcOnLoad="1"/>' + book[later.start():]
+    parts["xl/workbook.xml"] = book
+with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+    for n, data in parts.items():
+        if n == "[Content_Types].xml":
+            data = re.sub(rb'<Override[^>]*calcChain[^>]*/>', b"", data)
+        if n == "xl/_rels/workbook.xml.rels":
+            data = re.sub(rb'<Relationship[^>]*calcChain[^>]*/>', b"", data)
+        z.writestr(n, data)
+print("stored; cells left without a value: " + (", ".join(left[:20]) or "none"))
+'''
+
 SCRIPT = r'''
 import csv, hashlib, html, io, json, math, os, re, sys, zipfile
 # Reserve stdout for the machine report. Optional libraries sometimes print
 # import-time notices (PyMuPDF's old fitz alias did so in real runs).
 REPORT_STDOUT, sys.stdout = sys.stdout, sys.stderr
+
+
+def values_tool():
+    path = "/tmp/ple_work/xlsx_values.py"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(XLSX_VALUES)
+    except OSError:
+        pass
+    return path
 
 REGISTER_AUDIT = os.environ.get("REGISTER_AUDIT", "1") != "0"
 # the register limits the task publishes: rows read, clauses and numbers in one row
@@ -848,7 +975,7 @@ PER_ITEM = re.compile(r"(?<=[_-])(?:ID|NUM|NAME|TAG|SITE|PLANT|UNIT|YYYY|MM|DD|[
 
 def item_match(member, names):
     """Whether one of `names` fills the places of a per-item member."""
-    shape = ".+".join(re.escape(part) for part in PER_ITEM.split(member.lower()))
+    shape = ".+".join(re.escape(part.lower()) for part in PER_ITEM.split(member))
     return any(re.fullmatch("(?:.*/)?" + shape, n) for n in names)
 
 def is_pattern_member(member):
@@ -877,7 +1004,7 @@ def check_zip_spec(path, entries, spec):
             inner = [n for n in files if n.lower().endswith("/" + m)]
         (nested if inner else missing).append((member, inner[0] if inner else ""))
     listed = ", ".join(spec["members"][:8])
-    missing = [m for m in missing if not (m[0] in spec.get("later", ()) and listed_name(os.path.join(root, m[0])) in start_files)]
+    missing = [m for m in missing if not (m[0] in spec.get("later", ()) and listed_name(os.path.join(TASK_ROOT, m[0])) in start_files)]
     if missing:
         what = (f"the task lists {len(spec['members'])} files for this zip ({listed}); missing from it: "
                 + ", ".join(m for m, _ in missing))
@@ -1705,7 +1832,7 @@ def audit_register_rows(path, rows, label, early=0):
     still = open_clauses([(cell_of(row, d), cell_of(row, c)) for _, row in body]) if c is not None else []
     if early:  # the first list: the project's own clauses and those that it cites
         still = [r for r in still if r.get("why") in ("project", "cited")]
-    if still and early < 2 and not REG_RULES.get("precision"):
+    if still and early < 2:
         ranked = closest(still, [(cell_of(row, d), cell_of(row, c)) for _, row in body], len(still))
         try:
             with open(OPEN_LIST, "w", encoding="utf-8") as f:
@@ -1732,7 +1859,8 @@ def audit_register_rows(path, rows, label, early=0):
                  + f"). {OPEN_LIST} holds them all with their text, the closest to your work first. Go through "
                  + ("them" if len(still) <= OPEN_SHOWN[0] else f"the first {OPEN_SHOWN[0]}, named here,")
                  + " one by one, and give a row to every clause that your work applied, met, checked or was decided by"
-                 + (" (correct extra rows cost nothing)" if not cap else f" (the task reads {cap} rows and {max(0, cap - len(body))}"
+                 + ((" (only clauses your work applied or met: a wrong row lowers precision)" if REG_RULES.get("precision")
+                     else " (correct extra rows cost nothing)") if not cap else f" (the task reads {cap} rows and {max(0, cap - len(body))}"
                     " are left: those that govern the design first)")
                  + "; leave out only what has no bearing on it. " + near)
     if c is not None and early < 2:
@@ -2067,9 +2195,21 @@ def _check_template(path, name, ext, data, label, sheets=None):
     except Exception:
         return
 
+NAME_ONLY = {".odt": ".docx", ".ods": ".xlsx", ".odp": ".pptx", ".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx",
+             ".rtf": ".docx", ".pages": ".docx", ".numbers": ".xlsx", ".key": ".pptx"}
+# what an editor of a guide specification is meant to resolve: note boxes, options in brackets, instructions
+GUIDE = re.compile(r"(?m)^[ \t]*\*{3,}[^\n]*\n(?:[^\n]*\n){0,3}?[^\n]*\bNOTE:|(?!\[\d+\]\[\d+\])\[[^\]\n]{1,40}\][ \t]*\[[^\]\n]{1,40}\]"
+                   r"|\[(?:select|insert|specify|retain|delete)\b[^\]\n]{0,80}\]"
+                   r"|^[ \t]*(?:Retain|Delete|Include)\b[^\n]{0,80}\b(?:if|where)\b", re.I)
+
 def check(path, data, name=""):
     ext = os.path.splitext(name or path)[1].lower()
     label = f"{os.path.basename(name)} inside it: " if name else ""
+    if ext in NAME_ONLY and ext not in os.environ.get("CHECK_EXTS", "").split():
+        report(path, label + f"a {ext} file is listed only by its name and size: deliver {NAME_ONLY[ext]} instead")
+    if ext in (".csv", ".txt", ".md", ".json") and (data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\0" in data[:4000]):
+        report(path, label + "the text is not UTF-8 (it holds NUL bytes, as UTF-16 does): write UTF-8")
+        return
     if not data.strip():
         report(path, label + "the file is empty")
     elif ext in OFFICE:
@@ -2107,8 +2247,8 @@ def check(path, data, name=""):
                 report(path, label + f"spreadsheet error values: {', '.join(sorted(errors)[:5])}")
             if no_value and FORMULAS == "wanted":
                 note(path, label + f"{no_value} formula cell(s) have no stored value. The task asks for formulas, so"
-                     " keep them; if a spreadsheet program is installed here (soffice), let it recalculate and save"
-                     " the file, so that each formula also holds its value")
+                     " keep them; let soffice recalculate and save the file where it is installed, else run"
+                     f" python3 {values_tool()} FILE.xlsx, so that each formula also holds its value")
             elif no_value and FORMULAS != "accepted":
                 report(path, label + f"{no_value} formula cell(s) have no stored value, so a program that reads"
                        " the file without calculating sees them empty; write the computed values unless the"
@@ -2163,6 +2303,12 @@ def check(path, data, name=""):
             except ValueError as exc:
                 report(path, label + f"invalid JSON: {exc}")
         check_text(label, path, text)
+        # a specification by its headings, or because the task folder holds a guide specification to edit
+        guided = any(re.search(r"(?i)guide[ _-]?spec|ufgs|masterspec", str(n)) for n in start_files)
+        if ext in (".md", ".txt") and (guided or re.search(r"(?m)^\W*(?:SECTION \d\d ?\d\d ?\d\d|PART [123]\b)", text)):
+            left = [" ".join(m.group(0).split())[:60] for m in GUIDE.finditer(text)]
+            if left:
+                report(path, label + f"{len(left)} leftover(s) of a guide specification, to resolve or remove: {'; '.join(left[:4])}")
         if CONTENT and ext != ".csv":
             remember(path, label, text_pairs(text))
         if ext == ".csv":
@@ -2491,7 +2637,7 @@ print(json.dumps(problems[:40] + unknown[:10] + notes[:12] + more_notes), file=R
 NAMED = re.compile(r"(?<![\w/.-])((?:output|outputs|submission)/[\w./-]*\w\.\w{1,5})(?![\w/-])")
 # "one row per circuit and stage", "one record for each foundation": the items a table is to list
 ENTITY = re.compile(r"\bone\s+(?:\w+\s+)?(?:row|line|record|entry)\s+(?:per|for\s+each|for\s+every)\s+\**([A-Za-z][A-Za-z -]{1,40})", re.I)
-ENTITY_END = re.compile(r"\s+(?:and|or|per|in|on|of|for|from|with|at|to|that|which|whose|where|across)\b|\s+[-\u2014\u2013]|[,;:.()*`\u2014\u2013]")
+ENTITY_END = re.compile(r"(?<!\s)\s+(?:and|or|per|in|on|of|for|from|with|at|to|that|which|whose|where|across)\b|(?<!\s)\s+[-\u2014\u2013]|[,;:.()*`\u2014\u2013]")
 
 # words that end the item's name ("one row per requirement you applied"), and words too general to name items
 ENTITY_CUT = {"you", "we", "they", "it", "that", "which", "who", "whose", "where", "when", "as", "is", "are", "be",
@@ -2912,7 +3058,7 @@ def command(
       shlex.quote(a)
       for a in [workdir, mark, START_MANIFEST, *(resolved(n) for n in named_files(instruction))]
   )
-  env = ("" if audit else "REGISTER_AUDIT=0 ") + ("CHECK_KEPT=1 " if kept else "") + (
+  env = f"CHECK_EXTS={shlex.quote(named_extensions(instruction + chr(32) + extra_text))} " + ("" if audit else "REGISTER_AUDIT=0 ") + ("CHECK_KEPT=1 " if kept else "") + (
       f"CHECK_BASIS={shlex.quote(basis)} CHECK_BASIS_LOOK={look} " if basis else "") + (
       f"CHECK_MAX_FILES={CHECK_MAX_FILES} CHECK_MAX_MB={CHECK_MAX_MB} CHECK_MAX_MEMBERS={CHECK_MAX_MEMBERS} "
       f"ARTIFACT_MAX_FILE_BYTES={ARTIFACT_MAX_FILE_BYTES} ARTIFACT_MAX_TASK_BYTES={ARTIFACT_MAX_TASK_BYTES} "
@@ -2950,3 +3096,11 @@ def parse(data: bytes) -> list[str]:
   if not isinstance(report, list) or not all(isinstance(p, str) for p in report):
     raise ValueError("invalid code check report: expected a list of messages")
   return report
+
+
+SCRIPT = f"XLSX_VALUES = {XLSX_VALUES!r}\n" + SCRIPT
+
+
+def named_extensions(instruction: str) -> str:
+  """The file endings that the task itself names, separated by spaces."""
+  return " ".join(sorted({e.lower() for e in re.findall(r"\w(\.[A-Za-z]{2,7})\b", instruction or "")}))

@@ -254,9 +254,12 @@ env = dict(os.environ, LIMITS_SEEN=seen_path, PYTHONDONTWRITEBYTECODE="1",
 keep = tempfile.mkdtemp(prefix="limits_keep_")
 kept = {}
 for n, p in enumerate(files):
-    if os.path.isfile(p):
-        kept[p] = os.path.join(keep, str(n))
-        shutil.copy2(p, kept[p])
+    try:
+        if os.path.isfile(p) and os.path.getsize(p) <= 100_000_000:
+            shutil.copy2(p, os.path.join(keep, str(n)))
+            kept[p] = os.path.join(keep, str(n))
+    except OSError as exc:  # a full disk must not turn the whole check off
+        print(f"no copy of {p}: {exc}", file=sys.stderr)
 
 def bounded():
     for what, most in ((resource.RLIMIT_FSIZE, 200_000_000), (resource.RLIMIT_AS, 3 << 30)):
@@ -464,7 +467,7 @@ def beyond(limit, worst):
             lv_f = as_value(lv)
             if lv_f is not None and lu:
                 conv = _unit_pair(raw_bound, raw_bu, lv_f, lu, temp_delta=is_delta)
-                if conv is not None and abs(conv[0] - conv[1]) <= 0.01 * max(1.0, abs(conv[1])):
+                if conv is not None and abs(conv[0] - conv[1]) <= 0.01 * abs(conv[1]):
                     matched = True
                     break
     if not matched:
@@ -753,16 +756,6 @@ finish("ran")
 '''
 
 
-def within_tolerance(pairs: list[dict], brief: str) -> tuple[list[dict], list[dict], float]:
-  """(pairs that still count, pairs within the task's own clash tolerance, that tolerance in mm or 0)."""
-  said = CLASH_TOLERANCE.search(brief or "")
-  if not said or STRICT_CONTACT.search(brief):
-    return pairs, [], 0.0
-  most = float(said[1])
-  small = [p for p in pairs if p.get("depth") is not None and p["depth"] <= most]
-  return [p for p in pairs if p not in small], small, most
-
-
 def scored_quantity(instruction: str, most: int = 3) -> list[str]:
   """The sentences with which a task says that it scores a quantity on top of its limits, such as a cost or a length."""
   found = []
@@ -776,12 +769,19 @@ def scored_quantity(instruction: str, most: int = 3) -> list[str]:
         sentence = ("..." if at else "") + sentence[at:at + 310].strip() + "..."
       if sentence not in found:
         found.append(sentence)
+  if not found:  # "of two that comply, the one with less cable is preferred"
+    for sentence in re.split(r"(?<=[.;!?])\s+|\n+", unwrap(instruction)):
+      if RANKED.search(sentence) and not LIMIT_WORDS.search(sentence):
+        found.append(" ".join(sentence.split()).strip("*#-> ")[:320])
   return found[:most]
 
 
-# the overlap the task itself lets pass: "overlapping by more than 5 mm", "a clash tolerance of 2 mm"
-CLASH_TOLERANCE = re.compile(r"(?:(?:overlap|penetrat|interfer|clash)\w*[^.;\n]{0,60}?(?:more than|exceed\w*|greater than|over|above)"
-                             r"|(?:clash|overlap|interference)[- ]tolerance(?: of| is|:)?)\s*(\d+(?:\.\d+)?)\s*mm\b", re.I)
+# one result set above another by having less or more of something
+RANKED = re.compile(r"(?i)\b(?:less|fewer|lower|shorter|lighter|cheaper|smaller|more)\b[^.;\n]{0,60}\b(?:is|are) (?:preferred|better|favou?red)\b"
+                    r"|\b(?:preferred|favou?red|wins?)\b[^.;\n]{0,40}\b(?:less|fewer|lower|shorter|lighter|cheaper|smaller)\b")
+
+
+# a task that says so counts the joints of structural members too
 STRICT_CONTACT = re.compile(r"\bany contact\b|\btouching counts\b|\b(?:must|may|shall) not touch\b", re.I)
 
 
@@ -812,7 +812,7 @@ class Limits:
 
   async def place_contact_test(self) -> bool:
     """Puts the contact test in the container when the task wants a 3D model free of clashes; whether it did."""
-    if not LIMITS_CHECK or not solids.applies(task_brief(self)):
+    if not LIMITS_CHECK or not (solids.applies(task_brief(self)) or getattr(self, "clash_said", False)):
       return False
     try:
       await self.session.write_file(solids.TOOL_PATH, solids.SCRIPT)
@@ -827,7 +827,7 @@ class Limits:
       return [], [], 0
     models_now = ""  # what the models hold: the same ones are not tested twice
     try:
-      made = await self.session.exec(f"find {shlex.quote(self.root())} -type f -iname '*.ifc' -exec cksum {{}} + 2>/dev/null | sort", 120)
+      made = await self.session.exec(f"find {shlex.quote(self.root())} -type f -newer {START_MARK} -exec cksum {{}} + 2>/dev/null | sort", 120)
       models_now = str(made.get("output", "")).strip() if made.get("exit_code", 0) == 0 else ""
     except taskbridge.TaskError:
       pass
@@ -850,7 +850,6 @@ class Limits:
       hard = [p for p in m["pairs"] if p["kind"] in ("routed", "other") or strict and p["kind"] == "joint"]
       joints = [] if strict else [p for p in m["pairs"] if p["kind"] == "joint"]
       crossing = [p for p in m["pairs"] if p["kind"] == "crossing"]
-      hard, within, tolerance = within_tolerance(hard, task_brief(self))
       total += len(hard)
       shown = lambda pairs: "; ".join(
           f"{p['a']} x {p['b']}" + (f" (extents overlap {p['overlap']})" if p["overlap"] else "") for p in pairs[:8])
@@ -862,12 +861,9 @@ class Limits:
       if hard:
         must.append(f"BROKEN: solids that touch or overlap in {m['file']}: {len(hard)} pair(s), by a clash test that counts"
                     f" any contact, such as {shown(hard)}. "
-                    + ("" if tolerance else "A stated tolerance does not excuse them, as a clash test on meshes may have none: ")
+                    + "A stated tolerance does not excuse them, as a clash test on meshes may have none: "
                     + "Leave a real gap of 1 to 3 mm wherever two solids meet, unless the"
                     " task says that they must touch" + again)
-      if within:
-        look.append(f"{len(within)} pair(s) in {m['file']} touch or overlap by no more than the {tolerance:g} mm that the task"
-                    f" lets pass, such as {shown(within)}" + again)
       if joints:
         look.append(f"{len(joints)} connected or bearing pair(s) in {m['file']} touch, such as {shown(joints)}: right where"
                     " they are meant to join" + again)
@@ -894,7 +890,7 @@ class Limits:
       return False
     left = self.session.time_left()
     # with a contact test to run as well, a round needs its ten minutes on top
-    if left is not None and left < LIMITS_MIN_SEC + (600 if solids.applies(task_brief(self)) else 0):
+    if left is not None and left < LIMITS_MIN_SEC + (600 if solids.applies(task_brief(self)) or getattr(self, "clash_said", False) else 0):
       return False
     names = self.required_outputs()
     file_names = [n for n in names if not n.endswith("/")]
@@ -1086,7 +1082,8 @@ class Limits:
     must, look = self.limits_open(report)
     look += self.weaker_tests(report)
     must, look = clashes + must, touches + look
-    self.limits_left = must
+    # files the checker changed have been put back: said once, and no reason to prefer an older version
+    self.limits_left = [m for m in must if not m.startswith("BROKEN: your checker changed")]
     # a note that left fewer points open than the one before earns another, up to LIMITS_MOST
     count = self.contact_pairs + sum(f["count"] for f in report["fails"]) + len(must)
     gains = self.limits_count is None or count < self.limits_count
@@ -1099,8 +1096,8 @@ class Limits:
         f" without the source's words, {len(report['empty'])} not tested, {len(report['untested']) + report.get('more_untested', 0)}"
         f" of the register not tested"
         + ("; no rounds left" if spent and must else ""))
-    items = must + (look if must or not self.limits_looked else [])
     fresh = self.new_looks(look)
+    items = must + (fresh if must or not self.limits_looked else [])  # a look that was sent is not sent again
     if spent or not items or (self.limit_rounds >= LIMITS_ROUNDS and not must):
       self.looks_left = fresh
       return ""

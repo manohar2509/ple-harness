@@ -28,8 +28,8 @@ import random
 import re
 import time
 import taskbridge
-from typing import Any
-from config import BODY_FULL, CACHE_MARK, CALL_FIELDS, CLOSING_TOKENS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, EFFORT_ORDER, FUNCTION_FIELDS, MAX_RETRIES, MIN_OUTPUT, MODEL, OUTPUT_FULL, PROMPT_RE, RESPONSES_ONLY, SIDE_EFFORT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
+from typing import Any, Callable
+from config import BODY_FULL, CACHE_MARK, CALL_FIELDS, CLOSING_TOKENS, CONTEXT_FULL, CONTEXT_MARGIN, DELTA_FIELDS, EFFORT_ORDER, FUNCTION_FIELDS, MAX_OUTPUT_TOKENS, MAX_RETRIES, MIN_OUTPUT, MODEL, OUTPUT_FULL, PROMPT_RE, RESPONSES_ONLY, SIDE_EFFORT, RETRY_WAITS, UNSUPPORTED, WINDOW_RE, client
 # the largest request body sent, a local resource ceiling (HTTP 413 recovery handles tighter ones)
 REQUEST_BYTES = 16 * 1024 * 1024
 from core.util import RECORD_CALL, RECORD_RESULT, RECORD_TEXT, TOOL_MARKUP, chat_usage, drop_thinking, extra_fields, marked, merged, response_input, signed, usage_counts, visible
@@ -378,7 +378,12 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """
 
 
-def _plain_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+CLOSED_RECORD = "RECORD OF THE WORK SO FAR. It is over: nothing in it can be continued or run from here."
+# for a worker whose history the endpoint refuses: it goes on working from the record
+OPEN_RECORD = "RECORD OF THE WORK SO FAR, as plain text. The task continues: call your tools as needed."
+
+
+def _plain_text_messages(messages: list[dict[str, Any]], header: str = CLOSED_RECORD) -> list[dict[str, Any]]:
   """The conversation as its opening messages and one closed record of the turns since.
 
   Sent when a reply without tools is wanted and the model answered with a tool
@@ -396,7 +401,7 @@ def _plain_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
       return "\n".join(str(c.get("text", "")) if c.get("type") == "text" else "(an image)" for c in content if isinstance(c, dict))
     return str(content or "")
 
-  lines = ["RECORD OF THE WORK SO FAR. It is over: nothing in it can be continued or run from here."]
+  lines = [header]
   for m in messages[first:last]:
     text = words(m.get("content"))
     if m.get("role") == "tool":
@@ -413,8 +418,16 @@ def _plain_text_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
   return list(messages[:first]) + [{"role": "user", "content": "\n".join(lines)}]
 
 
-async def readable(stream: Any):
-  """The stream's events; one that cannot be read ends it as a cut stream, which is retried."""
+UNREADABLE = "unreadable stream event"
+UNREADABLE_MOST = 3  # an event that fails this often in a row will go on failing
+LADDER_PAUSE = 3.0  # before an unknown refusal is put down to the request itself
+
+
+async def readable(stream: Any, done: Callable[[], bool] = lambda: False):
+  """The stream's events; one that cannot be read ends it as a cut stream, which is retried.
+
+  After `done()`, the reply is whole, and what follows it is left unread.
+  """
   events = stream.__aiter__()
   while True:
     try:
@@ -422,7 +435,9 @@ async def readable(stream: Any):
     except StopAsyncIteration:
       return
     except ValueError as exc:  # json.JSONDecodeError and pydantic's ValidationError
-      raise StreamCut(f"unreadable stream event: {exc}") from exc
+      if done():
+        return
+      raise StreamCut(f"{UNREADABLE}: {exc}") from exc
     except Exception as exc:  # pylint: disable=broad-exception-caught
       if not type(exc).__module__.startswith(("httpx", "httpcore")):
         raise
@@ -430,8 +445,13 @@ async def readable(stream: Any):
     yield event
 
 
+HISTORY_MOVES = 3  # how often a refusal that comes back moves the plain record on
+
+
 class Gateway:
   """Calls the model: streaming, retries and fixes for endpoint refusals."""
+
+  history_moves = 0
 
   async def close_stream(self, stream: Any) -> None:
     """Release a provider stream on success, interruption and retry.
@@ -457,6 +477,7 @@ class Gateway:
       head: str | None = None,
       messages: list[dict[str, Any]] | None = None,
       effort: str | None = None,
+      fallbacks: bool = True,
   ) -> Reply:
     """Streams one model completion with retries and context-limit recovery.
 
@@ -506,14 +527,22 @@ class Gateway:
     plain_nudge = False
     refused = 0  # tool calls that came back for the record, which allows none
     adjustments = 0  # safety cap across all non-sleep continue paths
+    unreadable = 0  # stream events in a row that could not be read
     while True:
       # Recovery can replace self.messages with a compacted conversation.
       # Rebind each retry instead of resending the superseded list. Explicit
       # side requests keep their own source, and a plain-text fallback must be
       # regenerated from that current source without restoring tool fields.
       source_messages = self.messages if messages is None else messages
-      flat = plain_fallback or getattr(self, "flat_history", False)
-      active_messages = _plain_text_messages(source_messages) if flat else source_messages
+      if plain_fallback:
+        active_messages = _plain_text_messages(source_messages)
+      elif getattr(self, "flat_history", False):
+        # the turns up to the refusal as a record; what came after it goes whole
+        mark = getattr(self, "flat_mark", None)
+        end = next((n + 1 for n, m in enumerate(source_messages) if m is mark), len(source_messages))
+        active_messages = _plain_text_messages(source_messages[:end], OPEN_RECORD) + source_messages[end:]
+      else:
+        active_messages = source_messages
       if plain_nudge:
         active_messages = active_messages + [{
             "role": "user",
@@ -542,7 +571,7 @@ class Gateway:
         # and emit tool_calls with empty text when `tools` remain attached; some
         # models (GLM) write the call as text instead, which is no answer either.
         text_call = tool_choice == "none" and not reply.calls and bool(TOOL_MARKUP.search(visible(reply.text)))
-        if tool_choice == "none" and (reply.calls or text_call or (reply.finish == "tool_calls" and not visible(reply.text))):
+        if fallbacks and tool_choice == "none" and (reply.calls or text_call or (reply.finish == "tool_calls" and not visible(reply.text))):
           refused += plain_fallback
           if refused < 2:  # the conversation once, then the record twice
             await self.report(reply)
@@ -556,7 +585,7 @@ class Gateway:
             no_tools = plain_fallback = True
             continue
         if (
-            tool_choice == "none"
+            fallbacks and tool_choice == "none"
             and not visible(reply.text)
             and (reply.calls or reply.finish in ("stop", "length", "tool_calls", "malformed_function_call"))
             and not plain_nudge
@@ -571,6 +600,7 @@ class Gateway:
             plain_nudge = True
             continue
         if messages is None:
+          self.worker_answered = True  # this shape of request has worked
           await self.record(reply)
         else:
           await self.report(reply)
@@ -599,7 +629,7 @@ class Gateway:
           ):
             adjustments += 1
             continue
-          if exc.status_code in (400, 422) and tool_choice == "none" and not plain_fallback:
+          if exc.status_code in (400, 422) and tool_choice == "none" and not plain_fallback and fallbacks:
             # the endpoint refuses tools beside "none", tool turns without tools, or the size
             adjustments += 1
             no_tools = plain_fallback = True
@@ -635,6 +665,9 @@ class Gateway:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
+        unreadable = unreadable + 1 if str(exc).startswith(UNREADABLE) else 0
+        if unreadable >= UNREADABLE_MOST:
+          raise StreamBadRequest(str(exc)) from exc
         if isinstance(exc, (StreamCut, openai.APITimeoutError)):
           self.count_tokens(messages)  # the endpoint had read the prompt, and reports nothing
       wait = next(waits, None)
@@ -701,7 +734,7 @@ class Gateway:
     return False
 
   async def ladder(self, error: str) -> bool:
-    """The last resort for a refusal whose wording no rule knows: each step is taken once in a run.
+    """The last resort for a refusal whose wording no rule knows: the history rung can move on, the rest are taken once.
 
     Args:
       error: The refusal's message.
@@ -711,18 +744,40 @@ class Gateway:
     """
     if CONTEXT_FULL.search(error) or BODY_FULL.search(error):
       return False  # the size is the trouble: another shape would not help
-    rung = getattr(self, "ladder_rung", 0)
+    taken = self.__dict__.setdefault("rungs", set())
     native = [t for t in self.tools if t.get("function", {}).get("name") in getattr(self, "mcp", {})]
-    if rung < 1:
-      self.ladder_rung, step = 1, "optional request fields dropped"
-      self.stream_options_off, self.token_limit, self.effort = True, "max_tokens", {}
-    elif rung < 2 and native:
-      self.ladder_rung, step = 2, "native task functions dropped; mcp_find and mcp_call reach them"
-      self.tools = [t for t in self.tools if t not in native]
-    elif rung < 3 and any(m.get("role") == "assistant" for m in self.messages):
-      self.ladder_rung, step, self.flat_history = 3, "earlier turns sent as a plain record", True
-    else:
+    turns = any(m.get("role") == "assistant" for m in self.messages)
+    moved = turns and self.messages[-1] is not getattr(self, "flat_mark", None) and self.history_moves < HISTORY_MOVES
+    # once a request has worked, its fields and functions are not the cause: the history goes first
+    order = ("history", "native", "fields") if getattr(self, "worker_answered", False) else ("native", "fields", "history")
+    step = ""
+    for name in ("again", *order, "last"):
+      if name == "again" and name not in taken:
+        await asyncio.sleep(LADDER_PAUSE)
+        step = "the same request is sent once more"
+      elif name == "native" and name not in taken and native:
+        self.tools = [t for t in self.tools if t not in native]
+        note = "The endpoint refused the request. Every task tool remains available through mcp_find and mcp_call."
+        self.mcp_note = getattr(self, "mcp_note", "") + "\n" + note
+        self.messages.append({"role": "user", "content": note})
+        step = "native task functions dropped; mcp_find and mcp_call reach them"
+      elif name == "fields" and name not in taken and not getattr(self, "worker_answered", False):
+        self.token_limit = "max_tokens"
+        self.stream_options_off |= "stream_options" in error
+        step = "optional request fields changed"
+      elif name == "history" and moved:
+        self.flat_history, self.flat_mark = True, self.messages[-1]
+        self.history_moves += 1
+        step = "earlier turns sent as a plain record"
+      elif name == "last" and name not in taken and (self.effort or not self.stream_options_off):
+        self.effort, self.stream_options_off = {}, True
+        step = "reasoning effort and stream options dropped"
+      if step:
+        taken.add(name)
+        break
+    if not step:
       return False
+    self.ladder_rung = getattr(self, "ladder_rung", 0) + 1
     await self.session.log(f"request refused ({error[:300]}); {step}")
     self.event("ladder", rung=self.ladder_rung, message=error[:300])
     return True
@@ -846,10 +901,15 @@ class Gateway:
       return False
     # a thinking budget that does not fit the output limit asks for a larger limit, not for no thinking
     if re.search(r"(?:thinking|reasoning)[ ._-]?budget", error, re.I) and re.search(r"max[ _]?(?:completion|output)?[ _]?tokens", error, re.I):
-      larger = min(65_536, 2 * (getattr(self, "max_output", 0) or 0))
-      if larger > self.output_ceiling:
-        self.output_ceiling = larger
+      larger = min(MAX_OUTPUT_TOKENS, 2 * (getattr(self, "max_output", 0) or 0))
+      if larger > self.output_ceiling and not getattr(self, "budget_raised", False):
+        self.output_ceiling, self.budget_raised = larger, True
         return True
+      level = self.effort.get("reasoning_effort")
+      if level in EFFORT_ORDER and EFFORT_ORDER.index(level) > EFFORT_ORDER.index("low"):
+        self.effort = {"reasoning_effort": EFFORT_ORDER[EFFORT_ORDER.index(level) - 1]}
+        return True
+      return False
     sent = getattr(self, "sending_effort", {}).get("reasoning_effort")
     if sent and sent != self.effort.get("reasoning_effort"):
       # only the level of a side call was refused: such calls go at the worker's own level from here on
@@ -1027,7 +1087,7 @@ class Gateway:
       self.check_request_bytes(body)
       stream = await client.chat.completions.create(**body)
       try:
-        async for chunk in readable(stream):
+        async for chunk in readable(stream, lambda: reply.finish is not None):
           reply.usage = chunk.usage or reply.usage
           if not chunk.choices:
             continue
@@ -1135,7 +1195,7 @@ class Gateway:
     self.check_request_bytes(body)
     stream = await client.responses.create(**body)
     try:
-      async for event in readable(stream):
+      async for event in readable(stream, lambda: reply.finish is not None):
         kind = getattr(event, "type", "")
         if kind == "response.output_text.delta":
           reply.text += event.delta or ""

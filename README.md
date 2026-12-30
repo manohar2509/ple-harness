@@ -242,7 +242,7 @@ More checks follow, each with its own rounds:
   - The list holds the task's own rules, the rows of the worker's register that limit or
     forbid something, each with the words of its clause, and what only the worker's checker
     knows. The most telling come first, 64 at most; the log says how many fell off. What is
-    about money counts for half. One limit is the harness's own: the parts of the delivery agree.
+    about money comes last or is left out. One limit is the harness's own: the parts of the delivery agree.
   - The checker measures the delivery with its own scripts and fills in a table with a line
     for each bound: item, value, bound, verdict, the words that decide. It works results out
     by the method that the documents give, with nothing added: the worker and the note to it
@@ -398,7 +398,7 @@ MODEL_BASE_URL=http://localhost:4000/v1 MODEL_API_KEY=$MODEL_PROXY_KEY MODEL_NAM
 Then connect `eval/run.py` to it from the competition repository:
 
 ```bash
-uv run python eval/run.py --url ws://127.0.0.1:8765 --name custom-openai --tasks data-center-site-model
+uv run python eval/run.py --url ws://127.0.0.1:8765 --name proofcheck-engineer --tasks data-center-site-model
 ```
 
 `diagnostic_serve.py` is a drop-in for `serve.py` in a local run. It writes a
@@ -412,8 +412,8 @@ run's model calls and costs.
 python3 tests/run_all.py
 ```
 
-The tests run the real `serve.py` and OpenAI client against a fake model server,
-with a real shell and the real task-side scripts. They need no key and make no
+The tests use the real OpenAI client against fake model servers (two suites also
+start the entry itself), with a real shell and the real task-side scripts. They need no key and make no
 paid call (see `tests/README.md`).
 
 ## Code layout
@@ -430,6 +430,7 @@ paid call (see `tests/README.md`).
 | `core/actions.py` | the log of changing task-tool calls, the text-call policy |
 | `core/budget.py` | the closing summary when time runs out |
 | `core/errors.py` | tool error classes |
+| `core/schema.py` | a task server's parameter schemas as the model endpoint takes them |
 | `core/telemetry.py` | the per-call log and structured events |
 | `core/util.py` | pure helpers |
 | `stages/intake.py` | the workspace scan and the opening reads |
@@ -439,6 +440,10 @@ paid call (see `tests/README.md`).
 | `stages/improve.py` | the improvement round, the saved version and the choice between two versions |
 | `stages/recheck.py` | the independent check: a second agent that works the deciding results out again |
 | `stages/verdicts.py` | the list of limits that it settles, and what code reads from its table |
+| `classify.py` | which task tools only read |
+| `snippets.py` | programs that run in the task container |
+
+`requirements.lock` pins every package by its hash; the entry installs from it.
 
 `local/submission.qwen.yaml` holds the settings for the 32k-window Qwen server
 used in development. `local/submission.bedrock.yaml` is the same for gpt-oss-120b

@@ -416,7 +416,7 @@ def _kind(row: dict[str, str]) -> str:
   free = room(row)
   if row["verdict"] == "BREAKS" or row["verdict"] == "MEETS" and free is not None and free < 0:
     return "WRONG"
-  if row["verdict"] == "TIGHT" or row["verdict"] == "MEETS" and free is not None and 0 < free < CLOSE:
+  if row["verdict"] == "TIGHT":
     return "TIGHT"
   return "DIFFERS" if row["verdict"] == "DIFFERS" else ""
 

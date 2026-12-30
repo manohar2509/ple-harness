@@ -33,6 +33,7 @@ from typing import Any
 import uuid
 import zipfile
 from classify import READ_WORDS, WRITE_WORDS
+from core.actions import _app_keys
 from config import CATALOG_MAX_GROUPS, CATALOG_MAX_NAMES, DIRECT_MCP_CHARS, EMPTY_BINARY_WRITE, FILE_ARGUMENT, FILE_ARGUMENT_BYTES, IMAGE_MAX_SIDE, INCOMPLETE, MAX_IMAGES, MAX_TOOLS, MAX_VIEW_BYTES, MCP_CATALOG, MCP_CATALOG_CHARS, MCP_DIRECT, OUTPUT_DIR, PDF_RENDER, READ_CHARS, TOOL_RESULT_CHARS, UNRESOLVED_PLACEHOLDER, VIEW_IMAGES
 from core import errors
 from intake import TEXT_DIR
@@ -41,7 +42,7 @@ from core.actions import is_read_only
 from core.schema import json_objects, model_schema
 from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments, task_brief
 
-MCP_START_WAITS = (3, 6, 12, 24, 48)  # seconds between the attempts to start a task server
+MCP_START_WAITS = (3, 6, 12, 24, 48, 60, 60)  # seconds between the attempts to start a task server
 _CALL_TIMEOUT: contextvars.ContextVar[int | None] = contextvars.ContextVar("mcp_call_timeout", default=None)
 _READ_RANGE_BYTES = 75_000  # safely below the evaluator's 100 KB exec output cap
 _BASH_SPILL_THRESHOLD = 90_000
@@ -86,6 +87,8 @@ def _decode_text(data: bytes) -> tuple[str, str]:
 
 def _app_group(original: str) -> str:
   """The application or thing a tool is about: its first word that is not a verb (get_invoice -> invoice)."""
+  if "__" in original:
+    return original.split("__", 1)[0]  # named outright, even when the name is also a verb
   parts = [p for p in re.split(r"[_-]", original) if p]
   if len(parts) < 2:
     parts = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])", original)
@@ -485,7 +488,10 @@ class MCPServer(taskbridge.MCPClient):
     name = re.sub(r"[^\w.-]", "_", uri.rstrip("/").rsplit("/", 1)[-1])[-80:] or "resource"
     path = f"{OUTPUT_DIR}/{uuid.uuid4().hex[:8]}_{name}"
     data = re.sub(r"[^A-Za-z0-9+/=]", "", held["blob"])
-    ran = await self.session.exec(f"mkdir -p {OUTPUT_DIR} && base64 -d > {shlex.quote(path)} <<'PLE_B64'\n{data}\nPLE_B64", 60)
+    try:
+      ran = await self.session.exec(f"mkdir -p {OUTPUT_DIR} && base64 -d > {shlex.quote(path)} <<'PLE_B64'\n{data}\nPLE_B64", 60)
+    except taskbridge.TaskError:
+      ran = {"exit_code": 1}
     if ran.get("exit_code"):
       return f"[a file from {uri} ({held.get('mimeType', '')}) that could not be saved]"
     return f"[a file from {uri} ({held.get('mimeType', '')}, {len(data) * 3 // 4} bytes) saved to {path}]"
@@ -505,7 +511,11 @@ class MCPServer(taskbridge.MCPClient):
     tool = next((t for t in getattr(self, "tools", []) if t.get("name") == name), {"name": name})
     hints = tool.get("annotations")
     # sent again after a passing failure: a read, or a change that the server says is the same when repeated
-    reads = is_read_only(tool, arguments) or (isinstance(hints, dict) and hints.get("idempotentHint") is True)
+    # a name such as query_update or fetch_and_process only looks like a read: without the server's word, only
+    # the plainest ones are sent a second time
+    plain = re.split(r"[_-]", name.split("__")[-1].lower())[0] in ("get", "list", "read", "describe", "find")
+    said = isinstance(hints, dict) and (hints.get("readOnlyHint") is True or hints.get("idempotentHint") is True)
+    reads = said or plain and is_read_only(tool, arguments)
     for attempt in range(2 if reads else 1):
       try:
         if tool.get("harness_resource"):
@@ -532,6 +542,9 @@ class MCPServer(taskbridge.MCPClient):
       break
     self.images = []  # the images of this result, taken by the agent after the call
     parts = []
+    if getattr(self, "renewed", False):
+      self.renewed = False
+      parts.append("[the application's session was renewed; open again anything you had opened in it]")
     content = (
         result.get("content") if isinstance(result.get("content"), list) else []
     )
@@ -708,16 +721,20 @@ class Tools:
         name, args = str(args.get("tool", "")), args.get("arguments", {})
         if isinstance(args, str):
           args = parse_arguments({"arguments": args})
+          if isinstance(args, str) and args.lstrip().startswith(('"{', "{")):
+            args = parse_arguments({"arguments": args})  # encoded twice
           if isinstance(args, str):
             return args
         if name not in self.mcp:
           same = [n for n, (_, t) in self.mcp.items() if t.get("name") == name]
           if len(same) != 1:
-            return f"error: no tool named {name!r}; use mcp_find"
+            waiting = ", ".join(s.name for s in getattr(self, "mcp_pending", []))
+            return (f"error: no tool named {name!r}; use mcp_find"
+                    + (f" (not reached yet, and tried again on each call: {waiting})" if waiting else ""))
           name = same[0]
       if name in self.mcp:
         server, t = self.mcp[name]
-        args = json_objects(model_schema(t.get("inputSchema")), args)
+        args = json_objects(model_schema(t.get("inputSchema"), marked=True), args)
         # Validate schema before reading/base64-encoding potentially multi-MB @path files.
         # If the only complaints are regex pattern mismatches while an @path placeholder
         # is present in a byte parameter, encode first and re-validate against the result.
@@ -822,10 +839,12 @@ class Tools:
       return await self.guard(result, READ_CHARS + (1000 if name == "read_file" else 0))
     except taskbridge.MCPError as exc:
       if exc.outcome in ("unknown", "not_sent", "rejected"):
-        kind = "unknown outcome" if exc.outcome == "unknown" else "permanent"
+        kind = ("unknown outcome" if exc.outcome == "unknown"
+                else errors.classify(str(exc)) if exc.outcome == "not_sent" else "permanent")
         hint = errors.HINTS.get(kind)
         return f"error[{kind}]: {exc}" + (f" ({hint})" if hint else "")
-      return f"error: {exc}"
+      hint = " (mcp_call takes timeout_sec up to 600)" if re.search(r"tim(?:ed )?out", str(exc), re.I) else ""
+      return f"error: {exc}{hint}"
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1730,7 +1749,8 @@ class Tools:
     for server, failure in await asyncio.gather(*(connect(spec) for spec in specs)):
       if failure:
         await self.session.log(f"MCP server {server.name} unavailable: {failure}")
-        self.mcp_catalog_status.append(f"{server.name}: unavailable ({failure[:200]})")
+        self.mcp_catalog_status.append(f"{server.name}: unavailable ({failure[:200]}); mcp_find and mcp_call"
+                                       f" try it again, at most every {MCP_RETRY_SEC} s")
         self.mcp_pending.append(server)
         self.mcp_tried_at = asyncio.get_running_loop().time()
         continue
@@ -1795,7 +1815,7 @@ class Tools:
           selected.append(name)
           used += size
     self.tools += [functions[name] for name in selected]
-    if len(selected) == len(functions) and all("INCOMPLETE" not in x and "unavailable" not in x for x in self.mcp_catalog_status):
+    if len(selected) == len(self.mcp) and all("INCOMPLETE" not in x and "unavailable" not in x for x in self.mcp_catalog_status):
       return MCP_DIRECT + "\nAll task functions are direct; mcp_find and mcp_call also inspect or invoke the complete registry."
 
     servers: dict[str, list[str]] = {}
@@ -1882,6 +1902,7 @@ class Tools:
     average = (sum(length for _, length in index.values()) / max(1, docs)) or 1.0
     stop = {"the", "a", "an", "of", "to", "for", "in", "on", "and", "or", "with", "do", "it", "please", "tool", "task", "use", "using"}
     terms = set(self.mcp_terms(query)) - stop
+    terms |= {other for word in terms for other in _app_keys(word)}  # "email" finds mail_send
     ranked = []
     for name, entry in self.mcp.items():
       t = entry[1]

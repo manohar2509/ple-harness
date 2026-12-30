@@ -452,7 +452,7 @@ class SmallChecks(Recheck):
   def test_what_the_worker_left_on_purpose_does_not_go_back(self):
     def table(*more):
       return lines(("L01", "F1", "1 m", "<= 90 m", "MEETS"), ("L03", "F1", "1 m", "<= 3 m", "MEETS"), *more).replace("{n}", "1")
-    note = self.checked(table(("L02", "F1 to P3", "1.99 m", "<= 2 m", "MEETS"), ("L04", "F2", "4 m", "<= 4 m", "DIFFERS")), limits=4)
+    note = self.checked(table(("L02", "F1 to P3", "1.99 m", "<= 2 m", "TIGHT"), ("L04", "F2", "4 m", "<= 4 m", "DIFFERS")), limits=4)
     self.assertEqual((1, 1), (note.count("- TIGHT: "), note.count("- DIFFERS: ")))
     self.design(80, 65)
     self.script = [said(calls=[table(("L02", "distance of F1 to P3", "1.98 m", "<= 2 m", "TIGHT"), ("L04", "F2", "3.9 m", "<= 4 m", "DIFFERS"))]), said("DONE")]

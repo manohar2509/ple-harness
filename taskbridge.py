@@ -1094,6 +1094,11 @@ class MCPError(RuntimeError):
     self.outcome = outcome
 
 
+def session_refused(status: int, body: str) -> bool:
+  """Whether an HTTP refusal says that the session is gone. A tool's own failure comes inside JSON-RPC, with 200."""
+  return status == 404 or status == 400 and bool(re.search(r"session|not initiali[sz]ed", body, re.I))
+
+
 class MCPClient:
   """Streamable-HTTP MCP client calling a task's MCP server via `Session.http`.
 
@@ -1203,29 +1208,7 @@ class MCPClient:
           self.headers["Mcp-Session-Id"] = value
     body = reply["body"].decode("utf-8", "replace")
     if reply["status"] >= 400:
-      is_domain_404 = (
-          reply["status"] == 404
-          and bool(re.search(
-              r"\b(?:item|resource|record|ticket|issue|user|file|page|document|task|project|order|email|message)\s+not\s+found\b",
-              body, re.I,
-          ))
-          and not re.search(r"session", body, re.I)
-      )
-      session_expired = (
-          had_session
-          and method != "initialize"
-          and not _retried
-          and (
-              (reply["status"] == 404 and not is_domain_404)
-              or (
-                  reply["status"] == 400
-                  and bool(re.search(
-                      r"session.{0,30}(?:not found|expired|invalid|unknown|missing)|invalid.{0,20}session",
-                      body, re.I,
-                  ))
-              )
-          )
-      )
+      session_expired = had_session and method != "initialize" and not _retried and session_refused(reply["status"], body)
       if session_expired:
         self.headers.pop("Mcp-Session-Id", None)
         # A refusal that names the session ran nothing, so even a change is sent once more; a bare 404 may
@@ -1240,6 +1223,8 @@ class MCPClient:
         raise MCPError(f"{method}: HTTP {reply['status']}: the session was refused, so it did not run; send it again",
                        outcome="rejected")
       outcome = "rejected" if reply["status"] in (400, 401, 403, 404, 405, 413, 415, 422) else "unknown"
+      if reply["status"] == 413:
+        body += " (send less in one call: about 3 MB of a file)"
       raise MCPError(f"{method}: HTTP {reply['status']}: {body[:300]!r}", outcome=outcome)
     if notify:
       return None
@@ -1297,6 +1282,7 @@ class MCPClient:
     self._needs_reinit = True  # until it succeeds
     try:
       await self.initialize()
+      self.renewed = True
     except MCPError as exc:
       raise MCPError(f"{method}: no session could be opened, so it was not sent: {exc}", outcome="not_sent") from exc
 

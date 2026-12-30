@@ -139,6 +139,7 @@ class WholeRun(unittest.TestCase):
       task = json.dumps({"type": "task", "instruction": f"You are working in {workdir}/task. Write a number to `out/n.txt`.",
                          "workdir": workdir})
       got = asyncio.run(talk(serve.solve, task, "shell"))
+      self.assertEqual("7\n", Path(workdir, "task", "out", "n.txt").read_text())
       written = [p.read_text().strip() for p in Path(workdir).rglob("n.txt")]
     self.assertEqual("done", got[-1]["type"], got[-3:])
     self.assertIn("The file is written.", got[-1]["final_message"])

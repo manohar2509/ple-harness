@@ -39,12 +39,12 @@ UNKNOWN_STAGE = re.compile(
 # a temporary failure of the connection or the server
 TRANSIENT = re.compile(
     r"HTTP (?:429|5\d\d)|connection (?:reset|refused|closed|aborted|error)"
-    r"|temporar|try again"
+    r"|temporar(?:ily|y (?:failure|error))|try again later"
     r"|(?:service|server|upstream|backend|endpoint|network|gateway|database|db|rpc|mcp|model|host|cluster|system|temporarily)\s+unavailable"
     r"|unavailable\s*\(?(?:503|try again|temporar)"
     r"|status(?:_code)?[\"']?\s*[:=]\s*\"?unavailable"
     r"|\A\s*(?:error:\s*)?unavailable\b"
-    r"|rate.?limit|broken pipe|network|\bEOF\b",
+    r"|rate.?limit|broken pipe|network (?:is )?(?:error|unreachable|down|timeout|reset)|unexpected EOF|EOF occurred",
     re.I,
 )
 # the call was refused before it ran: its arguments or its name do not fit
@@ -79,12 +79,12 @@ def refused(text: str) -> bool:
 
 
 # names of files, fields and things the message is about: their words say nothing about the failure
-NAMES = re.compile(r"\S*[\\/]\S*|\b\w+(?:_\w+)+\b|\b[\w-]+\.[A-Za-z]{1,5}\b|[\"'][A-Z][\w ]*[\"']")
+NAMES = re.compile(r"(?<!\S)\S*[\\/]\S*|\b\w+(?:_\w+)+\b|\b[\w-]+\.[A-Za-z]{1,5}\b|[\"'][A-Z][\w ]*[\"']")
 
 
 def classify(body: str) -> str:
   """Returns `permanent`, `transient` or `unknown outcome` for an error text."""
-  body = NAMES.sub(" ", body)
+  body = NAMES.sub(" ", body[:4000])  # an application may echo a whole table: the reason is at its start
   if UNKNOWN.search(body) or UNKNOWN_STAGE.search(body):
     return "unknown outcome"
   if TRANSIENT.search(body):

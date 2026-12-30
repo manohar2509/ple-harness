@@ -19,7 +19,8 @@ suites = ["run_scenarios.py", "test_checks.py", "test_intake.py", "test_context.
           "test_interrupted_final.py", "test_content_checks.py", "test_prompt.py",
           "test_run_telemetry.py", "test_stream_cleanup.py", "test_completion_lifecycle.py", "test_visible_transcript.py", "test_improvements.py", "test_compaction_retries.py", "test_asks.py", "test_profiles.py", "test_slow_runs.py", "test_review.py", "test_limits.py",
           "test_solids.py", "test_clauses.py", "test_improve.py", "test_faults.py", "test_readers.py",
-          "test_formats.py", "test_recheck.py", "test_verdicts.py", "test_basis.py", "test_packages.py", "test_patterns.py", "test_token_budget.py", "test_general_fixes.py", "test_bad_request.py", "test_stage_crash.py", "test_manifest_base.py", "test_coverage_rounds.py", "test_malformed.py", "test_final_answer.py", "test_mcp_sessions.py", "test_image_memory.py", "test_touched_speed.py", "test_import_clean.py", "test_classify.py", "test_call_labels.py", "test_reading_choices.py", "test_mcp_apps.py", "test_outages.py", "test_context_mcp.py", "test_false_faults.py", "test_reader_gaps.py", "test_paraphrases.py", "test_protocol.py", "test_health.py"]
+          "test_formats.py", "test_recheck.py", "test_verdicts.py", "test_basis.py", "test_packages.py", "test_patterns.py", "test_token_budget.py", "test_general_fixes.py", "test_bad_request.py", "test_stage_crash.py", "test_manifest_base.py", "test_coverage_rounds.py", "test_malformed.py", "test_final_answer.py", "test_mcp_sessions.py", "test_image_memory.py", "test_touched_speed.py", "test_import_clean.py", "test_classify.py", "test_call_labels.py", "test_reading_choices.py", "test_mcp_apps.py", "test_outages.py", "test_context_mcp.py", "test_false_faults.py", "test_reader_gaps.py", "test_paraphrases.py", "test_protocol.py", "test_health.py", "test_review_round2.py", "test_round2_loop.py", "test_round2_mcp.py", "test_round2_checks.py",
+          "test_round2_reading.py", "test_round2_prompt.py", "test_round2_deploy.py", "test_round2_gaps.py"]
 failures, skipped = [], 0
 try:
   for name in suites:
@@ -28,7 +29,7 @@ try:
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.flush()
-    skipped += sum(int(n) for n in re.findall(rb"\bskipped=(\d+)", result.stdout))
+    skipped += sum(int(a or b) for a, b in re.findall(rb"\bskipped=(\d+)|(?m:^SKIPPED (\d+))", result.stdout))
     if result.returncode:
       failures.append(name)
 finally:

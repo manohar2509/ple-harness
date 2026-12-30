@@ -13,6 +13,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+os.environ["MODEL_NAME"] = "test-model"  # the sizes these tests pin are not those of the shipped model
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import context as cm

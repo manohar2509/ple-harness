@@ -29,11 +29,17 @@ REPORT_PATH = "/tmp/ple_work/contacts.json"
 MODEL_RUN_SEC = 300  # the longest a delivered script may take to build its model
 
 _MODEL = re.compile(r"\bifc(?:4x3|4|2x3)?\b|\.ifc\b|\bifcopenshell\b", re.I)
-_CLASH = re.compile(r"\bclash\w*|\binterpenetrat\w*|\bcollisions?\b|\bcollid\w+|\boverlap(?:s|ping)?\b", re.I)
+_CLASH = re.compile(r"\bclash\w*|\binterpenetrat\w*|\bcollisions?\b|\bcollid\w+|\binterferenc\w*|\bintersect\w*", re.I)
+# said of shifts, areas and dates as much as of solids, so it counts only beside the plainer things that are built
+_OVERLAP = re.compile(r"\boverlap(?:s|ping)?\b", re.I)
 
 
+# said outright, this needs no built thing beside it
+_STATED = re.compile(r"\b(?:zero|no)\s+(?:hard\s+)?clash\w*|\bclash[- ]free\b", re.I)
 _REQUIRE = re.compile(r"\b(?:no|not|none|nothing|never|zero|without|avoid\w*|resolv\w+)\b|\bfree (?:of|from)\b|-free\b", re.I)
-_PART = re.compile(r"\b(?:pipe|duct|tray|busway|conduit|element|solid|service|member|equipment|geometr\w*)s?\b", re.I)
+_SOLID = re.compile(r"\b(?:pipe|duct|tray|busway|conduit|element|solid|service|member|equipment|geometr\w*)s?\b", re.I)
+_PART = re.compile(_SOLID.pattern + r"|\b(?:beam|column|girder|brace|slab|wall|footing|foundation|pile|plate|bolt|structure|cable"
+                   r"|ladder|panel|rack|fixture|luminaire|sprinkler|sewer|culvert|model|object|component|part|MEP|discipline)s?\b", re.I)
 
 
 def applies(instruction: str) -> bool:
@@ -46,7 +52,7 @@ def applies(instruction: str) -> bool:
   if not _MODEL.search(text):
     return False
   sentences = [" ".join(s.split()) for s in re.split(r"(?<=[.;!?])\s+|\n\s*\n|\n\s*[-*]\s+", text)]
-  return any(_CLASH.search(two) and _REQUIRE.search(two) and _PART.search(two)
+  return bool(_STATED.search(text)) or any(_REQUIRE.search(two) and (_CLASH.search(two) and _PART.search(two) or _OVERLAP.search(two) and _SOLID.search(two))
              for two in (" ".join(sentences[i:i + 2]) for i in range(len(sentences))))
 
 
@@ -92,9 +98,14 @@ def joined(model):
     return pairs
 
 
+def structural(a, b):
+    """Whether both are structural members, which are meant to meet where they are connected."""
+    return all(any(e.is_a(kind) for kind in BEARING) for e in (a, b))
+
+
 def rests(a, b, extents):
     """Whether two structural members only touch, given the lengths by which their extents overlap."""
-    return (all(any(e.is_a(kind) for kind in BEARING) for e in (a, b))
+    return (structural(a, b)
             and bool(extents) and min(extents) <= BEARING_MM)
 
 
@@ -164,7 +175,7 @@ def contacts(path, given=(), mesh=True):
         routed = ea.is_a("IfcDistributionElement") or eb.is_a("IfcDistributionElement")
         kind = ("given" if ea.GlobalId in given and eb.GlobalId in given
                 else "crossing" if through(ea, eb) or through(eb, ea)
-                else "joint" if key in connected or rests(ea, eb, extents) else "routed" if routed else "other")
+                else "joint" if key in connected and structural(ea, eb) or rests(ea, eb, extents) else "routed" if routed else "other")
         # how far one would have to move to come apart is at most the smallest of the shared extents
         found[key] = {"a": name(ea), "b": name(eb), "overlap": size, "kind": kind,
                       "depth": round(min(extents), 3) if extents else None}

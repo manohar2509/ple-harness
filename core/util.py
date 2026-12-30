@@ -95,7 +95,8 @@ def task_brief(agent: Any) -> str:
   """The task as it was given: the instruction, and the task and brief files that carry the rest of it."""
   instruction = agent.session.instruction or ""
   extra = str(getattr(agent, "brief_text", "")).strip()
-  return instruction + "\n" + extra if extra and extra not in instruction else instruction
+  flat = lambda t: " ".join(t.split())
+  return instruction + "\n" + extra if extra and flat(extra) not in flat(instruction) else instruction
 
 
 def named_outputs(instruction: str) -> list[str]:
@@ -157,9 +158,16 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
     if not 1 <= page <= frames:
       raise ValueError(f"the image has {frames} page(s)")
     image.seek(page - 1)
+    # a JPEG can be decoded at a fraction of its size: enough for the region that is shown
+    if image.format == "JPEG":
+      part = max(min(box[2] - box[0], box[3] - box[1]), 0.05)
+      image.draft("RGB", (int(IMAGE_MAX_SIDE * 2 / part),) * 2)
+    elif image.mode in ("RGBA", "LA", "PA") and image.width * image.height > 120_000_000:
+      raise ValueError(f"the image is {image.width} x {image.height} pixels with transparency, too large to decode:"
+                       " cut or shrink it with a script first")
     if ImageOps is not None:
       try:
-        image = ImageOps.exif_transpose(image)
+        ImageOps.exif_transpose(image, in_place=True)
       except Exception:  # pylint: disable=broad-exception-caught
         pass
     width, height = image.size
@@ -180,7 +188,8 @@ def encode_image(data: bytes, page: int, box: list[float]) -> tuple[str, str]:
           image = image.convert("L")
         else:
           scale = 255.0 / (hi - lo)
-          image = image.convert("F").point(lambda p: max(0.0, min(255.0, (p - lo) * scale))).convert("L")
+          # Pillow takes only a linear expression here; what lies outside 0..255 is clipped on conversion
+          image = image.convert("F").point(lambda p: p * scale - lo * scale).convert("L")
       else:
         image = image.convert("L")
     elif image.mode == "P":

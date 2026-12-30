@@ -39,10 +39,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class Model(BaseHTTPRequestHandler):
+    called = False
+
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
         chunk = {"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",
                  "choices": [{"index": 0, "delta": {"content": "Done."}, "finish_reason": "stop"}]}
+        if not Model.called:
+            Model.called = True
+            call = {"index": 0, "id": "a", "type": "function", "function": {"name": "bash", "arguments": '{"command": "pwd"}'}}
+            chunk["choices"][0] = {"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}
         body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -60,10 +66,39 @@ os.environ.update(MODEL_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1", MO
                   MODEL_NAME="gemini-4-hydrogen")
 import asyncio
 import serve
-worker = serve.Agent(type("S", (), {"workdir": "/app", "instruction": "do it", "final_message": "", "limits": {},
-                                     "mcp_servers": [], "time_left": lambda self: None})())
-worker.messages = [{"role": "user", "content": "do it"}]
-print(asyncio.run(worker.stream(worker.messages, "auto", 0)).text)
+import taskbridge
+ran = []
+
+
+class Session:
+    workdir, instruction, final_message, limits, mcp_servers = "/app", "do it", "", {}, []
+
+    def time_left(self):
+        return None
+
+    async def exec(self, command, timeout_sec=300):
+        ran.append(command)
+        return {"exit_code": 0, "output": "", "stdout": "", "stderr": ""}
+
+    async def read_file(self, path):
+        raise taskbridge.TaskError("no such file")
+
+    async def write_file(self, path, content, *a, **k):
+        return None
+
+    async def log(self, text):
+        return None
+
+    def __getattr__(self, name):
+        async def nothing(*a, **k):
+            return None
+        return nothing
+
+
+os.environ.update(RECHECK="0", REVIEW_PASS="0")
+text = asyncio.run(serve.Agent(Session()).run())
+assert any(c == "pwd" or c.endswith("pwd") for c in ran), ran[-3:]
+print(text)
 '''
 
 

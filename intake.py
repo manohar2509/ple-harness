@@ -72,7 +72,7 @@ def mentions(term, low):
 def rev_rank(path):
     """Higher tuple means a newer revision marker in the file name."""
     name = os.path.basename(path)
-    m = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue|v)[\s._-]*(\d+)\b", name)
+    m = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue|v|r)[\s._-]*(\d+)\b", name)
     if m:
         return (2, int(m[-1]))
     m2 = re.findall(r"(?i)(?:^|[\s._-])(?:rev|revision|issue)[\s._-]*([a-z])(?=$|[\s._-])", name)
@@ -135,8 +135,9 @@ for folder, dirs, files in os.walk(root):
         found.append((os.path.getsize(path), path))
 if len(found) > MOST:  # one from each top folder in turn, so that no folder is left out whole
     by_folder = {}
-    for entry in found:
-        by_folder.setdefault(os.path.relpath(entry[1], root).split(os.sep)[0], []).append(entry)
+    documents = re.compile(r"(?i)\.(?:pdf|docx?|xlsx?|xlsm|md|txt|csv|eml|msg)$")
+    for entry in sorted(found, key=lambda e: not documents.search(e[1])):
+        by_folder.setdefault(os.path.dirname(entry[1]), []).append(entry)
     queues, found = list(by_folder.values()), []
     n = 0
     while len(found) < MOST:
@@ -158,14 +159,27 @@ def primary_key(item):
     is_named = bool(named_hint) and (low in named_hint or os.path.basename(low) in named_bases
                                      or any(low.endswith("/" + n) for n in named_hint if "/" in n))
     return (size, not is_named, bool(OLD_PATH.search(rel)), -rev_rank(rel)[0], -rev_rank(rel)[1], rel)
+part_path = os.path.join(os.path.dirname(out), "intake.part")
+stopper = ""
+if sys.argv[7] == "plain":  # the name written last with no "done" after it is what brought the first pass down
+    try:
+        with open(part_path, encoding="utf-8") as f:
+            for entry in map(json.loads, f):
+                stopper = entry if isinstance(entry, str) else ""
+    except (OSError, ValueError):
+        pass
 try:
-    part = open(os.path.join(os.path.dirname(out), "intake.part"), "w", encoding="utf-8")
+    part = open(part_path, "a" if sys.argv[7] == "plain" else "w", encoding="utf-8")
 except OSError:
     part = None
 # the small files first: if time or room runs out, it is on the long standards;
 # among equal-size duplicates, prefer named, non-OLD_PATH, higher-revision copy
 for size, path in sorted(found, key=primary_key):
     rel = os.path.relpath(path, root)
+    if rel == stopper:
+        other.append(rel)
+        kinds[rel] = "not read: it stopped the reader; open it with bash if it matters"
+        continue
     if part:
         print(json.dumps(rel), file=part, flush=True)
     remaining = stop - time.time()
@@ -186,6 +200,8 @@ for size, path in sorted(found, key=primary_key):
             continue
         # text_within allows half as much again, so two thirds of what is left ends in time
         text = text_within(path, max(1, min(60, int(remaining * 2 / 3))))
+        if part:
+            print(json.dumps({"done": rel}), file=part, flush=True)
     except Exception as exc:
         text = None
         kinds[rel] = f"not read ({str(exc)[:80] or type(exc).__name__}): open it with bash if it matters"
@@ -301,7 +317,7 @@ for d in docs:
             pass
     del d["lines"]
 # the revision or date in a file's name, taken out, shows which files are issues of one document
-ISSUE = r"(?i)(?:^|(?<=[ _.-]))(?:rev(?:ision)?[ _.-]?[a-z0-9]{1,2}|r\d{1,2}|v\d{1,2}|(?:19|20)\d\d[-_]?\d\d[-_]?\d\d)(?=[ _.-]|$)"
+ISSUE = r"(?i)(?:^|(?<=[ _.-]))(?:rev(?:ision)?[ _.-]?[a-z0-9]{1,2}|r\d{1,2}|v\d{1,2})(?=[ _.-]|$)"
 families = {}
 for d in docs:
     stem, ext = os.path.splitext(os.path.basename(d["path"]))
@@ -310,7 +326,7 @@ for d in docs:
 for issues in families.values():
     newest = max(issues, key=lambda d: rev_rank(d["path"]))
     for d in issues:
-        if d is not newest:
+        if d is not newest and rev_rank(newest["path"]) > rev_rank(d["path"]):
             d["older_of"], d["score"] = newest["path"], round(d["score"] / 3, 2)
 # what the container has to work with: Python's own libraries and the commands, "-" before what is not there
 import importlib.util
@@ -405,11 +421,11 @@ def _rev_rank(path: str) -> tuple[int, int]:
   return (0, 0)
 
 
-def terms_of(instruction: str, limit: int = 48, cutoff: str = "") -> list[str]:
+def terms_of(instruction: str, limit: int = 32, cutoff: str = "") -> list[str]:
   """Returns the identifiers, dates, names and word pairs the task mentions."""
   body = re.split(r"^#+\s*Where to put your answer", instruction, flags=re.M)[0]
   # where the work happens is said the same way for every task, and names nothing in its documents
-  body = re.sub(r"(?im)^\s*you are (?:working|operating) in\b[^\n]*$", "", body)
+  body = re.sub(r"(?im)^\s*you are (?:working|operating) in\b.*?(?:\.(?=\s|$)|$)", "", body)
   # a markdown heading names a section, not a term the documents would use
   body = re.sub(r"^#+[^\n]*$", "", body, flags=re.M)
   cutoff = cutoff or cutoff_date(instruction)
@@ -539,11 +555,16 @@ def project_scopes(paths: list[str], instruction: str) -> tuple[dict[str, set[st
 # a title or file name that starts with the body and number of a published standard
 STANDARD_ID = re.compile(
     r"^\W{0,3}(?:ASCE(?:/SEI)?|ACI|AISC|ASTM|ASHRAE|ASME|AWS|AWWA|IEEE|NFPA|NEC|IBC|IECC|IEC|ISO|EN|BS|API|ANSI|TIA|UL|FM|UFC|UFGS|"
-    r"AASHTO|SMACNA|CSA|DIN|JIS|AS/NZS|[0-9]{1,2}[ _]?CFR)(?![A-Za-z])[ _.-]{0,3}(?:Std[ _.]*)?[A-Z]?[0-9]")
+    r"AASHTO|SMACNA|CSA|DIN|JIS|AS/NZS|AS|NZS|GB|IS|NBC|OSHA|SDI|SJI|AISI|[Ee]urocode|EUROCODE|[0-9]{1,2}[ _]?CFR)"
+    r"(?![A-Za-z])[ _.-]{0,3}(?:(?:Std|Standard|STANDARD|Code|CODE)[ _.]*)?[A-Z]?[0-9]")
 def is_standard(d: dict[str, Any], libraries: Any) -> bool:
   """Whether a document is a published standard or lies in a library of them."""
   names = (str(d.get("title") or ""), posixpath.basename(d["path"]))
-  return any(STANDARD_ID.match(name) for name in names) or bool(libraries.search(d["path"]))
+  if any(STANDARD_ID.match(name) for name in names) or libraries.search(d["path"]):
+    return True
+  # a folder of codes or references holds standards, but for the project's own criteria filed there
+  return bool(re.search(r"(?:^|/)(?:codes?|references?)/", d["path"], re.I)) and not any(
+      re.search(r"(?i)project|criteria|brief|requirement|basis", name) for name in names)
 
 
 class Intake:

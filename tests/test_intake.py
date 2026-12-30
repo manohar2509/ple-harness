@@ -67,7 +67,7 @@ try:
     check("the note says to look at the scan", "scan.pdf (a scan" in n and "view_image" in n)
     print(f"{sum(res)}/{len(res)}")
 except ImportError:
-    print("no PyMuPDF here: scanned PDF test skipped")
+    print("SKIPPED 1: no PyMuPDF here, the scanned PDF test did not run")
 
 # --- two documents alike for the first 400k characters are not copies; the copies have a quota
 d3 = tempfile.mkdtemp(); body = "Allowable stress for the girder is stated here.\n" * 12000

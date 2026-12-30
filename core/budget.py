@@ -159,6 +159,7 @@ class Budget:
         try:
           retry = await self.complete(
               tool_choice="none",
+              fallbacks=False,
               reserve=reserve,
               head="",
               effort=SIDE_EFFORT or None,

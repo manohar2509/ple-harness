@@ -51,6 +51,12 @@ def violations(schema, top=True, at="$"):
     out.append(f"{at}: type list")
   if any(not isinstance(v, str) for v in schema.get("enum", [])):
     out.append(f"{at}: enum of non-strings")
+  if schema.get("type") == "null" or "anyOf" in schema and "type" in schema:
+    out.append(f"{at}: type the subset does not take")
+  made = {"date-time": ("string",), "int32": ("integer", "number"), "int64": ("integer", "number"),
+          "float": ("integer", "number"), "double": ("integer", "number")}
+  if "format" in schema and schema.get("type") not in made.get(schema["format"], ()):
+    out.append(f"{at}: format that does not fit its type")
   if schema.get("type") == "array" and "items" not in schema:
     out.append(f"{at}: array without items")
   for name, sub in (schema.get("properties") or {}).items():

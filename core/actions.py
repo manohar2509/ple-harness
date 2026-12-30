@@ -78,6 +78,24 @@ def _app_keys(app: str) -> tuple[str, ...]:
   return (app,)
 
 
+def as_object(value: Any) -> Any:
+  if isinstance(value, str):
+    try:
+      return json.loads(value)
+    except ValueError:
+      pass
+  return value
+
+
+_ID_FIELD = re.compile(r'"(\w*(?:id|number|ref|key|code|url|path|status))"\s*:\s*("[^"\n]{1,120}"|-?\d+)', re.I)
+
+
+def receipt(name: str, status: str, result: str) -> str:
+  """The line that stays of a change when its result is cut: what names the thing changed, else the start."""
+  named = ", ".join(f"{k}={v.strip(chr(34))}" for k, v in _ID_FIELD.findall(result[:20000])[:8])
+  return f"[action {name} {status}: {clip(named or result, 200)}]\n"
+
+
 class Actions:
   """Keeps the log of MCP calls and answers an accidental repeat."""
 
@@ -97,7 +115,7 @@ class Actions:
       args = value["arguments"]
       target = args.get("tool") if isinstance(args, dict) else None
       entry = self.mcp.get(target) if isinstance(target, str) else None
-      return bool(entry) and is_read_only(entry[1], args.get("arguments"))
+      return bool(entry) and is_read_only(entry[1], as_object(args.get("arguments")))
 
     if any(t["function"]["name"] == "mcp_call" for t in self.tools):
       names.add("mcp_call")
@@ -123,6 +141,9 @@ class Actions:
     if is_read_only(tool, args):
       result = await server.call(tool["name"], args)
       if not result.startswith("error: "):
+        records = self.__dict__.setdefault("app_records", [])
+        if sum(map(len, records)) < 60_000:
+          records.append(f"{tool.get('name', '')}: {str(result)[:4000]}")
         if not hasattr(self, "_mcp_observations"):
           self._mcp_observations = {}
         sid = id(server)
@@ -219,16 +240,41 @@ class Actions:
     await self.note_action(key, name, args, status, result, server=server)
     if not hasattr(self, "receipts"):
       self.receipts = {}
-    self.receipts[str(result)] = f"[action {name} {status}: {clip(str(result), 200)}]\n"
+    self.receipts[str(result)] = receipt(name, status, str(result))
     if hasattr(result, "raw"):
       result.action_key = key
     return result
 
+  def unnamed_ids(self, answer: str) -> str:
+    """A note, once, on the ids that a change returned and the answer does not name."""
+    if getattr(self, "ids_asked", False):
+      return ""
+    missing = []
+    for entry in getattr(self, "actions", {}).values():
+      if entry.get("status") != "ok":
+        continue
+      made = re.search(r'"(?:\w*_)?(?:id|number|key)"\s*:\s*"?([A-Za-z]*-?\d{3,}[\w-]*)', str(entry.get("result", "")))
+      if made and made[1] not in answer:
+        missing.append(f"- {entry['tool']}: {made[1]}")
+    if not missing:
+      return ""
+    self.ids_asked = True
+    return ("Your final answer is to name each change you made, with its id. It does not name these. Reply with your"
+            " complete final answer, naming them:\n" + "\n".join(missing[:8]))
+
   def unread_changes(self) -> str:
     """A note on the changes nobody has looked at since: unknown ones, and those no later read on that server followed."""
     seen = getattr(self, "_mcp_observations", {})
-    doubtful = [e for e in self.actions.values() if e["status"] == "unknown"
-                or e["status"] == "ok" and seen.get(e.get("server"), 0) <= e.get("observation_serial", 0)]
+    of_app = getattr(self, "_mcp_app_observations", {})
+
+    def unread(e: dict) -> bool:
+      # one server may hold every application: a read of the mail says nothing about a change to the tracker
+      app = _app_prefix(e["tool"].split("__", 1)[-1])
+      if app:
+        return sum(of_app.get((e.get("server"), k), 0) for k in _app_keys(app)) <= e.get("app_observation_serial", 0)
+      return seen.get(e.get("server"), 0) <= e.get("observation_serial", 0)
+
+    doubtful = [e for e in self.actions.values() if e["status"] == "unknown" or e["status"] == "ok" and unread(e)]
     readable = any(is_read_only(t) for _, t in self.mcp.values())
     if not doubtful or not readable or getattr(self, "read_back_asked", False):
       return ""

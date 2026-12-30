@@ -57,10 +57,10 @@ class Answers(unittest.TestCase):
       notes.append(asyncio.run(self.agent.finish_note(said)))
     self.assertEqual([config.FULL_ANSWER_NOTE, "", config.FULL_ANSWER_NOTE], notes)
 
-  def test_a_reply_cut_by_a_content_filter_is_continued(self):
+  def test_a_reply_cut_by_a_content_filter_is_written_again(self):
     self.agent.finish_note = AsyncMock(return_value="")
-    self.script(reply('Clause 4.2.1 reads: "The design', finish="content_filter"), reply(" shear is checked."))
-    self.assertEqual('Clause 4.2.1 reads: "The design shear is checked.', asyncio.run(self.agent.run()))
+    self.script(reply('Clause 4.2.1 reads: "The design', finish="content_filter"), reply("The design shear is checked."))
+    self.assertEqual("The design shear is checked.", asyncio.run(self.agent.run()))
 
   def test_a_malformed_reply_does_not_lose_the_stitched_answer(self):
     self.agent.finish_note = AsyncMock(return_value="")

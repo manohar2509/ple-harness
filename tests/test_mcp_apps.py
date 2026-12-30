@@ -70,6 +70,22 @@ class Applications(unittest.TestCase):
     server.sessions.clear()
     self.assertIn("done", call(agent, "search_messages", query="x"))
 
+  def test_each_fault_of_a_server_is_an_answer_the_worker_can_read(self):
+    for knob, expected in (("slow", "done"), ("image", ""), ("sse error", "error"), ("closed", "error")):
+      with self.subTest(knob):
+        server = Apps(SERVERS["email"])
+        agent = connect(server)
+        server.fail["tools/call"] = [knob, knob]
+        said = call(agent, "send_message", to="a@example.com")
+        self.assertIsInstance(said, str)
+        self.assertIn(expected, said)
+
+  def test_a_session_refused_with_400_is_replaced(self):
+    server = Apps(SERVERS["email"])
+    agent = connect(server)
+    server.fail["tools/call"] = ["session 400"]
+    self.assertIn("done", call(agent, "search_messages", query="x"))
+
   def test_a_server_that_refuses_at_first_is_reached(self):
     server = Apps(SERVERS["sheet"])
     server.fail["initialize"] = ["refuse"]

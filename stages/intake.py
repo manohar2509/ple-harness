@@ -292,6 +292,7 @@ class Intake:
     else:
       try:
         listed = [json.loads(l) for l in (await self.session.read_file(intake.INDEX_PART)).decode().splitlines()]
+        listed = list(dict.fromkeys(x for x in listed if isinstance(x, str)))
       except (taskbridge.TaskError, ValueError, OSError):
         listed = []
       there = "\nFiles the scan reached before it stopped: " + ", ".join(listed[:200]) if listed else ""

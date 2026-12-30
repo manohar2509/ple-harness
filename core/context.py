@@ -183,6 +183,18 @@ class Context:
     if not any(m.get("content") == old_text for m in getattr(self, "messages", ())):
       views.pop(old_key, None)
 
+  def receipt_of(self, text: str) -> str:
+    """The receipt of the change whose result `text` is, whatever lines the harness has put after it."""
+    receipts = getattr(self, "receipts", {})
+    for _ in range(8):
+      if text in receipts:
+        return receipts[text]
+      stripped = self._TRAILING_HARNESS_LINE.sub("", text)
+      if stripped == text:
+        break
+      text = stripped
+    return ""
+
   def view_of(self, text: str) -> dict | None:
     """The record of the saved result that `text` is a shortened view of, or None."""
     views = getattr(self, "_evidence_views", None)
@@ -260,7 +272,7 @@ class Context:
     """
     record = self.view_of(text)
     preview = text
-    lead = getattr(self, "receipts", {}).get(text, "")
+    lead = self.receipt_of(text)
     if record and text.startswith("[context evidence;"):
       preview = text.split("\n", 1)[1].rsplit("\n[... cut to save context.", 1)[0]
       if len(preview) <= head + 80:
@@ -307,9 +319,9 @@ class Context:
         kept["content"] = [
             p for n, p in enumerate(m["content"]) if n not in found
         ]
-      characters += len(json.dumps(kept))
+      characters += len(json.dumps(kept, ensure_ascii=False).encode("utf-8", "replace"))
     # the tool definitions go with every request; a large catalog is most of it
-    characters += len(json.dumps(self.tools if tools is None else tools))
+    characters += len(json.dumps(self.tools if tools is None else tools, ensure_ascii=False).encode("utf-8", "replace"))
     return characters // 4 + images * IMAGE_TOKENS
 
   def room(self) -> int | None:

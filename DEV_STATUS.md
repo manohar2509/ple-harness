@@ -1,5 +1,20 @@
 # Development status
 
+## 30 December 2026: fixes from the second review (branch fixes2-2026-12-30)
+
+Not run on any model since these changes. All 56 suites pass (1 test skipped) and the free start test in the kit passes.
+
+- Error classing reads the first 4,000 characters with an anchored pattern (a long error stalled the event loop for seconds).
+- Tool schemas: a private mark, not the description, says which text stands for an object; a schema that cannot be read
+  leaves its tool to `mcp_call` instead of hiding the application.
+- `R1`/`R2` rank as revisions; dates do not; a tie tags nothing. A one-line instruction keeps its scan terms.
+- A failure in per-turn bookkeeping is logged once and never ends the run.
+- A reply cut by a content filter is written again, not joined to its continuation.
+- Fallback ladder: effort is dropped last, and the worker's record no longer says the work is over.
+- Clash test: more wordings switch it on; a stated tolerance excuses nothing; a connection counts as a joint only
+  between structural members. The new wording rules were not scored on a corpus written by someone else.
+- Not taken: always appending the closing summary (it would set an answer from before a rework beside the new one).
+
 ## 30 December: the task cards (branch `final-2026-12-29`)
 
 The offline gaps found by checking TASKS.md card by card are closed, except those below. 56 of 56 suites pass
@@ -576,3 +591,36 @@ The live competition guide and local fair-play rules govern release. Keep grader
 reference and prior-artifact analysis outside runtime; add no task-ID branches or
 expected answers. Do not present the entry as fully evaluated until the evidence
 above exists.
+
+### Further work the same day (cards T41-T71 of the second review)
+
+All offline; nothing here has run on the real model. `tests/run_all.py`: 63 of 63 suites, 2 skips counted.
+
+Done: T41 (with a CLASH line in the asks call), T43, T44, T48 (empty keep-alive events are skipped), T49-T55,
+T57-T66, T69 (all but the keep-alive ping), T56 (all but a `resources/read` fake).
+
+Done differently from the card, on purpose:
+- T41.4: `STRICT_CONTACT` is kept, so joints count where the task says that any contact counts.
+- T42.3: application text is still classed, with narrower words; the card asked to class only harness text.
+- T47.4: the closing summary is not always appended: it would put a stale design beside a newer one.
+- T54-T55: a file under `codes/` or `references/` counts as reference unless its name says project criteria.
+- T63: only the loop's recovery changed; a model that never answered is still reported as an error.
+- `tests/test_general_fixes.py`: the 404 body is "not found" because a refusal that names the session is now sent once more.
+
+Not done:
+- T45, T46: paid runs and the entry name, which are the user's to approve.
+- T67, T68, T70: ideas that the review says to measure with paid runs first.
+- T71: dead code and merged resolvers, which the review places after the submission.
+- T59.10: a failed undo after a cancel is logged, not retried through local file operations.
+- T59 and T60 have tests for some rows only; T60.3 looks for a specification's headings in the delivered text,
+  not for a guide specification in the task folder. T53 adds the records, not fresh copies of named documents.
+- T57, T66 acceptance measurements (memory, scan time, PDF text length) were not taken.
+- The review's own corpora (clash, objective, outputs) are not in the repository, and no held-out corpus was
+  written for the new word lists, so their recall and false positives are unmeasured.
+
+## 30 Dec, leftovers of T56, T59 and T60
+
+Closed, with tests in tests/test_round2_gaps.py: a server resource can be read (T56); the T59 rows that had no test;
+specification leftovers are also named when the task folder holds a guide specification (T60). 64/64 suites pass under
+both model names and the start test starts. No model was used. Still open: T45, T46, T67-T71 and the T57/T66 speed
+measurements.

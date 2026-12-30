@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import config  # noqa: E402
 import intake  # noqa: E402
-from stages.limits import scored_quantity, within_tolerance  # noqa: E402
+from stages.limits import scored_quantity  # noqa: E402
 import solids  # noqa: E402
 import checks  # noqa: E402
 import clauses  # noqa: E402
@@ -107,20 +107,7 @@ class Outputs(unittest.TestCase):
 
 class Margin(unittest.TestCase):
   def test_the_worker_and_the_checkers_are_told_one_room(self):
-    self.assertIn(f"{config.ROOM_PCT} % room", config.SYSTEM)
-
-
-class Tolerance(unittest.TestCase):
-  PAIRS = [{"depth": 0.0}, {"depth": 4.0}, {"depth": 40.0}, {"depth": None}]
-
-  def test_the_tasks_own_clash_tolerance(self):
-    hard, within, most = within_tolerance(self.PAIRS, "No pipes may be overlapping by more than 5 mm.")
-    self.assertEqual((5.0, [{"depth": 0.0}, {"depth": 4.0}]), (most, within))
-    self.assertEqual([{"depth": 40.0}, {"depth": None}], hard)
-
-  def test_none_stated_or_any_contact_counts(self):
-    for brief in ("No clashes between pipes and ducts.", "Clash tolerance 5 mm, but any contact counts."):
-      self.assertEqual((self.PAIRS, [], 0.0), within_tolerance(self.PAIRS, brief), brief)
+    self.assertIn(f"{config.ROOM_PCT} % room", config.LIMITS_HINT)
 
 
 if __name__ == "__main__":

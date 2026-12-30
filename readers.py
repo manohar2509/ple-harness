@@ -648,7 +648,7 @@ def pdf_without_library(path):
     pages = []
     for i, p in enumerate(reader.pages):
         try:
-            body = p.extract_text(extraction_mode="layout") or ""
+            body = re.sub(r" {3,}", "  ", p.extract_text(extraction_mode="layout") or "")
         except TimeoutError:
             raise
         except Exception:
@@ -677,7 +677,7 @@ def pdf_bare(path):
         except zlib.error:
             pass
         for block in re.findall(rb"BT\b(.*?)\bET\b", stream, re.S):
-            said = b"".join(re.findall(rb"\(((?:\\.|[^\\()])*)\)", block))
+            said = b" ".join(re.findall(rb"\(((?:\\.|[^\\()])*)\)", block))
             if said.strip():
                 out.append(re.sub(rb"\\([()\\])", rb"\1", said).decode("cp1252", "replace"))
     if not out:
@@ -1752,7 +1752,7 @@ def freecad_text(z):
 # --- CAD drawings --------------------------------------------------------------------------------
 UNITS = {1: "inches", 2: "feet", 3: "miles", 4: "mm", 5: "cm", 6: "m", 7: "km", 10: "yards", 14: "dm", 21: "US survey feet"}
 def cad_words(text):
-    """The text of a CAD label without its formatting codes."""
+    """A CAD label, codes removed."""
     text = re.sub(r"\\U\+([0-9A-Fa-f]{4})", lambda m: chr(int(m.group(1), 16)), text)
     text = re.sub(r"%%([cCdDpPuUoO%])", lambda m: {"c": "\u00d8", "d": "\u00b0", "p": "\u00b1", "%": "%"}.get(m.group(1).lower(), ""), text)
     text = re.sub(r"\\S([^;^#/]*)[\^#/]([^;]*);", r"\1/\2", re.sub(r"\\[Pp](?![a-z])", " / ", text))
@@ -1761,9 +1761,15 @@ def cad_words(text):
     return flat(re.sub(r"(?<!\\)[{}]", "", text).replace("\\~", " ").replace("\\\\", "\\"))
 
 def dxf_parts(text):
-    """(header values, {layer: how it is not shown}, {block: its entities}, entities) of an ASCII drawing; an entity
-    is (kind, {code: values})."""
-    lines = (l.rstrip("\n") for l in io.StringIO(text, newline=None))
+    """(header, {layer: how hidden}, {block: entities}, entities); entity: (kind, {code: values})."""
+    def cut():
+        at = 0
+        while at < len(text):
+            stop = text.find("\n", at) % (len(text) + 1)
+            yield text[at:stop].rstrip("\r")
+            at = stop + 1
+
+    lines = cut()
     header, layers, blocks, drawn = {}, {}, {}, []
     section, now, name, block, tip = "", None, "", None, 0
     held = None
@@ -2551,7 +2557,7 @@ def text_of(path, limit=5_000_001, calculate=True):
         except Exception:
             pass
     is_eml = ext == ".eml" or bool(re.match(rb"(?:Return-Path|Received|From|Delivered-To|MIME-Version|Message-ID): ?[^\n]+\r?\n[\w-]+: ?", head))
-    read_cap = 120_000_000 if ext in (".ifc", ".dxf") else 60_000_000 if is_eml else limit
+    read_cap = 120_000_000 if ext == ".ifc" else 32_000_000 if ext == ".dxf" else 60_000_000 if is_eml else limit
     with open(path, "rb") as f:
         raw = f.read(read_cap)
     if is_eml:

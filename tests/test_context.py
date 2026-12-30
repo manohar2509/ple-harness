@@ -14,6 +14,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+os.environ["MODEL_NAME"] = "test-model"  # the sizes these tests pin are not those of the shipped model
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import taskbridge
@@ -637,6 +638,17 @@ class Slice2ContextRegressions(unittest.IsolatedAsyncioTestCase):
     held = sum(len(cm.image_parts(m)) for m in a.messages)
     self.assertLessEqual(held * cm.IMAGE_TOKENS, a.compact_at())
     self.assertLess(held, 10)
+
+
+class KnownWindow(unittest.TestCase):
+  def at(self, limit):
+    agent = types.SimpleNamespace(context_window=1_048_576, output_ceiling=65_536, tokens_left=lambda: None)
+    with patch.object(cm, "COMPACT_AT_TOKENS", limit):
+      return Agent.compact_at(agent)
+
+  def test_the_shipped_model_compacts_late_and_never_below_a_quarter_of_its_window(self):
+    self.assertEqual(800_000, self.at(800_000))
+    self.assertEqual(262_144, self.at(200_000))  # the floor: a smaller setting is raised to it
 
 
 if __name__ == "__main__":

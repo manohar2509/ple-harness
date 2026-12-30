@@ -346,6 +346,8 @@ def replay(task_name):
     with open(os.path.join(task, "output", "submission.zip"), "wb") as f:
         f.write(open(zips[0], "rb").read())
     return run(d, start, open(os.path.join(TASKS, task_name, "instruction.md")).read(), task)
+if not os.path.isdir(RUN):
+    print("SKIPPED 9: no saved run here, the replays did not run")
 lv = replay("lv-cable-sizing")
 if lv is not None:
     check("replay lv: 4 of 5 members missing", any("missing from it: E-621_wire_schedule.dxf, calc_book.xlsx, design_basis.md, constraint_register.xlsx" in x for x in lv), str(lv)[:300])

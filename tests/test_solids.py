@@ -62,6 +62,8 @@ class Solids(unittest.TestCase):
     full = [{"file": "output/solution.py", "solids": 281, "pairs": [], "error": "", **m} for m in models]
     (self.root / "wanted.json").write_text(json.dumps({"state": state, "models": full}))
     os.utime(self.root / "wanted.json", (1, 1))  # not a file the task wrote
+    self.designs = getattr(self, "designs", 0) + 1  # a new report stands for a new design: the model script changes
+    (self.root / "output/solution.py").write_text(f"import ifcopenshell  # design {self.designs}\n")
 
   def note(self, agent):
     with patch.object(solids, "SCRIPT", STUB):
@@ -83,6 +85,11 @@ class Solids(unittest.TestCase):
     self.assertIn("A stated tolerance does not excuse them", note)
     self.assertIn("extents overlap 1.00 x 128.00 x 147.00 mm", note)
     self.assertTrue(agent.limits_left)
+
+  def test_a_tolerance_the_task_states_excuses_no_contact(self):
+    agent = self.agent(ROUTE + " No pipes may be overlapping by more than 5 mm.")
+    self.report({"pairs": [pair("routed")] * 3})
+    self.assertIn("BROKEN: solids that touch or overlap in output/solution.py: 3 pair(s)", self.note(agent))
 
   def test_a_clean_model_passes_and_the_reviewer_is_told(self):
     agent = self.agent()

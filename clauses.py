@@ -41,9 +41,9 @@ WANTS_REGISTER = re.compile(
     r"|\b(?:requirements?|constraints?|compliance|regulatory)[- _]?(?:checklist|tracker|schedule|list)\b"
     r"|\b(?:verification|code[- _]review)[- _]checklist\b"
     r"|\bbasis_of_design\b"
-    r"|\bcompliance[- _]table\b|\bcriteria\.(?:csv|xlsx)\b"
+    r"|\bcompliance[- _]table\b"
     r"|(?:(?:deliver|submit|provide|produce|file|create|build|write|include|prepare|output|compile|generate|maintain|attach|return)\b[^.\n]{0,40}"
-    r"|[`*_]|^\s*(?:\d+[.)]|[-*|#])\s*`?)\b(?:(?:code|criteria)[- _]?(?:table|log|list|schedule)|compliance[- _]log)\b"
+    r"|[`*_]|^[ \t]*(?:\d+[.)]|[-*|#])\s*`?)\b(?:(?:code|criteria)[- _]?(?:table|log|list|schedule)|compliance[- _]log)\b"
     r"|\b(?:(?:code|criteria)[- _]?(?:table|log|list|schedule)|compliance[- _]log)\.\w{2,5}\b"
     r"|\bregister\b(?:\.\w{2,5}\b)?[^.\n]{0,80}\b(?:requirements?|constraints?|clauses?|criteria|limits?)\b"
     r"|\b(?:requirements?|constraints?|clauses?|criteria)\b[^.\n]{0,80}\bregister\b"
@@ -52,7 +52,9 @@ WANTS_REGISTER = re.compile(
 
 def applies(instruction: str) -> bool:
   """Whether the task asks for a register of the requirements it applies."""
-  return bool(WANTS_REGISTER.search(instruction or ""))
+  from core.util import named_outputs  # here: this module also runs without the harness
+  return bool(WANTS_REGISTER.search(instruction or "")) or any(
+      re.search(r"(^|/)criteria\.(?:csv|xlsx)$", p, re.I) for p in named_outputs(instruction or ""))
 
 
 # Runs in the task container with the standard library only. argv: the folder of text copies,
@@ -82,7 +84,7 @@ KIND = (r"Sec(?:tion)?\.?|Art(?:icle)?\.?|Clause|Note|Table|Fig(?:ure)?\.?|Appen
         r"|Paragraph|Para\.?|RFI|Detail|Sheet|Annex")
 NUMBER = r"(?:[A-Z]{1,2}[.-]?)?\d{1,4}(?:[.-]\d{1,3}){0,5}[a-z]?(?:\([a-zA-Z0-9]{1,4}\))*"
 HEAD = re.compile(r"^\s*(?:[\[*#|]|\((?![a-zA-Z0-9]{1,4}\)))*\s*(?:(?P<kind>\u00a7|(?i:" + KIND + r"))\s*[:#]?\s*)?(?P<id>" + NUMBER
-                  + r"|(?<=Annex )[A-Z]\b|\([a-zA-Z0-9]{1,4}\)(?:\([a-zA-Z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
+                  + r"|(?<=(?i:annex) )[A-Z]\b|(?<=(?i:annex)  )[A-Z]\b|\([a-zA-Z0-9]{1,4}\)(?:\([a-zA-Z0-9]{1,4}\))*)(?P<end>[.):]?)[\s|:\u2014-]+(?P<text>\S.*)$")
 DATE_ID = re.compile(r"(?:\d{4}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})")
 SCI_ID = re.compile(r"\d+(?:\.\d+)?[eE]$")
 # "A.", "1.", "a." and roman "i."/"ii."/"iv." below an article, as specifications number them: 2.2.A.1.a
@@ -379,6 +381,7 @@ def clauses(text, standard=None):
         text = re.sub(r"^([ \t]*[A-Z]-\d{1,3}\.?)[ \t]*\n+[ \t]*(?!(?i:" + KIND + r")\s*\d)(?=[A-Z][^\n]*(?:\.[ \t]*$|(?:[ \t]+\S+){5}))",
                       r"\1  ", text, flags=re.M)
     found, now, path, above = [], None, ["", "", "", "", ""], ""
+    ordered_under, order = None, []
     parent, inside = "", ["", "", ""]  # the numbered heading a bare "(A)", "(1)" or "(a)" stands under
     for line in text.split("\n"):
         if drawn and re.match(r"\[layer |Shapes, by layer:", line):  # a note ends with its layer
@@ -407,7 +410,11 @@ def clauses(text, standard=None):
             number = m["id"]
             if number.startswith("("):
                 marks = re.findall(r"\([a-z0-9A-Z]{1,4}\)", number)
-                level = 0 if marks[0][1:-1].isupper() else 1 if marks[0][1:-1].isdigit() else 2
+                sort = lambda m: "A" if m[1:-1].isupper() else "1" if m[1:-1].isdigit() else "a"
+                if parent != ordered_under:
+                    ordered_under, order = parent, []
+                order += [t for t in map(sort, marks) if t not in order]
+                level = min(order.index(sort(marks[0])), 2)
                 if parent and len(marks) == 1:
                     inside[level:] = [number] + [""] * (2 - level)
                     number = parent + "".join(inside)

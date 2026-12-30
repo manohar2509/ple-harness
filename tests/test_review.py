@@ -196,7 +196,7 @@ check("the review keeps an answer that the record supports", "do not ask for an 
 
 check("a method that the task's own text gives is settled for the reviewer, the worker and the checker",
       "is modelled, calculated, counted or checked is settled" in _c.REVIEW_PROMPT and "keeps the value of that method" in _c.REVIEW_NOTE
-      and "Where the task, or else they, give the method" in _c.SYSTEM)
+      and "Where the task, or else its documents, give the method" in _c.SYSTEM)
 
 check("a figure that the project's documents print stands against a standard that is not among them, for the checker and for the worker",
       any("breaks no limit and makes no fault" in v for v in vars(_c).values() if isinstance(v, str))

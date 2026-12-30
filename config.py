@@ -35,6 +35,7 @@ import types
 from typing import Any
 
 import openai
+from openai._streaming import SSEDecoder
 import checks
 import intake
 import taskbridge
@@ -84,7 +85,20 @@ CACHE_MARK = "claude" in MODEL.lower()
 # machine (TEXT_CALLS=1: always, 0: never).
 TEXT_CALLS = os.environ.get("TEXT_CALLS", "auto")
 
-client = openai.AsyncOpenAI(
+class _Events(SSEDecoder):
+  """The SDK's reader of stream events, but for the empty ones that proxies send to keep a silent stream open."""
+
+  def decode(self, line: str):
+    event = super().decode(line)
+    return None if event is not None and not event.data.strip() else event
+
+
+class _Client(openai.AsyncOpenAI):
+  def _make_sse_decoder(self):
+    return _Events()
+
+
+client = _Client(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
@@ -356,12 +370,12 @@ FILE_ARGUMENT_BYTES = 6_000_000
 MCP_DIRECT = """
 
 The task also offers its own tools (the functions named <server>__<tool>). A tool that sends, creates or changes \
-something acts on the task's application: do it once, then check its effect rather than repeating it.""" + MCP_APPS
+something acts on the task's application: your final reply names each such change (what, where, its id).""" + MCP_APPS
 MCP_CATALOG = """
 
 The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
-to run it. A tool that sends, creates or changes something acts on the task's application: do it once, then check \
-its effect rather than repeating it.""" + MCP_APPS + """
+to run it. A tool that sends, creates or changes something acts on the task's application: your final reply names \
+each such change (what, where, its id).""" + MCP_APPS + """
 {catalog}"""
 
 # ---------------------------------------------------------------- the workspace
@@ -409,7 +423,7 @@ FILE_NAME = (
     r"[\w./-]*[\w-]\.(?:docx|docm|xlsx|xlsm|pptx|pptm|pdf|zip|csv|json|md|txt|yml|yaml|html|xml|xls|geojson|kml|inp|shp|png|py|ifc|dxf|dwg|fcstd|step|stp|stl|obj|ply|svg)\b"
 )
 NAMED_OUTPUT = re.compile(
-    rf"(?<![\w./-])((?:[\w./-]*/)?(?:outputs?|submission)/{FILE_NAME})"
+    rf"(?<![\w./-])((?:[\w./-]*/)?(?:outputs?|submission|deliverables?|results?)/[\w./-]*[\w-]\.[A-Za-z0-9]{{1,8}}\b)"
     rf"|(?:\bsaved?\b[^.`\n]{{0,80}}?\b(?:as|to)|\bnamed)\s+`?({FILE_NAME})",
     re.I,
 )
@@ -421,7 +435,7 @@ OPTIONAL_NEAR = re.compile(
 )
 # a shell command that makes an empty "office file" (touch, echo > x.xlsx)
 EMPTY_BINARY_WRITE = re.compile(
-    r"(?:^|[;&|\n]\s*)(?:touch\b[^\n;|&]*"
+    r"(?:^|[;&|\n])[ \t]*(?:touch\b[^\n;|&]*"
     r"|(?:echo|printf)\b[^\n;|&]*?>\s*[^\n;|&]*?"
     r"|:\s*>\s*[^\n;|&]*?"
     r"|cat\s*<<[^\n]*?>\s*[^\n;|&]*?)"
@@ -505,6 +519,29 @@ OBJECTIVE_LINE = '{{"objective": "what the task counts", "value": 1234.5, "unit"
 # ---------------------------------------------------------------- the prompt
 
 ROOM_PCT = 3
+MARGIN_RULE = (f"Leave about {ROOM_PCT} % room on values you estimate or measure; a value calculated exactly by the"
+               " task's method, a catalogue size or a count may sit on its bound.")
+# the two sections that only some forms of task use (harness.prompt_sections)
+REGISTER_HINT = """- Where the task asks for a register, matrix or compliance list, give each row one requirement: its governing \
+document, and no other in that cell (named as the task asks, or else its printed title and revision, then the file \
+name in brackets), the clause as that document numbers it, and its value (or the referenced drawing/table figure), \
+every number of it, in plain digits (310000, not $310,000), as the document states it, never a result you computed. \
+A clause that sets several requirements gets a row for each. Register every requirement applied or checked and what \
+your inputs come from (drawing notes, catalogue tables, surveys, prices, model properties with the file's values): a limit \
+met but not registered usually counts as missed. Stay within any limit the task sets (rows read, clauses or numbers in \
+a row), and do not cite superseded documents as governing.
+"""
+LIMITS_HINT = """- Where you deliver a design, data, a drawing, a model or code, write a limits checker early, /tmp/ple_work/limits.py, \
+and run it after every change; the harness runs it when you finish. It opens the delivered files themselves, by \
+absolute path (it runs delivered code as the task says and opens what that writes), never the variables that made \
+them, and tests every limit in the task and in your register on every item, pair and case. For each limit it prints \
+one JSON line: limit (the source's own words), source, tested (how many items), worst (the item, its value and the \
+bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it skips, tolerates or counts apart, with \
+the source's exact words that allow it). The rules in the task's own text count too: how it says the \
+work is checked, and which places must stay clear. Test coverage both ways: what must be there is there, and nothing is \
+where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, check \
+that it is there. Where a limit can be read two ways, meet the stricter reading. """ + MARGIN_RULE + """ Of catalogue sizes take the smallest that passes the stricter reading. Confirm each value read off a drawing a second way (its schedule, a dimension, the text copy or a zoomed view). Change the design until nothing fails.
+"""
 SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools act \
 inside it: bash (each command starts in {workdir}{folder_note}), read_file, write_file, edit_file{image_tool}, todo, \
 mcp_find and mcp_call (when task tools are listed).{mcp}
@@ -518,7 +555,7 @@ scope the task sets: what came later, or is under another review, is not used as
 - Keep a checklist with the todo tool: each deliverable with its exact path and format, each requirement of the task \
 and its governing documents, and the steps left.
 - Compute every number with code (scripts in /tmp/ple_work/scratch), from inputs in the documents, units \
-checked. Where the task, or else they, give the method for a result (a model, a formula, the parts it counts), report \
+checked. Where the task, or else its documents, give the method for a result (a model, a formula, the parts it counts), report \
 what it gives, with nothing added or left out: an effect that you think it misses is a second number, named as yours. \
 Invent no clause or table. A named but unsupplied standard may be recalled, marked so; project-printed item figures override recalled tables. \
 Time a sample before slow scripts (timeout_sec<=600). \
@@ -532,15 +569,7 @@ and choose among its options with the project's values.
 - When the task says how it is graded, that text is your specification: make each term of it (each \
 scored family, hard constraint, column, section and file) an item on your checklist, and meet the hard ones first, \
 since one missed hard item can forfeit most of the score.
-- Where the task asks for a register, matrix or compliance list, give each row one requirement: its governing \
-document, and no other in that cell (named as the task asks, or else its printed title and revision, then the file \
-name in brackets), the clause as that document numbers it, and its value (or the referenced drawing/table figure), \
-every number of it, in plain digits (310000, not $310,000), as the document states it, never a result you computed. \
-A clause that sets several requirements gets a row for each. Register every requirement applied or checked and what \
-fixed your inputs (drawing notes, catalogue tables, surveys, prices, model properties with the file's values): a limit \
-met but not registered usually counts as missed. Stay within any limit the task sets (rows read, clauses or numbers in \
-a row), and do not cite superseded documents as governing.
-- Answer every question and request explicitly, each in its own sentence or section; an implied answer is not \
+{register}- Answer every question and request explicitly, each in its own sentence or section; an implied answer is not \
 credited. Say of each finding and each decision what is the case (value, source), the rule or limit behind it \
 (clause), why it is so, what follows (for the decision and all other work it reaches, done or planned), and what has to \
 be done and by whom. Where the record supports an answer without proving it, give it first, then its basis and what \
@@ -552,19 +581,7 @@ and say where you looked.
 - A tool error means the operation did not happen; `error[unknown outcome]` or a timeout means it may have, so look \
 before you repeat a change or a send. Before a step in an application that cannot be undone, check that it is right; \
 after it, read back what it left.
-- Where you deliver a design, data, a drawing, a model or code, write a limits checker early, /tmp/ple_work/limits.py, \
-and run it after every change; the harness runs it when you finish. It opens the delivered files themselves, by \
-absolute path (it runs delivered code as the task says and opens what that writes), never the variables that made \
-them, and tests every limit in the task and in your register on every item, pair and case. For each limit it prints \
-one JSON line: limit (the source's own words), source, tested (how many items), worst (the item, its value and the \
-bound), fails (a list) and left_out (a list of {{"item", "words"}}: whatever it skips, tolerates or counts apart, with \
-the source's exact words that allow it). The rules in the task's own text count too: how it says the \
-work is checked, and where nothing may stand. Test coverage both ways: what must be there is there, and nothing is \
-where none may be (openings, gaps, edges, zones left out). Where a rule has something provided near a place, look for \
-that very thing there. Where a limit can be read two ways, meet the stricter reading. An exact check passes at its bound; give estimates and \
-measurements """ + str(ROOM_PCT) + """ % room, and of catalogue sizes take the smallest that passes the stricter reading. Check every stage/state and all \
-governing bands together; cross-check visual readings/classifications independently. Change the design until nothing fails.
-{vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
+{limits}{vision}{solids}{objective}- Before you finish, reopen each deliverable with code and check it against every item on your checklist; fix \
 what fails.
 - You have about {minutes} minutes; tool results show the time left.
 
@@ -645,7 +662,7 @@ ASK_MIN_CHARS = 600  # shorter instructions are their own list
 ASK_MAX = 40
 ASKS_PROMPT = """Split the task below into the separate things it asks the worker to deliver, answer or state. \
 One line per item, numbered "1. ", in the task's own terms, at most {limit} items. Include every question, every \
-"I need / tell me / say / state / give" request, every judgement or interpretation asked for (what something means, \
+"I need / tell me / say / state / give" request, every action to take in an application (reply, file, update, close), every judgement or interpretation asked for (what something means, \
 why, where a fix belongs, what follows), every required file, section, sheet, column group and stated format rule, \
 and every scored or hard requirement in any grading section. Merge only true duplicates. If the task ranks valid \
 results by a quantity (the cheaper, shorter, lighter or less costly to run of two that comply is the better one), add \
@@ -655,6 +672,8 @@ If the task states limits on its register or table rows, add a line "ROW_RULES: 
 [{{"rule": "whole|documents|clauses|numbers|rows|precision", "value": 1, "quote": "the task's words"}}] (whole: one wrong \
 value voids the row; documents, clauses, numbers: the most one row may carry; rows: the most rows read; precision: \
 wrong rows void the register). \
+If the task requires that the parts of a model do not clash or share space, add a line "CLASH: " and the task's own \
+sentence that says so. \
 No preamble, no commentary."""
 ASKS_NOTE = ("\n\n---\nHarness note: the separate requests in this task, listed so that none is missed. Answer"
              " each one explicitly in your deliverables (and the key ones in your final answer):\n")
@@ -712,7 +731,7 @@ that they do: """ + LIMITS_AGREE + """
 if no words in the source allow it, it is a failure to fix.
 - Where a limit can be read two ways, it tests the stricter reading, and an item between two cases of a rule (a line that \
 runs neither along another nor straight across it) the stricter case. A value exactly on its bound, or two solids whose \
-faces touch, can fail by rounding or in another tool: leave a small margin wherever the design allows one.
+faces touch, can fail by rounding or in another tool. """ + MARGIN_RULE + """
 - A limit this work cannot touch gets "tested": 0 and "why". If no measurable limit applies at all, it prints one line \
 with "limit": "none" and "why"."""
 # added to the form where the task scores a quantity
@@ -891,7 +910,7 @@ limit\titem\tfrom\tvalue\tbound\tstated\tverdict\twhy
 m; for a rule without a figure, the rule in a few words. stated: the value that the delivery itself gives for it, or -.
 - verdict: MEETS (one line, with the item that comes closest, and in why how many you measured); BREAKS (a line for each \
 item that breaks it, up to 8, then one line with the number of the others); TIGHT (it holds only in the easier reading, \
-only by an exception, or, for a measured or calculated value, with less than """ + str(ROOM_PCT) + """ % to spare; a count or a standard size that \
+only by an exception, or, for an estimated or measured value, with less than """ + str(ROOM_PCT) + """ % to spare; a count or a standard size that \
 equals its bound MEETS it); DIFFERS (it holds, but for this very quantity the delivery reports a value more than 2 % off \
 what the method of the documents gives); NONE (the delivery has nothing that the bound applies to; why says what you looked for); OPEN (you could not \
 settle it; why says what is missing).
@@ -1100,7 +1119,7 @@ Then reply with your complete final answer: it replaces the earlier one.
 # up goes back to the worker once. KEPT_CHECK=0 turns it off.
 KEPT_CHECK = os.environ.get("KEPT_CHECK", "1") != "0"
 KEPT_CHARS = 60_000  # text of each of the two versions sent to that call
-KEPT_PROMPT = """Two versions of one submission follow, from BEFORE and from AFTER a review, with the requests of its task. \
+KEPT_PROMPT = """Two versions of one submission follow, an earlier (BEFORE) and a later one (AFTER), with the requests of its task. \
 Find each direct answer to a request (a decision, a yes or no, a cause, a direction, a value, a name, what follows or \
 what to expect) that BEFORE gives and that AFTER no longer gives: it is gone, or has become "unknown", "not stated" or \
 "cannot be verified". An answer that a different direct answer has replaced, or that now has a condition beside it, still \
@@ -1111,7 +1130,7 @@ the task asks for). A part marked as cut to fit, as the same content or as not \
 shown here is delivered in full: what may stand in it is no loss. One line for each, the most important first, at most 8 lines:
 N: "the words of BEFORE that gave the answer" (at most 40 words, N being the number of the request)
 Output nothing else; if no answer is gone, output "NONE"."""
-KEPT_NOTE = """Before you finish: your work was compared with its version from before the review. These answers, which the \
+KEPT_NOTE = """Before you finish: your work was compared with an earlier version of it. These answers, which the \
 task asks for, stood there and are gone now:
 {items}
 Put each one back where it stood, first on its point: as a finding if the record carries it, or else named as your \

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 import zipfile
 
+os.environ["MODEL_NAME"] = "test-model"  # the sizes these tests pin are not those of the shipped model
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks
 import config

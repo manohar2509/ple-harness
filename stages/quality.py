@@ -28,7 +28,8 @@ import taskbridge
 import openai
 import asyncio
 from typing import Any
-from config import (ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, ASKS_PROMPT, COVER_CHARS, COVERAGE_PROMPT, DELIVERED_PATH,
+import solids
+from config import (SOLIDS_HINT, ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, ASKS_PROMPT, COVER_CHARS, COVERAGE_PROMPT, DELIVERED_PATH,
                     KEPT_CHARS, KEPT_CHECK, KEPT_NOTE, KEPT_PROMPT, LIMITS_CHECK, OBJECTIVE_HINT, SIDE_EFFORT)
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.telemetry import ACTOR
@@ -204,7 +205,7 @@ def outputs_named(said: str, brief: str) -> list[str]:
   except ValueError:
     return []
   return [e["path"] for e in listed if isinstance(e, dict) and isinstance(e.get("path"), str) and not e.get("optional")
-          and re.search(r"\.\w{2,5}$", e["path"]) and e["path"] in brief][:12]
+          and re.search(r"\.\w{2,8}$", e["path"]) and e["path"] in brief][:12]
 
 
 RULES_LINE = re.compile(r"[\W\d]*ROW_RULES\b\W*:\s*(\[.*)")
@@ -217,9 +218,13 @@ def rules_said(said: str, brief: str) -> dict[str, int]:
     listed = json.loads(said[:said.rindex("]") + 1])
   except ValueError:
     return {}
-  return {e["rule"]: int(e["value"]) for e in listed if isinstance(e, dict) and e.get("rule") in RULE_NAMES
+  # a share such as 0.6 says that the rule applies; a number of rows is a cap only when the words say so
+  number = lambda e: 1 if e["rule"] in ("whole", "precision") else int(e["value"])
+  caps = re.compile(r"(?i)\b(?:only|first|at most|no more than|up to|max\w*|read|graded|scored|judged|limit\w*|cap\w*)\b")
+  return {e["rule"]: number(e) for e in listed if isinstance(e, dict) and e.get("rule") in RULE_NAMES
           and isinstance(e.get("value"), (int, float)) and e["value"] > 0 and len(str(e.get("quote") or "")) > 8
-          and stands_in(str(e["quote"]), brief)}
+          and stands_in(str(e["quote"]), brief) and number(e) > 0
+          and (e["rule"] != "rows" or caps.search(str(e["quote"])))}
 
 
 SCORED_LINE = re.compile(r"[\W\d]*SCORED\b\W*:\W*(.+)")  # the last line that ASKS_PROMPT asks for, numbered or not
@@ -435,14 +440,16 @@ class Quality(Recheck):
       return ""
     return text
 
-  async def list_asks(self) -> None:
+  async def list_asks(self, records: bool = False) -> None:
     """Splits a long instruction into its separate requests and pins them under it."""
     self.asks = []
     instruction = task_brief(self)
+    if records:  # what the requests stand in may be a message or a ticket, read during the run
+      instruction += "\n\nRECORDS READ IN THE TASK'S APPLICATIONS:\n" + "\n\n".join(getattr(self, "app_records", []))[:40000]
     if not ASK_LIST or len(instruction) < ASK_MIN_CHARS:
       return
     text = await self.side_text(ASKS_PROMPT.format(limit=ASK_MAX), instruction[:60000], who="asks")
-    asks, said = [], ""
+    asks, said, clash = [], "", False
     for line in text.splitlines():
       m = OUTPUTS_LINE.match(line)
       if m:
@@ -452,6 +459,10 @@ class Quality(Recheck):
       if m:
         self.asked_rules = rules_said(m[1], instruction)
         continue
+      m = re.match(r"[\W\d]*CLASH\b\W*:\W*(.{12,})", line)
+      if m:
+        clash = stands_in(m[1], instruction)
+        continue
       m = SCORED_LINE.match(line)
       if m:
         said = " ".join(m[1].split()).strip("*\"'\u201c\u201d ")
@@ -460,9 +471,11 @@ class Quality(Recheck):
       if m and len(m.group(1).strip()) > 3:
         asks.append(" ".join(m.group(1).split())[:600])
     self.asks = asks[:ASK_MAX] if len(asks) > 1 else []
+    if records:
+      return  # found at the finish: the checks use the list, and the start of the conversation stays as it was
     note = ASKS_NOTE + "\n".join(f"{i}. {a}" for i, a in enumerate(self.asks, 1)) if self.asks else ""
     if stands_in(said, instruction):  # the call's sentence comes before what the patterns found
-      before = self.scored_words()
+      before = getattr(self, "scored_in_system", None) or self.scored_words()
       self.scored = [said[:320]]
       if before and self.messages[0].get("content"):
         self.messages[0]["content"] = self.messages[0]["content"].replace(
@@ -470,6 +483,10 @@ class Quality(Recheck):
       await self.session.log(f"a scored quantity, as the call at the start reads the task: {self.scored[0][:200]}")
       if LIMITS_CHECK and not before:
         note += "\n\n" + OBJECTIVE_HINT.format(quote=self.scored[0]).strip()
+    if clash and not solids.applies(instruction):
+      self.clash_said = True
+      if LIMITS_CHECK and await self.place_contact_test():
+        note += "\n\n" + SOLIDS_HINT.strip()
     if not note:
       return
     head = self.messages[1]
@@ -591,6 +608,8 @@ class Quality(Recheck):
     reply = answer[:budget // 8]
     tested = self.limits_text(budget // 8)
     spent = len(instruction) + len(asks) + len(acts) + len(listing) + len(reply) + len(tested) + 400
+    records = "\n\n".join(getattr(self, "app_records", []))[:min(20000, budget // 8)]
+    spent += len(records)
     files = (await self.delivered_text(max(2000, budget - spent)))[:max(2000, budget - spent)]
     if not files.strip() and not acts and not tested:
       self.reviewed = True
@@ -619,6 +638,7 @@ class Quality(Recheck):
           f"THE WORKER'S LIMITS CHECKER, AND WHAT IT PRINTED:\n{tested or '(none)'}\n\n"
           + (f"REQUIREMENTS OF THE CITED DOCUMENTS THAT THE WORK'S REGISTER HAS NO ROW FOR (listed by a program; many may not bind"
              f" this work):\n{left_open}\n\n" if left_open else "")
+          + (f"RECORDS READ IN THE TASK'S APPLICATIONS:\n{records}\n\n" if records else "")
           + f"ACTIONS TAKEN IN THE TASK'S APPLICATIONS:\n{acts or '(none)'}\n\n"
           f"UNOPENED DOCUMENTS (no tool call has named them):\n{listing or '(none)'}\n\nFINAL ANSWER:\n{reply}"]
       parts = [{"type": "text", "text": part} if isinstance(part, str) else part for part in request]
@@ -792,10 +812,14 @@ class Quality(Recheck):
       self.full_answer = self.session.final_message = ""  # a plan before any work is not an answer
       await self.session.log(f"finish check: an answer before any tool ran, sent back ({self.start_rounds} of {START_ROUNDS})")
       return START_NOTE
+    if not getattr(self, "asks", []) and getattr(self, "app_records", []) and not getattr(self, "records_listed", False):
+      self.records_listed = True
+      await self.soft("list_asks", self.list_asks(records=True), None)
     # a file fault that stays (the task may allow it, or the check may be wrong) holds up none of the others
     note = (await self.soft("file_note", self.file_note(text))
             or await self.soft("limits_note", self.limits_note())
-            or getattr(self, "unread_changes", str)())
+            or getattr(self, "unread_changes", str)()
+            or getattr(self, "unnamed_ids", lambda _: "")(text))
     if not note:
       await self.soft("settle_version", self.settle_version(), None)  # the better of this version and the saved one goes on
       said = getattr(self.session, "final_message", "") or text
@@ -911,7 +935,8 @@ class Quality(Recheck):
         self.addenda.append(text)
       self.session.final_message = "\n\n".join([full.rstrip()] + self.addenda)
     else:
-      if len(full) >= 600 and len(text) >= 600 and text != full and self.tool_calls_run > self.full_at and not getattr(self, "before_review", ()):
+      if len(full) >= 600 and len(text) >= 600 and text != full and self.tool_calls_run > self.full_at and not getattr(self, "before_review", ()) and not getattr(self, "rewrite_compared", False):
+        self.rewrite_compared = True
         self.before_review = ("", full)  # a rewrite after more work: compared once for answers it took back
       self.addenda_to, self.addenda = "", []
       self.full_answer = self.session.final_message = text

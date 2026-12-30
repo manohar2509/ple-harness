@@ -20,21 +20,24 @@ import asyncio
 import checks
 import hashlib
 import json
+import re
+
 import openai
+import clauses
 import traceback
 import taskbridge
 from typing import Any
 from config import (CONTEXT_TOKENS, CONTINUE_ROUNDS, EFFORT, EFFORT_ORDER, EMPTY_PERSIST, EMPTY_TIME_SHARE,
                     FINISH_CHECK_MIN_SEC, FINISH_MARGIN_SEC, FOLDER_NOTE, LENGTH_EFFORTS, LIMITS_CHECK, MAX_IMAGES, MAX_OUTPUT_TOKENS, MODEL,
-                    NARRATE_ROUNDS, OBJECTIVE_HINT, RESPONSES_MODELS, SETUP, SOLIDS_HINT, SYSTEM, TOKEN_BUDGET, TURN_RESULT_CHARS, UNREAD_KEEP, VIEW_IMAGES, VISION_HINT)
+                    NARRATE_ROUNDS, LIMITS_HINT, LIMITS_PROSE, OBJECTIVE_HINT, REGISTER_HINT, RESPONSES_MODELS, SETUP, SOLIDS_HINT, SYSTEM, TOKEN_BUDGET, TURN_RESULT_CHARS, UNREAD_KEEP, VIEW_IMAGES, VISION_HINT)
 from core.actions import Actions, is_read_only
-from core.actions import text_calls_on
+from core.actions import as_object, text_calls_on
 from core.budget import Budget
 from core.context import Context
 from core.gateway import CutOff, Gateway, OutOfTime, OutOfTokens, StreamBadRequest, StreamCut, recover_text_tool_call
 from core.tools import MCPServer, TODO_TOOL, TOOLS, Tools, VIEW_TOOL
 from core.telemetry import Telemetry, tool_state
-from core.util import parse_arguments, visible
+from core.util import named_outputs, parse_arguments, visible
 from stages.basis import Basis
 from stages.limits import scored_quantity
 from stages.intake import Intake
@@ -43,6 +46,15 @@ from stages.quality import Quality, announces_work
 
 MALFORMED_MAX = 8  # malformed tool calls in a row after which the model is taken to be stuck
 LOOP_RECOVERIES = 3  # how often the loop is taken up again after an unexpected exception
+
+
+def prompt_sections(brief: str, apps: bool, scored: bool, solids_needed: bool) -> dict[str, str]:
+  """The sections of the system prompt that this form of task uses; the others are left out."""
+  register = clauses.applies(brief) or bool(re.search(r"(?i)\bregister\b|\bmatrix\b|compliance (?:list|checklist)|traceab", brief))
+  named = named_outputs(brief)
+  made = any(not p.lower().endswith(LIMITS_PROSE) for p in named) or bool(re.search(r"(?i)\.zip\b", brief))
+  limits = made or scored or solids_needed or register or not named and not apps
+  return {"register": REGISTER_HINT if register else "", "limits": LIMITS_HINT if limits else ""}
 
 
 class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, Quality):
@@ -174,13 +186,16 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         brief_parts.append(content.split("Task files (", 1)[0])
     brief_text = "\n".join(p for p in brief_parts if p)
     scored = scored_quantity(brief_text, 2)
+    self.scored_in_system = scored  # what a later reading replaces, word for word
     objective_hint = ""
     if scored:
       objective_hint = OBJECTIVE_HINT.format(quote=" / ".join(scored))
     solids_needed = False
     if left is None or left > self.finish_margin + 30:
       solids_needed = await self.soft("place_contact_test", self.place_contact_test(), False)
+    sections = prompt_sections(brief_text, bool(getattr(self, "mcp", None)), bool(scored), solids_needed)
     self.messages[0]["content"] = SYSTEM.format(
+        register=sections["register"].format(), limits=sections["limits"].replace("{{", "{").replace("}}", "}"),
         workdir=self.root(),
         folder_note=FOLDER_NOTE if self.task_root else "",
         image_tool=", view_image" if VIEW_IMAGES else "",
@@ -205,13 +220,15 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       try:
         return await self.work()
       except (openai.OpenAIError, taskbridge.Cancelled):
-        raise  # a failure before the first reply is raised on purpose
+        raise  # a model that never answered is reported as the error it is
       except Exception as exc:  # pylint: disable=broad-exception-caught
-        if not self.output_reported and not any(m.get("role") == "assistant" for m in self.messages):
-          raise  # nothing was generated: the evaluator runs the task again
         await self.session.log(f"internal error ({recovery + 1}): {type(exc).__name__}: {exc}\n"
                                f"{traceback.format_exc()[-1500:]}")
         self.event("stage_failed", stage="loop")
+        if not self.session.final_message:
+          last = next((m for m in reversed(self.messages) if m.get("role") == "assistant"), {})
+          if not last.get("tool_calls"):
+            self.session.final_message = visible(str(last.get("content") or ""))
         self.answer_open_calls()
         self.messages.append({"role": "user", "content": "An internal check failed. Continue the task."})
     self.termination_reason = "internal errors ended the run before completion could be confirmed"
@@ -220,6 +237,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
   async def work(self) -> str:
     """The loop itself: model calls and tool calls until an answer is accepted."""
     head = ""  # the start of an answer cut off at the output limit
+    filtered = ""  # the longest reply that a content filter cut
+    blocked = 0  # replies that a content filter stopped before any text
     continued = 0  # how often it was asked to go on
     empty = 0  # replies in a row with neither text nor a tool call
     thought_out = 0  # those of them that the output limit cut off
@@ -243,14 +262,14 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
           return await self._exit(await self.finish("The token limit of this task is almost used up."))
         answer = await self.finish("Time is almost up, and the model is not answering.")
         if not answer and not self.output_reported and not any(m["role"] == "assistant" for m in self.messages):
-          raise  # no reply ever came: an error lets the evaluator run the task again
+          raise  # no reply ever came, and nothing was written: say so
         return await self._exit(answer)
       except CutOff:  # what it streamed is the answer if the summary call fails too
         if not self.session.final_message and narration_fallback:
           self.session.final_message = narration_fallback
         return await self._exit(await self.finish("Time is almost up."))
       except (openai.OpenAIError, StreamBadRequest, StreamCut) as exc:
-        # the evaluator runs a task again only when no output was ever reported: fail then, and only then
+        # nothing was generated or written: the error says more than an empty answer (it is graded all the same)
         if not self.output_reported and not any(m["role"] == "assistant" for m in self.messages):
           raise
         if not self.session.final_message and narration_fallback:
@@ -308,12 +327,17 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       if text and reply.finish in ("length", "content_filter"):
         if continued < CONTINUE_ROUNDS:
           # cut off at the output limit: ask for the rest
-          head += reply.text
+          # after a filter the next reply is a new wording of the whole, so nothing is joined to it
+          if reply.finish == "content_filter":
+            filtered = max(filtered, reply.text, key=len)
+            head = ""
+          else:
+            head += reply.text
           continued += 1
           empty = thought_out = 0
           if reply.finish == "content_filter":
-            prompt = ("Your reply was stopped by a content filter. Continue where it stopped, in your own words,"
-                      " without quoting source text.")
+            prompt = ("Your reply was stopped by a content filter. Write your complete answer again from the start,"
+                      " in your own words, without quoting source text.")
           elif continued == CONTINUE_ROUNDS:
             prompt = (
                 f"Your reply was cut off at the {self.max_output}-token output limit. This is your last"
@@ -327,6 +351,8 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
             )
           self.messages.append({"role": "user", "content": prompt})
           continue
+        if reply.finish == "content_filter":
+          text = visible(max(filtered, reply.text, key=len))
         await self.session.log(
             f"warning: reply still truncated at finish={reply.finish} after {CONTINUE_ROUNDS} continuation rounds"
             f" ({len(text)} chars)"
@@ -396,6 +422,11 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
         empty = thought_out = 0
         self.messages.append({"role": "user", "content": note})
         continue
+      if reply.finish == "content_filter" and blocked < CONTINUE_ROUNDS:
+        blocked += 1
+        self.messages.append({"role": "user", "content": "Your reply was blocked by a content filter before any text"
+                              " arrived. Write it again in your own words; quote no source text."})
+        continue
       empty += 1
       if reply.finish == "length" and self.effort:
         # with two tries left at most, the effort steps down at once, so that the lower ones are reached
@@ -444,7 +475,7 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       tool_def = self.mcp[mcp_name][1]
       if "download" in str(tool_def.get("name", "")).lower():
         return False
-      return is_read_only(tool_def, args if name in self.mcp else args.get("arguments"))
+      return is_read_only(tool_def, args if name in self.mcp else as_object(args.get("arguments")))
     return False
 
   def repeat_note(self, name: str, args: Any, result: str) -> str:
@@ -510,16 +541,21 @@ class Agent(Gateway, Context, Tools, Actions, Budget, Telemetry, Intake, Basis, 
       if turn_chars + len(result) > TURN_RESULT_CHARS and len(result) > keep:
         # this turn's results are over their share of the window: the rest is kept on disk
         result = await self.stub(result, keep)
-      self.note_shown(str(result))
-      repeat = self.repeat_note(call["name"], args, result)
-      if repeat:
-        before = result
-        record = self.view_of(before) if hasattr(self, "view_of") else None
-        result = before + repeat
-        if hasattr(self, "rekey_view"):
-          self.rekey_view(before, result)
-        elif record and hasattr(self, "evidence_view"):
-          self.evidence_view(result, record)
+      try:  # bookkeeping: the result goes to the model whether or not it can be noted
+        self.note_shown(str(result))
+        repeat = self.repeat_note(call["name"], args, result)
+        if repeat:
+          before = result
+          record = self.view_of(before) if hasattr(self, "view_of") else None
+          result = before + repeat
+          if hasattr(self, "rekey_view"):
+            self.rekey_view(before, result)
+          elif record and hasattr(self, "evidence_view"):
+            self.evidence_view(result, record)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        if not getattr(self, "note_failed", False):
+          self.note_failed = True
+          await self.session.log(f"internal error in bookkeeping: {type(exc).__name__}: {str(exc)[:200]}")
       turn_chars += len(result)
       self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
     left = self.session.time_left()

@@ -1,5 +1,6 @@
 """Five fake application servers over the session's http, with failure knobs. No network and no model."""
 
+import asyncio
 import json
 
 from test_tool_broker import MemorySession
@@ -42,6 +43,8 @@ SERVERS = {"email": EMAIL, "documents": DOCUMENTS, "sheet": SHEET, "cad": CAD, "
 
 
 class Apps(MemorySession):
+  resources: dict = {}
+
   """One task server holding `tools`. `fail[method]` lists what the next requests of that method get."""
 
   def __init__(self, tools, *, sse=False):
@@ -67,19 +70,35 @@ class Apps(MemorySession):
 
     if knob == "refuse":
       return answer(503)
+    if knob == "closed":
+      raise OSError("connection refused")
+    if knob == "slow":
+      await asyncio.sleep(0.05)
+    if knob == "session 400":
+      self.sessions.clear()
+      return answer(400, text=b"Bad Request: No valid session ID provided")
     if rpc == "initialize":
       if sid:
         return answer(400, text=b"Server already initialized")  # as the TypeScript SDK does
       sid = f"s{self.count}"
       self.sessions.add(sid)
-      return answer(200, {"protocolVersion": "2025-06-18"}, {"mcp-session-id": sid})
+      hello = {"protocolVersion": "2025-06-18", **({"capabilities": {"resources": {}}} if self.resources else {})}
+      return answer(200, hello, {"mcp-session-id": sid})
     if sid not in self.sessions:
       return answer(404, text=b"Session not found")
     if rpc == "notifications/initialized":
       return answer(202)
+    if rpc == "resources/read":
+      uri = message["params"]["uri"]
+      return answer(200, {"contents": [{"uri": uri, "text": self.resources.get(uri, "")}]})
     if rpc == "tools/list":
       return answer(200, {"tools": self.catalog})
     self.ran.append(message["params"]["name"])
     if knob == "run then 502":
       return answer(502, text=b"Bad Gateway")
+    if knob == "image":
+      return answer(200, {"content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}]})
+    if knob == "sse error":
+      text = 'event: message\ndata: {"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"boom"}}\n\n' % message.get("id")
+      return answer(200, text=text.encode())
     return answer(200, {"content": [{"type": "text", "text": "done"}]})

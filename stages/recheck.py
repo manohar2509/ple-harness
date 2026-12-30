@@ -128,8 +128,8 @@ class Recheck(Improve):
     except taskbridge.Cancelled:
       try:
         await self.undo_changes()
-      except Exception:  # pylint: disable=broad-exception-caught
-        pass  # the cancel has to go through
+      except Exception as exc:  # pylint: disable=broad-exception-caught  # the cancel has to go through
+        self.event("cancel_undo_failed", error=type(exc).__name__)  # the session is cancelled: no log
       raise
     except Exception as exc:  # pylint: disable=broad-exception-caught
       await self.session.log(f"independent check failed: {type(exc).__name__}: {str(exc)[:200]}")
@@ -154,8 +154,8 @@ class Recheck(Improve):
       try:
         if await self.session.read_file(path) != data:
           await self.session.write_file(path, data.decode("utf-8"))
-      except (taskbridge.TaskError, OSError, UnicodeDecodeError):
-        pass
+      except (taskbridge.TaskError, OSError, UnicodeDecodeError) as exc:
+        await self.session.log(f"{path} could not be restored: {type(exc).__name__}")
 
   async def checked_note(self) -> str:
     if self.again_due():
