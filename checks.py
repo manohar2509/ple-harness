@@ -2279,6 +2279,9 @@ def check(path, data, name=""):
                     if REGISTER_AUDIT and not NON_REG_SHEET.match(sheet.strip()) and (
                         is_reg_book or "register" in sheet.lower() or is_register_table(rows)):
                         audit_register_rows(path, rows, f"{label}sheet {sheet}: ")
+        if ext in (".xlsx", ".xlsm") and "xl/workbook.xml" in z.namelist() and re.search(
+                r'<(?:\w+:)?sheet\b[^>]*\bstate="(?:hidden|veryHidden)"', z.read("xl/workbook.xml").decode("utf-8", "replace")):
+            note(path, label + "the workbook holds hidden sheets: whoever opens it does not see what is on them")
         if ext in (".xlsx", ".xlsm") and any(n.startswith("xl/externalLinks/") for n in z.namelist()):
             note(path, label + "the workbook takes values from another file, which whoever opens it does not have")
         if CONTENT and ext in (".docx", ".docm"):

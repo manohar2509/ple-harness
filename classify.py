@@ -84,6 +84,25 @@ def is_read_only(tool: dict[str, Any], args: Any = None) -> bool:
   return _name_reads(str(tool.get("name") or ""))
 
 
+# the names whose first word says plainly that nothing is changed
+PLAIN_READS = ("get", "list", "read", "describe", "find")
+
+
+def may_retry(tool: dict[str, Any], args: Any = None) -> bool:
+  """Whether a call that failed in passing may be sent a second time without asking.
+
+  Four decisions about a call are separate. Running it beside others, and letting a reviewer make it, go by
+  is_read_only. Sending it twice needs more: the server's word that it only reads or is safe to repeat, or a
+  name that opens with a plain read word on a call that is_read_only also takes. query_update only looks like
+  a read. Whether a change that may have run did run is settled by reading back, never by sending it again.
+  """
+  hints = tool.get("annotations")
+  if isinstance(hints, dict) and (hints.get("readOnlyHint") is True or hints.get("idempotentHint") is True):
+    return True
+  first = re.split(r"[_-]", str(tool.get("name") or "").split("__")[-1].lower())[0]
+  return first in PLAIN_READS and is_read_only(tool, args)
+
+
 def _name_reads(name: str) -> bool:
   low = name_words(name)
   if not low or WRITE_PHRASES.search(name) or EXPORTS & set(low):

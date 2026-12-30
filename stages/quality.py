@@ -34,7 +34,7 @@ from config import (SOLIDS_HINT, ASK_LIST, ASK_MAX, ASK_MIN_CHARS, ASKS_NOTE, AS
 from core.gateway import OutOfTime, StreamBadRequest, StreamCut
 from core.telemetry import ACTOR
 from config import (ANNOUNCE_CHARS, ANNOUNCE_TAIL, ANNOUNCES_WORK, DRAFT_SHARES, EARLY_SHARE, FAULT_ROUNDS, FINISH_CHECK_MIN_SEC,
-                    FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, START_MARK, START_ROUNDS, TOKEN_BUDGET, WAITS_FOR_OTHERS)
+                    FINISH_ROUNDS, FULL_ANSWER_NOTE, SCRATCH_DIR, SIDE_CALL_SEC, START_MARK, START_ROUNDS, TOKEN_BUDGET, WAITS_FOR_OTHERS)
 from config import (REVIEW_BLIND, REVIEW_DOC_CHARS, REVIEW_DOCS_CHARS, REVIEW_DOCS_PATH, REVIEW_DRAWN, REVIEW_IMAGE_CHARS, REVIEW_IMAGES,
                     REVIEW_ENOUGH_SEC, REVIEW_GAPS, REVIEW_HEAD, REVIEW_MAX, REVIEW_MIN_SEC, REVIEW_MIN_SHARE, REVIEW_NOTE, REVIEW_OPEN_CHARS, REVIEW_PASS, REVIEW_PICTURES,
                     REVIEW_PROMPT, REVIEW_QUOTE, REVIEW_SEEN, REVIEW_SOURCES, REVIEW_UNOPENED)
@@ -424,10 +424,14 @@ class Quality(Recheck):
     """
     self._last_side_timeout = False
     label = ACTOR.set(who)
+    left = self.session.time_left()
+    until = {}  # no side call runs for longer than SIDE_CALL_SEC
+    if left is not None and left - SIDE_CALL_SEC > getattr(self, "finish_margin", 0.0):
+      until = {"reserve": left - SIDE_CALL_SEC}
     try:
       reply = await self.complete(
           "none", messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-          effort=effort or None)
+          effort=effort or None, **until)
     except (OutOfTime, openai.APIError, StreamBadRequest, StreamCut, asyncio.TimeoutError) as exc:
       if isinstance(exc, (OutOfTime, asyncio.TimeoutError)):
         self._last_side_timeout = True

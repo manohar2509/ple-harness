@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import re
+import collections
 import shlex
 from typing import Any
 
@@ -385,7 +386,8 @@ class Recheck(Improve):
       self.unverified_limits = list(getattr(self, "unverified_limits", ()) or ()) + unverified
     found = verdicts.findings(peer.items, rows, peer.table, before) + others
     self.event("recheck_table", check=which, limits=len(peer.items), lines=len(rows), lacking=len(lacking),
-               open=len(open_ids), rounds=rounds, points=len(found), broken=sum(p.startswith("WRONG") for p in found))
+               open=len(open_ids), rounds=rounds, points=len(found), broken=sum(p.startswith("WRONG") for p in found),
+               states=dict(collections.Counter(verdicts.item_states(peer.items, rows).values())))
     await self.session.log(f"independent check {which}: {len(peer.items)} limits, {len(rows)} lines, {len(lacking)} still open, "
                            f"{len(found)} point(s)" + (f", {len(open_ids)} UNVERIFIED" if open_ids else ""))
     return found, rows, goes_on

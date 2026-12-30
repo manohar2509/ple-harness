@@ -41,7 +41,7 @@ class Agent(quality.Quality, IntakeStage):
         self.review_sent, self.notes_sent = False, set()
     def root(self): return self._root
     def compact_at(self): return 22000
-    async def complete(self, tool_choice, messages=None, effort=None):
+    async def complete(self, tool_choice, messages=None, effort=None, reserve=None):
         self.sent.append(messages)
         return Reply(self.replies.pop(0))
 

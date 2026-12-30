@@ -249,7 +249,7 @@ class PromptAndSecondLookFixes(unittest.TestCase):
       def review_documents(self): return (["a.txt"], [])
       async def documents_text(self, paths): return ("doc text", [])
       def review_pictures(self): return []
-      async def complete(self, tool_choice, messages=None, effort=None):
+      async def complete(self, tool_choice, messages=None, effort=None, reserve=None):
         self.calls += 1
         step = self.replies.pop(0)
         if isinstance(step, Exception):

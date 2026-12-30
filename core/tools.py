@@ -40,6 +40,7 @@ from intake import TEXT_DIR
 from readers import DRAWING
 from core.actions import is_read_only
 from core.schema import json_objects, model_schema
+from classify import may_retry
 from core.util import schema_problems, clip, clip_lines, encode_image, named_outputs, parse_region, unique_name, parse_arguments, task_brief
 
 MCP_START_WAITS = (3, 6, 12, 24, 48, 60, 60)  # seconds between the attempts to start a task server
@@ -509,13 +510,7 @@ class MCPServer(taskbridge.MCPClient):
       Formatted text output (prefixed with `error: ` if `isError` is set).
     """
     tool = next((t for t in getattr(self, "tools", []) if t.get("name") == name), {"name": name})
-    hints = tool.get("annotations")
-    # sent again after a passing failure: a read, or a change that the server says is the same when repeated
-    # a name such as query_update or fetch_and_process only looks like a read: without the server's word, only
-    # the plainest ones are sent a second time
-    plain = re.split(r"[_-]", name.split("__")[-1].lower())[0] in ("get", "list", "read", "describe", "find")
-    said = isinstance(hints, dict) and (hints.get("readOnlyHint") is True or hints.get("idempotentHint") is True)
-    reads = said or plain and is_read_only(tool, arguments)
+    reads = may_retry(tool, arguments)  # sent again after a passing failure
     for attempt in range(2 if reads else 1):
       try:
         if tool.get("harness_resource"):

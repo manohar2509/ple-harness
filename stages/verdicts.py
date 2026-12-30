@@ -308,6 +308,28 @@ def merged(*tables: list[dict[str, str]]) -> list[dict[str, str]]:
   return list(held.values())
 
 
+def item_states(items: list[dict[str, Any]], rows: list[dict[str, str]]) -> dict[str, str]:
+  """What the check established on each limit: failed, unverified, partial, not_applicable or passed.
+
+  Only "passed" and "not_applicable" are settled. A limit without a line is unverified, never passed.
+  """
+  states = {}
+  for item in items:
+    mine = [r for r in rows if r["limit"] == item["id"]]
+    words = {r["verdict"] for r in mine}
+    if any(_kind(r) == "WRONG" for r in mine):
+      states[item["id"]] = "failed"
+    elif not mine:
+      states[item["id"]] = "unverified"
+    elif words == {"NONE"}:
+      states[item["id"]] = "not_applicable"
+    elif "OPEN" in words:
+      states[item["id"]] = "partial" if words - {"OPEN"} else "unverified"
+    else:
+      states[item["id"]] = "passed"
+  return states
+
+
 def quantity(cell: str) -> tuple[str, float, str] | None:
   """(sign, number, unit) of a cell that states one number: "<= 400 ft" is ("<=", 400.0, "ft"); else None, as for a gauge."""
   text = FEET_INCHES.sub(lambda m: f"{int(m[1]) + float(m[2]) / 12:.6g} ft", plain(cell.replace("\u2212", "-"))).strip()

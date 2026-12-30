@@ -28,7 +28,7 @@ class Agent(quality.Quality):
         self.replies, self.sent = list(replies), []
         self._root = root
     def root(self): return self._root
-    async def complete(self, tool_choice, messages=None, effort=None):
+    async def complete(self, tool_choice, messages=None, effort=None, reserve=None):
         self.sent.append(messages)
         return Reply(self.replies.pop(0))
 
