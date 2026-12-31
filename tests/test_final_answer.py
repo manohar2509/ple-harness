@@ -62,6 +62,27 @@ class Answers(unittest.TestCase):
     self.script(reply('Clause 4.2.1 reads: "The design', finish="content_filter"), reply("The design shear is checked."))
     self.assertEqual("The design shear is checked.", asyncio.run(self.agent.run()))
 
+  def test_a_content_filter_that_shows_no_text_still_ends_with_an_answer(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply(finish="content_filter"), reply("The design shear is checked."))
+    self.assertEqual("The design shear is checked.", asyncio.run(self.agent.run()))
+
+  def test_a_short_complete_answer_is_not_replaced(self):
+    self.agent.finish_note = AsyncMock(return_value="")
+    self.script(reply("Yes: the permit is valid until May."))
+    self.assertEqual("Yes: the permit is valid until May.", asyncio.run(self.agent.run()))
+
+  def test_an_outside_cancel_is_passed_on_and_the_last_answer_stays(self):
+    self.agent.finish_note = AsyncMock(side_effect=["Check row 4.", ""])
+    async def complete(*args, **kwargs):
+      if self.session.final_message:
+        raise asyncio.CancelledError()
+      return reply(FULL)
+    self.agent.complete = complete
+    with self.assertRaises(asyncio.CancelledError):
+      asyncio.run(self.agent.run())
+    self.assertEqual(FULL.strip(), self.session.final_message.strip())
+
   def test_a_malformed_reply_does_not_lose_the_stitched_answer(self):
     self.agent.finish_note = AsyncMock(return_value="")
     self.script(reply("PART-A ", finish="length"), reply("PART-B", finish="malformed_function_call"),

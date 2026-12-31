@@ -17,6 +17,8 @@ import test_limits as base  # noqa: E402  (it sets the path and the settings)
 from PIL import Image  # noqa: E402
 
 import checks  # noqa: E402
+import classify  # noqa: E402
+import taskbridge  # noqa: E402
 import config  # noqa: E402
 from core import tools  # noqa: E402
 from harness import Agent  # noqa: E402
@@ -155,10 +157,40 @@ class LargeFiles(base.LimitsCheck):  # N17
     self.assertIn("could not be put back", " ".join(self.agent.limits_open(report)[0]))
 
 
+class CheckerThatMisbehaves(base.LimitsCheck):  # N17
+  BEFORE = "feeder,fill\nF1,30\nF2,38\n"
+
+  def run_with(self, *lines):
+    made = self.file("output/feeders.csv", self.BEFORE)
+    self.checker(base.line(), *lines)
+    return made, asyncio.run(self.agent.run_limits())
+
+  def test_a_rewrite_that_keeps_size_and_time_is_put_back(self):
+    made, report = self.run_with(
+        "import os\np = 'output/feeders.csv'\ns = os.stat(p)\nopen(p, 'r+').write('X')\n"
+        "os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))\n")
+    self.assertEqual(self.BEFORE, made.read_text())
+    self.assertEqual((["output/feeders.csv"], []), (report["rewrote"], report["altered"]))
+
+  def test_a_deleted_file_is_put_back(self):
+    made, report = self.run_with("import os\nos.remove('output/feeders.csv')\n")
+    self.assertEqual(self.BEFORE, made.read_text())
+    self.assertEqual(["output/feeders.csv"], report["rewrote"])
+
+  def test_a_process_left_behind_cannot_change_the_files_later(self):
+    made, _ = self.run_with(
+        "import subprocess\nsubprocess.Popen(['sh', '-c', 'sleep 2; echo late > output/feeders.csv'],\n"
+        "                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    time.sleep(3)
+    self.assertEqual(self.BEFORE, made.read_text())
+
+
 # the inherited cases run in their own suite
 for _name in [n for n in dir(base.LimitsCheck) if n.startswith("test_")]:
-  if _name not in LargeFiles.__dict__:
-    setattr(LargeFiles, _name, None)
+  for _case in (LargeFiles, CheckerThatMisbehaves):
+    if _name not in _case.__dict__:
+      setattr(_case, _name, None)
+del _name, _case  # a module name for a test class would run it twice
 
 
 class AppActionsStandAtTheEnd(unittest.TestCase):  # N23
@@ -180,6 +212,43 @@ class AppActionsStandAtTheEnd(unittest.TestCase):  # N23
     self.assertFalse(asyncio.run(probe.last_version()))
     self.assertFalse(probe.swapped)
     self.assertEqual("new answer", probe.session.final_message)
+
+
+class AppCallsAreSentTwiceOnlyWhenSafe(unittest.TestCase):  # N18
+
+  SAFE = ["SELECT ';delete' FROM a", "SELECT 1 -- ; DROP TABLE a", "WITH x AS (SELECT 1) SELECT * FROM x"]
+  CHANGES = ["WITH x AS (SELECT id FROM a) DELETE FROM a WHERE id IN x", "WITH d AS (DELETE FROM a RETURNING *) SELECT * FROM d",
+             "/* c */ DELETE FROM a", "SELECT 1; UPDATE a SET b=1", "SELECT 1; EXEC wipe"]
+
+  def test_queries_with_quotes_comments_and_common_table_expressions(self):
+    tool = {"name": "query_database"}
+    for query in self.SAFE:
+      self.assertTrue(classify.is_read_only(tool, {"query": query}), query)
+    for query in self.CHANGES:
+      self.assertFalse(classify.is_read_only(tool, {"query": query}), query)
+      self.assertFalse(classify.may_retry({"name": "get_rows"}, {"sql": query}), query)
+
+  def sent(self, name, failures):
+    calls = []
+
+    async def call_tool(n, args):
+      calls.append(n)
+      if len(calls) <= failures:
+        raise taskbridge.TaskError("HTTP 503 service unavailable")
+      return {"content": [{"type": "text", "text": "done"}]}
+
+    server = tools.MCPServer.__new__(tools.MCPServer)
+    server.tools, server.call_tool, server.images = [{"name": name}], call_tool, []
+    server.session = type("S", (), {"time_left": lambda self: 600.0})()
+    try:
+      asyncio.run(server.call(name, {}))
+    except taskbridge.TaskError:
+      pass
+    return len(calls)
+
+  def test_a_send_that_failed_in_passing_is_not_repeated_and_a_plain_read_is(self):
+    self.assertEqual(1, self.sent("send_email", 1))
+    self.assertEqual(2, self.sent("get_email", 1))
 
 
 class RulesOnNewWording(unittest.TestCase):  # N22

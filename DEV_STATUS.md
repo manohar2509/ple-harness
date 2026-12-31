@@ -24,6 +24,11 @@ Also tested: a required file hidden in an inner zip, patterned zip names, and 12
 completely full `/tmp` the file checks cannot start at all. A checker that returns an empty table is still only
 logged, as two tests require: it does not send the worker back.
 
+Failure cases for N16, N17, N18 and N23 found two faults in the limits check, now fixed: a rewrite that kept size
+and time was not put back, and a process the checker left running could change files afterwards. A 200 MB drawing
+was scanned in 4.6 s at 1.1 GB (on the Mac, not in the container). The start test passed after this, once the images were
+rebuilt (the egress helper image had to be built for linux/amd64 by hand).
+
 The file's other parts are not done either: the counterexample tests for the rules listed in its section 8 cover
 only a few of them, and its open questions (section 12) on cost rates, the token cap and task-side libraries stand.
 

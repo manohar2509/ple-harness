@@ -280,9 +280,12 @@ with open(out_path, "wb") as out, open(err_path, "wb") as err:
     try:
         code = run.wait(timeout=float(seconds))
     except subprocess.TimeoutExpired:
-        os.killpg(run.pid, signal.SIGKILL)
-        run.wait()
         code = None
+    try:  # whatever it started goes with it, or could change a file after it was put back
+        os.killpg(run.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    run.wait()
 def read(p, size):
     try:
         with open(p, encoding="utf-8", errors="replace") as f:
@@ -291,7 +294,12 @@ def read(p, size):
         return ""
 printed, error = read(out_path, 3_000_000), read(err_path, 200_000)
 report["output"] = printed[:8000]
-changed = [p for p in files if state(p) != before[p]]
+def differs(p):  # by content: a rewrite can keep the size and the time of the file
+    try:
+        return held_before.get(p) != digest(p)
+    except OSError:
+        return True
+changed = [p for p in files if state(p) != before[p] or p in held_before and differs(p)]
 altered = []
 for p in changed:
     try:
