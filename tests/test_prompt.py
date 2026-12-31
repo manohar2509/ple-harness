@@ -55,8 +55,9 @@ check("prompt: a scored quantity asks for several designs and for its total", "s
       and '{"objective": "what the task counts", "value": 1234.5, "unit": "m", "better": "lower"}' in hint and "Lowest cost wins." in hint
       and "objective" not in system and len(hint) < 850, str(len(hint)))
 check("prompt: delivered drawings are looked at", "Look at each drawing, figure and PDF you deliver" in system)
+# the caps were raised on 31 Dec 2026 for one rule: a row for a changed arrangement, and a range from one source
 # the note on the task's applications is only in the prompt of a task that has them
-check("prompt: short", len(system) - len(config.MCP_APPS) < 7200, str(len(system)))
+check("prompt: short", len(system) - len(config.MCP_APPS) < 7300, str(len(system)))
 check("prompt: the applications note is short and in the prompt", len(config.MCP_APPS) < 260 and config.MCP_APPS in system
       and config.MCP_APPS in config.MCP_CATALOG, str(len(config.MCP_APPS)))
 

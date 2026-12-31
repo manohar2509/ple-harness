@@ -30,7 +30,7 @@ class Sections(unittest.TestCase):
 
   def test_the_prompt_did_not_grow(self):
     whole = len(config.SYSTEM) + len(config.REGISTER_HINT) + len(config.LIMITS_HINT)
-    self.assertLess(whole, 6600)
+    self.assertLess(whole, 6750)  # 6600 until the rule on changed arrangements and ranges (31 Dec 2026)
     for old in ("or else they, give", "what fixed your inputs", "where nothing may stand", "that very thing"):
       self.assertNotIn(old, config.SYSTEM + config.REGISTER_HINT + config.LIMITS_HINT)
 

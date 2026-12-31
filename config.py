@@ -576,6 +576,8 @@ be done and by whom. Where the record supports an answer without proving it, giv
 could change it; "cannot be verified" settles nothing.
 - Produce all deliverables from one script and one set of computed data, so every number agrees across files, and \
 compute declared totals from the line items and the selections, never as estimates.
+- Work out each stage's figures for its own arrangement (a part bypassed or put back); take both ends of a range \
+from one source for that item.
 - Before you conclude that something is absent, search for it (the file list, /tmp/ple_work/text, the task's tools) \
 and say where you looked.
 - A tool error means the operation did not happen; `error[unknown outcome]` or a timeout means it may have, so look \
@@ -788,7 +790,9 @@ describe the same thing (a line and the points on it, a drawing and its schedule
 documents work out, with your own script, the value of every limit for every item it applies to, then the counts and \
 totals, and a few of each kind of reported result, not only the largest.
 3. Compare them with the limits and with the delivered values. Where yours differ by more than 2 %, or by less but across a limit or a whole number, read the clause \
-again and find the reading that gives each value. Check your own before you call theirs wrong.
+again and find the reading that gives each value. Check your own before you call theirs wrong. Measure each stage in its \
+own arrangement (a part bypassed or put back), and take a stated range for wrong when its two ends come from different \
+sources.
 4. Where the words of a rule allow two readings, work out both: a quantity for each item or averaged over its group; \
 gross or net; to the face or to the centre; the pieces that a spacing asks for, with or without the one at the end; \
 before or after a factor; a limit on each part or on the whole; an item between two cases of a rule, under each case.
@@ -883,7 +887,10 @@ and definitions that it points to.{clauses} The short form on the list is the ot
 leave out a condition, an exception or a second bound.
 2. Take from the delivery only its choices (types, routes, positions, sizes, spacings, counts), and measure each of them \
 with your own script for every item that the clause covers, not for a sample. Test limits at every workflow stage or \
-operating state, and confirm each chosen value satisfies all governing bands simultaneously. What the delivery says of itself, in a note, \
+operating state, and confirm each chosen value satisfies all governing bands simultaneously. Where a stage changes the \
+arrangement (a part bypassed or put back, a valve turned), measure it with that arrangement, also where the delivery \
+repeats another stage's figures. A stated range must be one that a source gives for that very material or product, or the \
+overlap of those that all apply: ends joined from different sources BREAK it. What the delivery says of itself, in a note, \
 a check or a result column, is no measurement.
 3. Where several parts of the delivery describe one thing (a line and the points or supports listed along it, an outline \
 and its area, a drawing and its schedule), measure each part as if it were the only one handed over, and give each a line \

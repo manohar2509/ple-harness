@@ -251,6 +251,16 @@ class AppCallsAreSentTwiceOnlyWhenSafe(unittest.TestCase):  # N18
     self.assertEqual(2, self.sent("get_email", 1))
 
 
+class HabitsForChangedArrangementsAndRanges(unittest.TestCase):
+
+  def test_the_worker_and_both_checkers_are_told(self):
+    for text in (config.SYSTEM, config.RECHECK_PROMPT, config.RECHECK_SLICE_PROMPT):
+      said = " ".join(text.split())
+      self.assertIn("bypassed or put back", said)
+      self.assertIn("range", said)
+      self.assertNotRegex(said, r"(?i)flush|cleaning|HX-|passivat")  # nothing of the task that showed the gap
+
+
 class RulesOnNewWording(unittest.TestCase):  # N22
 
   def check(self, rule, yes, no):
