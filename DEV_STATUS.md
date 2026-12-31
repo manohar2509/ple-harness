@@ -1,5 +1,32 @@
 # Development status
 
+## 31 December 2026: the third review (cards N01-N26, branch fixes2-2026-12-30)
+
+All 67 suites pass under a test model and under `gemini-4-hydrogen` (2 tests skipped), and the free start test
+passes. None of the changes since `b1d3c5f` has run on a real model.
+
+A paid check of `b1d3c5f` on gpt-oss with a 3 million token cap ran 8 tasks: all reached the cap and 3 delivered
+a file. From that: the draft reminder now goes by tokens as well as time, and the closing answer says which
+asked files do not exist. A side call now ends after 900 s at most (`SIDE_CALL_SEC`), and checker calls end by the
+checker's deadline; both can cut a slow but useful call, which only a run can show.
+
+- Done, offline: N02, N04, N06, N08, N07 (not yet tried against the model endpoint). Their tests cover the main cases of
+  each card's acceptance list, not every one (for example recursive objects, an adopted older revision).
+- Partly: N03, N05, N09, N13, N14, N16, N17, N18, N20, N22, N23, N24.
+- Not done: N01 (contest rules), N10, N11, N19, N21, N26 (paid runs), N12, N25 (evidence and writeup), N15 (needs
+  an IFC library).
+
+Later that day: limit states now decide what the worker is told; the request list, image choice, app ranking and
+limit rules read the task brief; the file checks took a 1 GB document bomb, a 75 MB drawing and 5,000 files in a 4 GB
+container in seconds, at 1.9 GB peak.
+
+Also tested: a required file hidden in an inner zip, patterned zip names, and 12,000 x 9,000 pictures. On a
+completely full `/tmp` the file checks cannot start at all. A checker that returns an empty table is still only
+logged, as two tests require: it does not send the worker back.
+
+The file's other parts are not done either: the counterexample tests for the rules listed in its section 8 cover
+only a few of them, and its open questions (section 12) on cost rates, the token cap and task-side libraries stand.
+
 ## 30 December 2026: fixes from the second review (branch fixes2-2026-12-30)
 
 Not run on any model since these changes. All 56 suites pass (1 test skipped) and the free start test in the kit passes.

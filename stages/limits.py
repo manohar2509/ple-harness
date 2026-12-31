@@ -918,7 +918,7 @@ class Limits:
     if file_names:
       return any(posixpath.splitext(n)[1].lower() not in LIMITS_PROSE for n in file_names)
     # Folder-only or unnamed deliverables: skip if prompt clearly asks only for a prose memo/letter/review
-    instr = self.session.instruction or ""
+    instr = task_brief(self)
     if names and not file_names:
       prose_kind = bool(re.search(r"\b(?:memo|memorandum|letter|review|narrative|brief|opinion|report)\b", instr, re.I))
       structured = bool(re.search(r"\b(?:csv|xlsx|xlsm|dxf|ifc|zip|json|py|step|stp|stl|sizing|layout|route|routing|schedule|register|matrix|model|drawing|design|cad)\b", instr, re.I))

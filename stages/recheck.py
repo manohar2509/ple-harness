@@ -378,16 +378,18 @@ class Recheck(Improve):
     if not rows:
       await self.session.log(f"independent check {which}: WARNING verdicts table is empty after {rounds} round(s)")
     open_ids = {r["limit"] for r in rows if r["verdict"] == "OPEN"}
-    held = {r["limit"] for r in rows}
-    unverified = [f"UNVERIFIED: {i['id']} ({i['source'][:80]}): {i['words'][:120]} "
-                  + ("remained OPEN" if i["id"] in open_ids else "was never checked")
-                  for i in peer.items if i["id"] in open_ids or rows and i["id"] not in held]
+    states, held = verdicts.item_states(peer.items, rows), {r["limit"] for r in rows}
+    why = lambda i: ("was never checked" if i["id"] not in held else
+                     "was settled in part and remained OPEN in part" if states[i["id"]] == "partial" else "remained OPEN")
+    # a table with no line at all is a check that failed as a whole: logged above, and no version is taken on its word
+    unverified = [f"UNVERIFIED: {i['id']} ({i['source'][:80]}): {i['words'][:120]} {why(i)}"
+                  for i in peer.items if rows and states[i["id"]] in ("unverified", "partial")]
     if unverified:  # a limit without a line is no pass
       self.unverified_limits = list(getattr(self, "unverified_limits", ()) or ()) + unverified
     found = verdicts.findings(peer.items, rows, peer.table, before) + others
     self.event("recheck_table", check=which, limits=len(peer.items), lines=len(rows), lacking=len(lacking),
                open=len(open_ids), rounds=rounds, points=len(found), broken=sum(p.startswith("WRONG") for p in found),
-               states=dict(collections.Counter(verdicts.item_states(peer.items, rows).values())))
+               states=dict(collections.Counter(states.values())))
     await self.session.log(f"independent check {which}: {len(peer.items)} limits, {len(rows)} lines, {len(lacking)} still open, "
                            f"{len(found)} point(s)" + (f", {len(open_ids)} UNVERIFIED" if open_ids else ""))
     return found, rows, goes_on

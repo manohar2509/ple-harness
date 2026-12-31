@@ -1788,7 +1788,7 @@ class Tools:
     if len(functions) <= limit and len(json.dumps(list(functions.values()))) <= budget:
       selected = list(functions)
     else:
-      ranked = self.rank_mcp(self.session.instruction)
+      ranked = self.rank_mcp(task_brief(self))
       selected, used = [], 2
       # Include an observation capability from the same app prefix (falling back
       # to the same server) for each selected mutator.

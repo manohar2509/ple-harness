@@ -730,7 +730,7 @@ class Quality(Recheck):
     left = self.session.time_left()
     if not before or left is not None and left < REVIEW_MIN_SEC:
       return ""
-    asks = "\n".join(f"{i}. {a}" for i, a in enumerate(getattr(self, "asks", []), 1)) or (self.session.instruction or "")[:20000]
+    asks = "\n".join(f"{i}. {a}" for i, a in enumerate(getattr(self, "asks", []), 1)) or task_brief(self)[:20000]
     now = (await self.delivered_text(KEPT_CHARS), answer)
     if now[1] == before[1] and now[0][:KEPT_CHARS] == before[0][:KEPT_CHARS]:
       return ""  # the review changed nothing
