@@ -57,7 +57,7 @@ sys.path.insert(0, HARNESS)
 import types
 from core.gateway import Gateway
 declared = re.search(r"^model_api: (\S+)", open(os.path.join(HARNESS, "submission.yaml")).read(), re.M).group(1)
-check("the entry declares Gemini 4 Hydrogen, with Gemini's window and high effort", declared == "google-cloud/gemini-4-hydrogen"
+check("the entry declares Gemini 4 Neon, with Gemini's window and high effort", declared == "google-cloud/gemini-4-neon"
       and profile(declared.split("/")[1]) == {"window": 1048576, "compact": 800000, "effort": "high", "compact_at": 800000}, declared)
 side = types.SimpleNamespace(effort={"reasoning_effort": "high"}, sending_effort={"reasoning_effort": "low"}, refused_efforts=set())
 check("an endpoint that refuses a side call's level keeps the worker's own",
